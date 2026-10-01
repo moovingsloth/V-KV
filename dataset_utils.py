@@ -40,7 +40,12 @@ class EvalDataset(torch.utils.data.IterableDataset):
     
     def _load_videomme(self):
         """Load VideoMME dataset"""
-        data_list = load_dataset("lmms-lab/Video-MME")
+        # Prefer the local parquet (lmms-lab/Video-MME snapshot) so compute nodes never hit the Hub.
+        parquet_path = os.path.join(self.data_path, "videomme", "test-00000-of-00001.parquet")
+        if os.path.exists(parquet_path):
+            data_list = load_dataset("parquet", data_files=parquet_path, split="train")
+        else:
+            data_list = load_dataset("lmms-lab/Video-MME", split="test")
         results = []
         
         for item in data_list:
@@ -262,11 +267,13 @@ def get_default_data_path(dataset_name):
     Returns:
         Default data path string
     """
+    # Layout produced by scripts/prepare_data.py
+    data_root = os.environ.get("INFINIPOT_DATA", "/data/dlehddnjs245/datasets/InfiniPot-V")
     default_paths = {
-        "mlvu": "your MLVU directory",
-        "ego": "your egoschema directory",
-        "mme": "your videomme directory",
-        "lvb": "your longvideobench directory",
+        "mlvu": os.path.join(data_root, "MLVU"),
+        "ego": os.path.join(data_root, "egoschema"),
+        "mme": os.path.join(data_root, "videomme"),
+        "lvb": os.path.join(data_root, "lvb"),
         "sample": "sample",
     }
     

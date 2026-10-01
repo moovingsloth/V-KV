@@ -21,6 +21,99 @@ from kvcache_utils import process_kv_cache
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
+def _compute_accuracy(stats_dict):
+    """Compute accuracy from stats dict with correct/total counts"""
+    return {k: v["correct"] / v["total"] if v["total"] > 0 else 0 for k, v in stats_dict.items()}
+
+
+def _create_summary(stats_dict):
+    """Create detailed summary with accuracy, counts, and percentage"""
+    return {
+        k: {
+            "accuracy": v["correct"] / v["total"] if v["total"] > 0 else 0.0,
+            "correct": v["correct"],
+            "total": v["total"],
+            "percentage": f"{v['correct'] / v['total'] * 100:.2f}%" if v["total"] > 0 else "0.00%"
+        }
+        for k, v in stats_dict.items()
+    }
+
+
+def build_final_results(results, dataset_name, experiment_config):
+    """Aggregate per-sample results into accuracy statistics"""
+    task_type_stats = {}
+    duration_stats = {"short": {"correct": 0, "total": 0},
+                      "medium": {"correct": 0, "total": 0},
+                      "long": {"correct": 0, "total": 0}}
+    for result in results:
+        is_correct = result["is_correct"]
+        task_type = result["task_type"]
+        if task_type not in task_type_stats:
+            task_type_stats[task_type] = {"correct": 0, "total": 0}
+        task_type_stats[task_type]["total"] += 1
+        task_type_stats[task_type]["correct"] += int(is_correct)
+        
+        # Update duration stats (VideoMME)
+        duration = result.get("duration")
+        if dataset_name == "videomme" and duration in duration_stats:
+            duration_stats[duration]["total"] += 1
+            duration_stats[duration]["correct"] += int(is_correct)
+    
+    total_count = len(results)
+    correct_count = sum(int(r["is_correct"]) for r in results)
+    final_results = {
+        "results": results,
+        "accuracy_statistics": {
+            "overall_accuracy": correct_count / total_count if total_count > 0 else 0,
+            "total_questions": total_count,
+            "total_correct": correct_count,
+            "task_type_accuracy": _compute_accuracy(task_type_stats),
+            "task_type_details": task_type_stats,
+            "type_wise_summary": _create_summary(task_type_stats)
+        },
+        "experiment_config": experiment_config
+    }
+    
+    if dataset_name == "videomme":
+        final_results["accuracy_statistics"]["duration_accuracy"] = _compute_accuracy(duration_stats)
+        final_results["accuracy_statistics"]["duration_details"] = duration_stats
+        final_results["accuracy_statistics"]["duration_wise_summary"] = _create_summary(duration_stats)
+    
+    return final_results
+
+
+def save_results(final_results, dataset_name, output_path):
+    """Save evaluation results to results.json and accuracy.json"""
+    os.makedirs(output_path, exist_ok=True)
+    
+    # Save detailed results
+    with open(os.path.join(output_path, "results.json"), 'w') as f:
+        json.dump(final_results, f, indent=2)
+    
+    # Save simple accuracy results (compatible format)
+    stats = final_results["accuracy_statistics"]
+    if dataset_name == "videomme":
+        simple_results = {"average_acc": stats["overall_accuracy"], **stats.get("duration_accuracy", {})}
+    elif "mlvu" in dataset_name or "lvb" in dataset_name:
+        task_acc = stats["task_type_accuracy"]
+        simple_results = {**task_acc, "Acc": sum(task_acc.values()) / len(task_acc) if task_acc else 0}
+    else:
+        simple_results = {"acc": stats["overall_accuracy"]}
+    
+    with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
+        json.dump(simple_results, f, indent=2)
+    
+    return output_path
+
+
+def shard_by_video(data, num_shards, shard_index):
+    """Round-robin whole videos over shards so questions sharing a video (and its dump file) stay together"""
+    video_ids = {}
+    for item in data:
+        video_ids.setdefault(item["video"], len(video_ids))
+    return [item for item in data if video_ids[item["video"]] % num_shards == shard_index]
+
+
 class OfflineVideoEval:
     """
     Offline Video Understanding Evaluation
@@ -117,8 +210,11 @@ class OfflineVideoEval:
         return dataset
     
     def _get_dump_path(self, video_path):
-        """Generate dump path for preprocessed inputs"""
-        dump_path = video_path.replace("/MLVU/video/", "/MLVU/video_sampled_qwen_768/")
+        """Generate dump path for preprocessed inputs (<root>/video/... -> <root>/video_sampled_qwen_<max_frames>/...)"""
+        head, sep, tail = video_path.rpartition("/video/")
+        if not sep:
+            raise ValueError(f"--load_dumped needs videos under a 'video/' directory: {video_path}")
+        dump_path = f"{head}/video_sampled_qwen_{self.max_frames_num}/{tail}"
         for fmt in self.VIDEO_FORMATS:
             if dump_path.endswith(fmt):
                 return dump_path.replace(fmt, ".pt")
@@ -136,7 +232,7 @@ class OfflineVideoEval:
             if is_first_sample:
                 self._print("Loading dumped preprocessed inputs...")
             start_time = time.time()
-            inputs = torch.load(dump_path).to(self.model.device)
+            inputs = torch.load(dump_path, weights_only=False).to(self.model.device)
             if is_first_sample:
                 self._print(f"Loaded dumped inputs in {time.time() - start_time:.4f}s")
             return inputs
@@ -162,7 +258,10 @@ class OfflineVideoEval:
         if self.load_dumped:
             inputs["pixel_values_videos"] = inputs["pixel_values_videos"].half()
             os.makedirs(os.path.dirname(dump_path), exist_ok=True)
-            torch.save(inputs.to("cpu"), dump_path)
+            # Write-then-rename so concurrent jobs sharing the dump directory never read a partial file.
+            tmp_path = f"{dump_path}.tmp{os.getpid()}"
+            torch.save(inputs.to("cpu"), tmp_path)
+            os.replace(tmp_path, dump_path)
         
         return inputs.to(self.model.device)
     
@@ -219,7 +318,7 @@ class OfflineVideoEval:
         """
         with torch.no_grad():
             inputs.pop("second_per_grid_ts", None) # for qwen2
-            generated_ids = self.model.generate(**inputs, max_new_tokens=MAX_GEN_TOKENS)
+            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS)
             
             # Decode output (same as original code)
             generated_ids_trimmed = [
@@ -512,45 +611,12 @@ class OfflineVideoEval:
         
         return response
     
-    def _compute_accuracy(self, stats_dict):
-        """Compute accuracy from stats dict with correct/total counts"""
-        return {k: v["correct"] / v["total"] if v["total"] > 0 else 0 for k, v in stats_dict.items()}
-    
-    def _create_summary(self, stats_dict):
-        """Create detailed summary with accuracy, counts, and percentage"""
-        return {
-            k: {
-                "accuracy": v["correct"] / v["total"] if v["total"] > 0 else 0.0,
-                "correct": v["correct"],
-                "total": v["total"],
-                "percentage": f"{v['correct'] / v['total'] * 100:.2f}%" if v["total"] > 0 else "0.00%"
-            }
-            for k, v in stats_dict.items()
-        }
-    
-    def _save_results(self, final_results, dataset_name, output_dir, exp_tag):
+    def _save_results(self, final_results, dataset_name, output_dir, exp_tag, shard_tag=None):
         """Save evaluation results to JSON files"""
         output_path = os.path.join(output_dir, self.model_path.split("/")[-1], exp_tag)
-        os.makedirs(output_path, exist_ok=True)
-        
-        # Save detailed results
-        with open(os.path.join(output_path, "results.json"), 'w') as f:
-            json.dump(final_results, f, indent=2)
-        
-        # Save simple accuracy results (compatible format)
-        stats = final_results["accuracy_statistics"]
-        if dataset_name == "videomme":
-            simple_results = {"average_acc": stats["overall_accuracy"], **stats.get("duration_accuracy", {})}
-        elif "mlvu" in dataset_name or "lvb" in dataset_name:
-            task_acc = stats["task_type_accuracy"]
-            simple_results = {**task_acc, "Acc": sum(task_acc.values()) / len(task_acc) if task_acc else 0}
-        else:
-            simple_results = {"acc": stats["overall_accuracy"]}
-        
-        with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
-            json.dump(simple_results, f, indent=2)
-        
-        return output_path
+        if shard_tag is not None:
+            output_path = os.path.join(output_path, "shards", shard_tag)
+        return save_results(final_results, dataset_name, output_path)
     
     def _print_summary(self, final_results, dataset_name, output_path, last_question=None, last_response=None):
         """Print evaluation summary"""
@@ -580,7 +646,7 @@ class OfflineVideoEval:
         
         print(f"\nResults saved to: {output_path}")
     
-    def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag):
+    def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
         """
         Run evaluation on the loaded dataset
         
@@ -589,17 +655,12 @@ class OfflineVideoEval:
             dataset_name: Name of the dataset
             output_dir: Directory to save results
             exp_tag: Experiment tag for output naming
+            shard_tag: Shard name; results go to <exp_tag>/shards/<shard_tag> for merge_shards.py
             
         Returns:
             Dictionary containing results and accuracy statistics
         """
         results = []
-        correct_count = 0
-        total_count = 0
-        task_type_stats = {}
-        duration_stats = {"short": {"correct": 0, "total": 0}, 
-                         "medium": {"correct": 0, "total": 0}, 
-                         "long": {"correct": 0, "total": 0}}
         last_question, last_response = None, None
         
         print(f"Starting evaluation on {dataset_name} with {len(dataset)} samples...")
@@ -628,25 +689,7 @@ class OfflineVideoEval:
             ground_truth = data_item["answer"]
             is_correct = pred_answer == ground_truth
             
-            if is_correct:
-                correct_count += 1
-            total_count += 1
-            
-            # Update task stats
             task_type = data_item.get("task_type", "unknown")
-            if task_type not in task_type_stats:
-                task_type_stats[task_type] = {"correct": 0, "total": 0}
-            task_type_stats[task_type]["total"] += 1
-            if is_correct:
-                task_type_stats[task_type]["correct"] += 1
-            
-            # Update duration stats (VideoMME)
-            if dataset_name == "videomme" and "duration" in data_item:
-                duration = data_item["duration"]
-                if duration in duration_stats:
-                    duration_stats[duration]["total"] += 1
-                    if is_correct:
-                        duration_stats[duration]["correct"] += 1
             
             # Store result
             result = {
@@ -668,39 +711,20 @@ class OfflineVideoEval:
             if idx % 100 == 0:
                 torch.cuda.empty_cache()
         
-        # Build final results
-        overall_accuracy = correct_count / total_count if total_count > 0 else 0
-        task_accuracy = self._compute_accuracy(task_type_stats)
-        
-        final_results = {
-            "results": results,
-            "accuracy_statistics": {
-                "overall_accuracy": overall_accuracy,
-                "total_questions": total_count,
-                "total_correct": correct_count,
-                "task_type_accuracy": task_accuracy,
-                "task_type_details": task_type_stats,
-                "type_wise_summary": self._create_summary(task_type_stats)
-            },
-            "experiment_config": {
-                "dataset": dataset_name,
-                "model_path": self.model_path,
-                "max_frames": self.max_frames_num,
-                "block_size": self.block_size,
-                "compress_frame_num": self.compress_frame_num,
-                "compression_method": self.compression_method,
-                "load_dumped": self.load_dumped,
-                "per_frame": self.per_frame
-            }
+        experiment_config = {
+            "dataset": dataset_name,
+            "model_path": self.model_path,
+            "max_frames": self.max_frames_num,
+            "block_size": self.block_size,
+            "compress_frame_num": self.compress_frame_num,
+            "compression_method": self.compression_method,
+            "load_dumped": self.load_dumped,
+            "per_frame": self.per_frame
         }
-        
-        if dataset_name == "videomme":
-            final_results["accuracy_statistics"]["duration_accuracy"] = self._compute_accuracy(duration_stats)
-            final_results["accuracy_statistics"]["duration_details"] = duration_stats
-            final_results["accuracy_statistics"]["duration_wise_summary"] = self._create_summary(duration_stats)
+        final_results = build_final_results(results, dataset_name, experiment_config)
         
         # Save and print results
-        output_path = self._save_results(final_results, dataset_name, output_dir, exp_tag)
+        output_path = self._save_results(final_results, dataset_name, output_dir, exp_tag, shard_tag)
         self._print_summary(final_results, dataset_name, output_path, last_question, last_response)
         
         return final_results
@@ -745,7 +769,13 @@ def main():
                         help="Select complete frames instead of individual tokens (for val_norm method)")
     parser.add_argument("--verbose", action="store_true",
                         help="Verbose output")
+    parser.add_argument("--num_shards", type=int, default=1,
+                        help="Split the dataset by video into this many shards (merge with scripts/merge_shards.py)")
+    parser.add_argument("--shard_index", type=int, default=0,
+                        help="Shard evaluated by this process")
     args = parser.parse_args()
+    if not 0 <= args.shard_index < args.num_shards:
+        parser.error(f"--shard_index must be in [0, {args.num_shards})")
     
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -764,6 +794,12 @@ def main():
     
     # Load dataset
     dataset = evaluator.load_dataset(args.dataset, args.data_path)
+    shard_tag = None
+    if args.num_shards > 1:
+        total = len(dataset)
+        dataset.data = shard_by_video(dataset.data, args.num_shards, args.shard_index)
+        shard_tag = f"shard_{args.shard_index:02d}_of_{args.num_shards:02d}"
+        print(f"Shard {args.shard_index}/{args.num_shards}: {len(dataset)} of {total} samples")
     
     if args.verbose:
         print(f"Dataset: {args.dataset}")
@@ -782,8 +818,11 @@ def main():
         dataset=dataset,
         dataset_name=args.dataset,
         output_dir=args.output_dir,
-        exp_tag=args.exp_tag
+        exp_tag=args.exp_tag,
+        shard_tag=shard_tag
     )
+    if torch.cuda.is_available():
+        print(f"Peak GPU memory allocated: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
     if args.dataset != "sample":
         print(f"\n=== Evaluation Complete ===")
         print(f"Overall Accuracy: {results['accuracy_statistics']['overall_accuracy']:.4f}")

@@ -50,6 +50,21 @@ Supported Models: Qwen2-VL, Qwen2.5-VL series
 bash scripts/run_ovu.sh 0 7 32 24 infinipot-v mlvu 768
 ```
 
+### Video-MME on the aurora cluster (RTX 3090 × 16, Slurm)
+
+Everything (venv, caches, data, models) stays under `/data/dlehddnjs245`; compute nodes run offline.
+
+```bash
+bash scripts/setup_env.sh                               # .venv: torch 2.6+cu124, flash-attn 2.7.4.post1 (requirements.lock.txt)
+.venv/bin/python scripts/prepare_data.py --datasets videomme   # symlinked layout under $INFINIPOT_DATA
+bash scripts/download_models.sh Qwen/Qwen2.5-VL-7B-Instruct    # login node only
+sbatch scripts/smoke_test.sbatch                        # 1 GPU, debug_ugrad: sample + 9 Video-MME questions
+MODEL=Qwen/Qwen2.5-VL-7B-Instruct METHOD=infinipot-v sbatch scripts/eval_ovu_slurm.sbatch   # 4 tasks x 4 GPUs = 16 shards
+```
+
+Shards are split by video; the last array task merges them into `results/ovu/<model>/<exp_tag>/accuracy.json`
+(`scripts/merge_shards.py`). Resubmitting skips finished shards.
+
 ### Supported Long Video Understanding Benchmarks
 | Benchmark | Description |
 |-----------|-------------|
