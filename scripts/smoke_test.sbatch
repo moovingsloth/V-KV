@@ -34,7 +34,11 @@ EOF
 
 common=(--model_path "$MODEL_PATH" --use_block_processing --block_size 32 --compress_frame_num 24
         --compression_method infinipot-v --max_frames_num 768)
-/usr/bin/time -v .venv/bin/python qwen_inference_ovu.py --dataset sample --output_dir results/smoke \
-    --exp_tag sample "${common[@]}" --verbose
+# Extra arguments (e.g. --block_size -1 for full KV) override the defaults above for the Video-MME run.
+if [[ -z "${SKIP_SAMPLE:-}" ]]; then
+    /usr/bin/time -v .venv/bin/python qwen_inference_ovu.py --dataset sample --output_dir results/smoke \
+        --exp_tag sample "${common[@]}" --verbose
+fi
 /usr/bin/time -v .venv/bin/python qwen_inference_ovu.py --dataset videomme --output_dir results/smoke \
-    --exp_tag videomme_1of300 "${common[@]}" --load_dumped --num_shards 300 --shard_index 0 --verbose
+    --exp_tag "${SMOKE_TAG:-videomme_1of300}" "${common[@]}" --load_dumped --num_shards 300 --shard_index 0 \
+    --verbose "$@"

@@ -152,6 +152,7 @@ class OfflineVideoEval:
                  compression_method="uniform", tar_ratio=0.5, query_ratio=0.25, adaptive_pooling=False,
                  load_dumped=False, per_frame=False, verbose=False, kv_bits=16, recent_fp16_frames=None,
                  low_mem_prefill="auto", key_channel_norm=True, attn_q_chunk=1024, attn_k_tile=4096,
+                 video_max_pixels=DEFAULT_MAX_PIXELS, video_total_pixels=0, kv_budget=0, compress_ratio=0.75,
                  model=None, processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
@@ -172,16 +173,23 @@ class OfflineVideoEval:
                 compression.
             recent_fp16_frames: Most recent frames kept in FP16 (and used as TaR queries) when kv_bits < 16.
                 Default: int(query_ratio * block_size), the query frames the original always keeps.
-            low_mem_prefill: "on" keeps the video pixels on CPU and uploads them block by block, and computes
-                prefill logits only for the last position. "auto" = on iff kv_bits < 16.
+            low_mem_prefill: "on" keeps the video pixels on CPU and uploads them block by block
+                (prefill never computes logits). "auto" = on iff kv_bits < 16.
             key_channel_norm: Quantize keys after per-channel mean/std normalization (fixed at the first compression)
             attn_q_chunk, attn_k_tile: Query chunk and dequantized key tile sizes of the quantized attention
             model, processor: Already loaded model and processor (skips loading from model_path)
+            video_max_pixels: Per-frame pixel cap passed to qwen-vl-utils (0: leave it to qwen-vl-utils)
+            video_total_pixels: Per-video pixel budget passed to qwen-vl-utils (0: qwen-vl-utils default)
+            kv_budget: KV cache budget M in vision tokens; if > 0, block_size = M // tokens per frame
+                per video and compress_frame_num = compress_ratio * block_size (overrides both)
+            compress_ratio: |C| / |M| used with kv_budget
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
+        if kv_bits < 16 and kv_budget:
+            raise NotImplementedError("kv_budget sets block_size per video; it is not supported with kv_bits < 16")
         if kv_bits < 16 and adaptive_pooling:
             raise NotImplementedError("adaptive_pooling needs whole frames; it is not supported with kv_bits < 16")
         self.kv_bits = kv_bits
@@ -203,6 +211,10 @@ class OfflineVideoEval:
         self.adaptive_pooling = adaptive_pooling
         self.load_dumped = load_dumped
         self.per_frame = per_frame
+        self.video_max_pixels = video_max_pixels
+        self.video_total_pixels = video_total_pixels
+        self.kv_budget = kv_budget
+        self.compress_ratio = compress_ratio
         self.model = model
         self.processor = processor
         self.verbose = verbose
@@ -262,7 +274,10 @@ class OfflineVideoEval:
     def _get_dump_path(self, video_path):
         """Generate dump path for preprocessed inputs: <root>/video/<...> -> <root>/video_sampled_qwen_<frames>/<...>"""
         head, sep, tail = video_path.rpartition("/video/")
-        dump_path = f"{head}/video_sampled_qwen_{self.max_frames_num}/{tail}" if sep else video_path
+        dump_dir = f"video_sampled_qwen_{self.max_frames_num}"
+        if self.video_max_pixels != self.DEFAULT_MAX_PIXELS or self.video_total_pixels:
+            dump_dir += f"_maxpx{self.video_max_pixels}_totpx{self.video_total_pixels}"
+        dump_path = f"{head}/{dump_dir}/{tail}" if sep else video_path
         for fmt in self.VIDEO_FORMATS:
             if dump_path.endswith(fmt):
                 return dump_path.replace(fmt, ".pt")
@@ -334,10 +349,15 @@ class OfflineVideoEval:
             Preprocessed inputs for the model
         """
         # Prepare messages for video input
+        video_ele = {"type": "video", "video": video_path, "max_frames": self.max_frames_num}
+        if self.video_max_pixels:
+            video_ele["max_pixels"] = self.video_max_pixels
+        if self.video_total_pixels:
+            video_ele["total_pixels"] = self.video_total_pixels
         messages = [{
             "role": "user",
             "content": [
-                {"type": "video", "video": video_path, "max_frames": self.max_frames_num, "max_pixels": self.DEFAULT_MAX_PIXELS},
+                video_ele,
                 {"type": "text", "text": question_text},
             ],
         }]
@@ -524,20 +544,21 @@ class OfflineVideoEval:
             position_ids = position_ids_full[:, :, token_start:token_end]
             
             # Step 3: LLM forward for this block
+            # The language model alone: prefill logits are unused, and Qwen2-VL in transformers 4.57 has no
+            # logits_to_keep, so the LM head would materialize block_tokens x vocab logits.
             with torch.inference_mode():
-                outputs = self.model(
+                outputs = self.model.model(
                     position_ids=position_ids,
                     past_key_values=past_key_values,
                     inputs_embeds=block_inputs_embeds,
-                    use_cache=True,
-                    **self._prefill_kwargs()
+                    use_cache=True
                 )
 
             # Update cache
-            past_key_values = outputs[1]
+            past_key_values = outputs.past_key_values
             
-            # Step 4: KV cache compression for non-last blocks
-            if not is_last_block:
+            # Step 4: KV cache compression for non-last blocks ("none": chunked full-KV prefill)
+            if not is_last_block and self.compression_method != "none":
                 # Calculate remaining frames
                 res_frame_num = total_frames - frame_end
                 
@@ -569,10 +590,6 @@ class OfflineVideoEval:
         
         # Return the last position for generation stage
         return past_key_values, position_ids_full
-
-    def _prefill_kwargs(self):
-        # Prefill logits are never used; computing only the last one saves a [block tokens x vocab] buffer
-        return {"logits_to_keep": 1} if self.low_mem else {}
 
     def _new_quant_cache(self, system_size):
         text_config = getattr(self.model.config, "text_config", self.model.config)
@@ -664,12 +681,12 @@ class OfflineVideoEval:
                     token_start = system_size + cur_frame * T
                 token_end = system_size + frame_end * T
 
-                self.model(
+                # Language model only: Qwen2-VL ignores logits_to_keep in transformers 4.57
+                self.model.model(
                     position_ids=position_ids_full[:, :, token_start:token_end],
                     past_key_values=cache,
                     inputs_embeds=block_inputs_embeds,
                     use_cache=True,
-                    logits_to_keep=1,
                 )
                 del block_video_embeds, block_inputs_embeds
 
@@ -874,6 +891,11 @@ class OfflineVideoEval:
             "key_channel_norm": self.key_channel_norm if self.kv_bits < 16 else None,
             "tar_ratio": self.tar_ratio,
             "query_ratio": self.query_ratio,
+            "adaptive_pooling": self.adaptive_pooling,
+            "video_max_pixels": self.video_max_pixels,
+            "video_total_pixels": self.video_total_pixels,
+            "kv_budget": self.kv_budget,
+            "compress_ratio": self.compress_ratio,
         }
 
     def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
@@ -916,8 +938,15 @@ class OfflineVideoEval:
             # Choose and run inference method
             start_time = time.time()
             frame_count = inputs["video_grid_thw"][0, 0].item()
-            use_block_processing = (self.block_size > 0 and frame_count > self.block_size and
-                                    self.compress_frame_num > 0)
+            token_per_frame = int(inputs["video_grid_thw"][0, 1:].prod().item()) // 4  # patch merger
+            if self.kv_budget > 0:
+                # Memory threshold M in tokens: frames per block follow this video's tokens per frame
+                self.block_size = max(2, self.kv_budget // token_per_frame)
+                self.compress_frame_num = max(1, round(self.block_size * self.compress_ratio))
+            # "none" always prefills through the block path: model.generate() would materialize logits for
+            # every prompt token (up to 25K tokens for short videos with paper sampling), which does not fit 24 GB.
+            use_block_processing = (self.compression_method == "none" and self.block_size > 0) or (
+                self.block_size > 0 and frame_count > self.block_size and self.compress_frame_num > 0)
 
             if is_first_sample:
                 print(f"Frame count: {frame_count}, Block size: {self.block_size}, Compress frames: {self.compress_frame_num}")
@@ -947,6 +976,10 @@ class OfflineVideoEval:
                 "inference_time": inference_time,
                 "video_path": data_item["video"],
                 "block_processing": use_block_processing,
+                "frame_count": frame_count,
+                "token_per_frame": token_per_frame,
+                "block_size": self.block_size if use_block_processing else -1,
+                "compress_frame_num": self.compress_frame_num if use_block_processing else 0,
                 **self.last_stats,
             }
             if torch.cuda.is_available():
@@ -1003,7 +1036,8 @@ def main():
     parser.add_argument("--compress_frame_num", type=int, default=0,
                         help="Number of frames to compress in kv cache")
     parser.add_argument("--compression_method", type=str, default="uniform",
-                        help="Method for KV cache compression")
+                        help="Method for KV cache compression; 'none' keeps the full KV cache and only "
+                             "prefills block by block (use --compress_frame_num 0)")
     parser.add_argument("--tar_ratio", type=float, default=0.5,
                         help="Ratio for tar vs other methods")
     parser.add_argument("--query_ratio", type=float, default=0.25,
@@ -1023,7 +1057,7 @@ def main():
     parser.add_argument("--recent_fp16_frames", type=int, default=None,
                         help="Recent frames kept in FP16 with --kv_bits 4/2 (default: int(query_ratio * block_size))")
     parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
-                        help="Upload video pixels block by block and compute only the last prefill logit "
+                        help="Upload video pixels block by block "
                              "(auto: on iff kv_bits < 16)")
     parser.add_argument("--no_key_channel_norm", action="store_true",
                         help="Quantize raw keys instead of per-channel normalized keys")
@@ -1031,6 +1065,17 @@ def main():
                         help="Query chunk of the quantized-KV attention")
     parser.add_argument("--attn_k_tile", type=int, default=4096,
                         help="Tokens per dequantized KV tile in the quantized-KV attention")
+
+    # Paper-matched sampling and memory budget
+    parser.add_argument("--video_max_pixels", type=int, default=OfflineVideoEval.DEFAULT_MAX_PIXELS,
+                        help="Per-frame pixel cap for qwen-vl-utils (0: qwen-vl-utils decides from total pixels)")
+    parser.add_argument("--video_total_pixels", type=int, default=0,
+                        help="Per-video pixel budget for qwen-vl-utils (0: its default). The paper's "
+                             "384 frames x 130 tokens matches 24576*28*28 with --video_max_pixels 0")
+    parser.add_argument("--kv_budget", type=int, default=0,
+                        help="KV memory threshold M in vision tokens; sets block_size / compress_frame_num per video")
+    parser.add_argument("--compress_ratio", type=float, default=0.75,
+                        help="|C| / |M| with --kv_budget")
 
     # Sharding (one process per GPU; merge with scripts/merge_shards.py)
     parser.add_argument("--num_shards", type=int, default=1,
@@ -1059,7 +1104,11 @@ def main():
         low_mem_prefill=args.low_mem_prefill,
         key_channel_norm=not args.no_key_channel_norm,
         attn_q_chunk=args.attn_q_chunk,
-        attn_k_tile=args.attn_k_tile
+        attn_k_tile=args.attn_k_tile,
+        video_max_pixels=args.video_max_pixels,
+        video_total_pixels=args.video_total_pixels,
+        kv_budget=args.kv_budget,
+        compress_ratio=args.compress_ratio
     )
 
     # Load dataset
