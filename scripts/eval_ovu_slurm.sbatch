@@ -63,8 +63,12 @@ echo "block=$BLOCK_SIZE compress=$COMPRESS_FRAMES max_frames=$MAX_FRAMES shards 
 echo "MODEL_PATH=$MODEL_PATH  run dir: $RUN_DIR"
 nvidia-smi --query-gpu=index,name,driver_version,memory.total --format=csv,noheader || true
 
-# Each worker sees its own GPU as cuda:0. A shard whose results.json exists is skipped, so resubmitting resumes.
-srun --ntasks="$num_workers" --gpus-per-task=1 --gpu-bind=single:1 --kill-on-bad-exit=1 \
+# Each worker sees its own GPU(s) from cuda:0. A shard whose results.json exists is skipped, so resubmitting resumes.
+# Pass --gpus-per-task=2 to sbatch to split one replica over two GPUs (device_map=auto) if it does not fit.
+gpus_per_worker="${SLURM_GPUS_PER_TASK:-1}"
+gpu_args=(--gpus-per-task="$gpus_per_worker")
+((gpus_per_worker == 1)) && gpu_args+=(--gpu-bind=single:1)
+srun --ntasks="$num_workers" "${gpu_args[@]}" --kill-on-bad-exit=1 \
     --output="$RUN_DIR/logs/job-${SLURM_JOB_ID}-worker-%t.out" \
     --error="$RUN_DIR/logs/job-${SLURM_JOB_ID}-worker-%t.err" \
     bash -c '
