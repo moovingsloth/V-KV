@@ -266,11 +266,13 @@ def get_default_data_path(dataset_name):
     Returns:
         Default data path string
     """
+    # Layout produced by scripts/prepare_data.py
+    data_root = os.environ.get("INFINIPOT_DATA", "/data/dlehddnjs245/datasets/InfiniPot-V")
     default_paths = {
-        "mlvu": "your MLVU directory",
-        "ego": "your egoschema directory",
-        "mme": "your videomme directory",
-        "lvb": "your longvideobench directory",
+        "mlvu": os.path.join(data_root, "MLVU"),
+        "ego": os.path.join(data_root, "egoschema"),
+        "mme": os.path.join(data_root, "videomme"),
+        "lvb": os.path.join(data_root, "lvb"),
         "sample": "sample",
     }
     
