@@ -18,7 +18,13 @@ import argparse
 
 # Import utilities
 from kvcache_utils import process_kv_cache
+from quant_kv import QuantizedKVCache, install_quant_attention, tar_share_of_past, dynamic_cache_stats
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
+
+
+GIB = 2 ** 30
+EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
+                   "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes"]
 
 
 def _compute_accuracy(stats_dict):
@@ -39,26 +45,33 @@ def _create_summary(stats_dict):
     }
 
 
-def build_final_results(results, dataset_name, experiment_config):
-    """Aggregate per-sample results into accuracy statistics"""
+def _efficiency_summary(results):
+    """Mean of the per-sample efficiency fields (max for peak memory) over the samples that have them"""
+    summary = {"num_samples": len(results)}
+    for key in EFFICIENCY_KEYS:
+        values = [r[key] for r in results if r.get(key) is not None]
+        if not values:
+            continue
+        summary[key] = max(values) if key.startswith("peak_mem") else sum(values) / len(values)
+    return summary
+
+
+def summarize_results(results, dataset_name, experiment_config):
+    """Accuracy statistics (overall / task type / VideoMME duration) and efficiency summary of per-sample results"""
     task_type_stats = {}
     duration_stats = {"short": {"correct": 0, "total": 0},
                       "medium": {"correct": 0, "total": 0},
                       "long": {"correct": 0, "total": 0}}
     for result in results:
-        is_correct = result["is_correct"]
         task_type = result["task_type"]
-        if task_type not in task_type_stats:
-            task_type_stats[task_type] = {"correct": 0, "total": 0}
+        task_type_stats.setdefault(task_type, {"correct": 0, "total": 0})
         task_type_stats[task_type]["total"] += 1
-        task_type_stats[task_type]["correct"] += int(is_correct)
-        
-        # Update duration stats (VideoMME)
+        task_type_stats[task_type]["correct"] += int(result["is_correct"])
         duration = result.get("duration")
         if dataset_name == "videomme" and duration in duration_stats:
             duration_stats[duration]["total"] += 1
-            duration_stats[duration]["correct"] += int(is_correct)
-    
+            duration_stats[duration]["correct"] += int(result["is_correct"])
+
     total_count = len(results)
     correct_count = sum(int(r["is_correct"]) for r in results)
     final_results = {
@@ -71,25 +84,29 @@ def build_final_results(results, dataset_name, experiment_config):
             "task_type_details": task_type_stats,
             "type_wise_summary": _create_summary(task_type_stats)
         },
+        "efficiency": {"overall": _efficiency_summary(results)},
         "experiment_config": experiment_config
     }
-    
+
     if dataset_name == "videomme":
         final_results["accuracy_statistics"]["duration_accuracy"] = _compute_accuracy(duration_stats)
         final_results["accuracy_statistics"]["duration_details"] = duration_stats
         final_results["accuracy_statistics"]["duration_wise_summary"] = _create_summary(duration_stats)
-    
+        for duration in duration_stats:
+            final_results["efficiency"][duration] = _efficiency_summary(
+                [r for r in results if r.get("duration") == duration])
+
     return final_results
 
 
 def save_results(final_results, dataset_name, output_path):
-    """Save evaluation results to results.json and accuracy.json"""
+    """Save results.json (everything), accuracy.json (compatible format) and efficiency.json"""
     os.makedirs(output_path, exist_ok=True)
-    
+
     # Save detailed results
     with open(os.path.join(output_path, "results.json"), 'w') as f:
         json.dump(final_results, f, indent=2)
-    
+
     # Save simple accuracy results (compatible format)
     stats = final_results["accuracy_statistics"]
     if dataset_name == "videomme":
@@ -99,19 +116,21 @@ def save_results(final_results, dataset_name, output_path):
         simple_results = {**task_acc, "Acc": sum(task_acc.values()) / len(task_acc) if task_acc else 0}
     else:
         simple_results = {"acc": stats["overall_accuracy"]}
-    
+
     with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
         json.dump(simple_results, f, indent=2)
-    
+    with open(os.path.join(output_path, "efficiency.json"), 'w') as f:
+        json.dump(final_results["efficiency"], f, indent=2)
+
     return output_path
 
 
 def shard_by_video(data, num_shards, shard_index):
-    """Round-robin whole videos over shards so questions sharing a video (and its dump file) stay together"""
-    video_ids = {}
+    """Deal whole videos round-robin, so all questions of a video (and its dump file) land in one shard"""
+    video_order = {}
     for item in data:
-        video_ids.setdefault(item["video"], len(video_ids))
-    return [item for item in data if video_ids[item["video"]] % num_shards == shard_index]
+        video_order.setdefault(item["video"], len(video_order))
+    return [item for item in data if video_order[item["video"]] % num_shards == shard_index]
 
 
 class OfflineVideoEval:
@@ -129,9 +148,11 @@ class OfflineVideoEval:
     DEFAULT_MAX_PIXELS = 128 * 28 * 28
     VIDEO_FORMATS = [".mp4", ".avi", ".mov", ".mkv"]
     
-    def __init__(self, model_path, max_frames_num=32, block_size=-1, compress_frame_num=0, 
-                 compression_method="uniform", tar_ratio=0.5, query_ratio=0.25, adaptive_pooling=False, 
-                 load_dumped=False, per_frame=False, verbose=False):
+    def __init__(self, model_path, max_frames_num=32, block_size=-1, compress_frame_num=0,
+                 compression_method="uniform", tar_ratio=0.5, query_ratio=0.25, adaptive_pooling=False,
+                 load_dumped=False, per_frame=False, verbose=False, kv_bits=16, recent_fp16_frames=None,
+                 low_mem_prefill="auto", key_channel_norm=True, attn_q_chunk=1024, attn_k_tile=4096,
+                 model=None, processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -146,7 +167,32 @@ class OfflineVideoEval:
             adaptive_pooling: Whether to use adaptive pooling
             load_dumped: Whether to load dumped preprocessed inputs if available
             per_frame: Whether to select complete frames (for val_norm method)
+            kv_bits: 16 = FP16 eviction (original); 4 / 2 = keep selected past tokens in INT4 / INT2.
+                With 4 / 2, block_size and compress_frame_num are FP16-equivalent byte budgets before / after
+                compression.
+            recent_fp16_frames: Most recent frames kept in FP16 (and used as TaR queries) when kv_bits < 16.
+                Default: int(query_ratio * block_size), the query frames the original always keeps.
+            low_mem_prefill: "on" keeps the video pixels on CPU and uploads them block by block, and computes
+                prefill logits only for the last position. "auto" = on iff kv_bits < 16.
+            key_channel_norm: Quantize keys after per-channel mean/std normalization (fixed at the first compression)
+            attn_q_chunk, attn_k_tile: Query chunk and dequantized key tile sizes of the quantized attention
+            model, processor: Already loaded model and processor (skips loading from model_path)
         """
+        if kv_bits not in (16, 4, 2):
+            raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
+        if low_mem_prefill not in ("auto", "on", "off"):
+            raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
+        if kv_bits < 16 and adaptive_pooling:
+            raise NotImplementedError("adaptive_pooling needs whole frames; it is not supported with kv_bits < 16")
+        self.kv_bits = kv_bits
+        self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
+                                   else recent_fp16_frames)
+        self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and kv_bits < 16)
+        self.key_channel_norm = key_channel_norm
+        self.attn_q_chunk = attn_q_chunk
+        self.attn_k_tile = attn_k_tile
+        self.last_stats = {}
+        self.last_block_log = []
         self.model_path = model_path
         self.max_frames_num = max_frames_num
         self.block_size = block_size
@@ -157,12 +203,16 @@ class OfflineVideoEval:
         self.adaptive_pooling = adaptive_pooling
         self.load_dumped = load_dumped
         self.per_frame = per_frame
-        self.model = None
-        self.processor = None
+        self.model = model
+        self.processor = processor
         self.verbose = verbose
-        
+
         # Initialize model
-        self._initialize_model()
+        if self.model is None:
+            self._initialize_model()
+        if self.kv_bits < 16:
+            install_quant_attention()
+        self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
     def _print(self, message):
         if self.verbose:
@@ -210,11 +260,9 @@ class OfflineVideoEval:
         return dataset
     
     def _get_dump_path(self, video_path):
-        """Generate dump path for preprocessed inputs (<root>/video/... -> <root>/video_sampled_qwen_<max_frames>/...)"""
+        """Generate dump path for preprocessed inputs: <root>/video/<...> -> <root>/video_sampled_qwen_<frames>/<...>"""
         head, sep, tail = video_path.rpartition("/video/")
-        if not sep:
-            raise ValueError(f"--load_dumped needs videos under a 'video/' directory: {video_path}")
-        dump_path = f"{head}/video_sampled_qwen_{self.max_frames_num}/{tail}"
+        dump_path = f"{head}/video_sampled_qwen_{self.max_frames_num}/{tail}" if sep else video_path
         for fmt in self.VIDEO_FORMATS:
             if dump_path.endswith(fmt):
                 return dump_path.replace(fmt, ".pt")
@@ -232,7 +280,8 @@ class OfflineVideoEval:
             if is_first_sample:
                 self._print("Loading dumped preprocessed inputs...")
             start_time = time.time()
-            inputs = torch.load(dump_path, weights_only=False).to(self.model.device)
+            # The dump is a pickled BatchFeature, which torch>=2.6 refuses to load with weights_only=True
+            inputs = self._to_device(torch.load(dump_path, weights_only=False))
             if is_first_sample:
                 self._print(f"Loaded dumped inputs in {time.time() - start_time:.4f}s")
             return inputs
@@ -258,12 +307,19 @@ class OfflineVideoEval:
         if self.load_dumped:
             inputs["pixel_values_videos"] = inputs["pixel_values_videos"].half()
             os.makedirs(os.path.dirname(dump_path), exist_ok=True)
-            # Write-then-rename so concurrent jobs sharing the dump directory never read a partial file.
+            # Write then rename: runs sharing the dump directory must never read a half-written file
             tmp_path = f"{dump_path}.tmp{os.getpid()}"
             torch.save(inputs.to("cpu"), tmp_path)
             os.replace(tmp_path, dump_path)
-        
-        return inputs.to(self.model.device)
+
+        return self._to_device(inputs)
+
+    def _to_device(self, inputs):
+        """Move inputs to the model device; with low_mem the video pixels stay on CPU until their block runs"""
+        for key, value in inputs.items():
+            if torch.is_tensor(value) and not (self.low_mem and key == "pixel_values_videos"):
+                inputs[key] = value.to(self.model.device)
+        return inputs
     
     def prepare_video_input(self, video_path, question_text, is_first_sample=False):
         """
@@ -318,6 +374,7 @@ class OfflineVideoEval:
         """
         with torch.no_grad():
             inputs.pop("second_per_grid_ts", None) # for qwen2
+            inputs["pixel_values_videos"] = inputs["pixel_values_videos"].to(self.model.device)
             generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS)
             
             # Decode output (same as original code)
@@ -364,8 +421,8 @@ class OfflineVideoEval:
         block_video_grid_thw = video_grid_thw.clone()
         block_video_grid_thw[0, 0] = block_frame_num  # Update frame count
         
-        # Convert to model dtype
-        block_pixel_values = block_pixel_values.type(self.model.dtype)
+        # Upload this block only (the full video stays on CPU with low_mem) and convert to model dtype
+        block_pixel_values = block_pixel_values.to(self.model.device).type(self.model.dtype)
         
         # Run vision tower on this block
         with torch.inference_mode():
@@ -472,9 +529,10 @@ class OfflineVideoEval:
                     position_ids=position_ids,
                     past_key_values=past_key_values,
                     inputs_embeds=block_inputs_embeds,
-                    use_cache=True
+                    use_cache=True,
+                    **self._prefill_kwargs()
                 )
-            
+
             # Update cache
             past_key_values = outputs[1]
             
@@ -511,7 +569,119 @@ class OfflineVideoEval:
         
         # Return the last position for generation stage
         return past_key_values, position_ids_full
-    
+
+    def _prefill_kwargs(self):
+        # Prefill logits are never used; computing only the last one saves a [block tokens x vocab] buffer
+        return {"logits_to_keep": 1} if self.low_mem else {}
+
+    def _new_quant_cache(self, system_size):
+        text_config = getattr(self.model.config, "text_config", self.model.config)
+        return QuantizedKVCache(
+            num_layers=len(self.model.model.language_model.layers),
+            num_kv_heads=text_config.num_key_value_heads,
+            head_dim=text_config.hidden_size // text_config.num_attention_heads,
+            bits=self.kv_bits,
+            sys_len=system_size,
+            key_channel_norm=self.key_channel_norm,
+            q_chunk=self.attn_q_chunk,
+            k_tile=self.attn_k_tile,
+            fp_elem_bytes=torch.finfo(self.model.dtype).bits // 8,
+        )
+
+    def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
+        """
+        Block-wise prefill with a mixed-precision KV cache (kv_bits 4 / 2)
+
+        Budgets are bytes, in FP16 equivalents of the original settings:
+            before compression: system + block_size frames      after compression: system + compress_frame_num frames
+        Before each block, the frames that still fit are computed from the actual cache size. If fewer than the
+        usual (block_size - compress_frame_num) frames fit, the cache is compressed first (to a larger target near
+        the end, like the original's dynamic compress_frame_num). A budget that cannot take a single frame raises.
+
+        Returns:
+            tuple: (cache, position_ids_full)
+        """
+        T = token_per_frame
+        R = self.recent_fp16_frames
+        step = self.block_size - self.compress_frame_num
+        if step < 1:
+            raise ValueError(f"block_size ({self.block_size}) must exceed compress_frame_num ({self.compress_frame_num})")
+        if not 0 <= R < self.compress_frame_num:
+            raise ValueError(f"recent_fp16_frames ({R}) must be in [0, compress_frame_num={self.compress_frame_num})")
+
+        cache = self._new_quant_cache(system_size)
+        token_bytes = cache.fp16_token_bytes
+        frame_bytes = T * token_bytes
+        budget_pre = (system_size + self.block_size * T) * token_bytes
+        budget_post = (system_size + self.compress_frame_num * T) * token_bytes
+
+        system_embeds = self.model.model.get_input_embeddings()(input_ids[:, :system_size])
+        pixel_values_videos = inputs["pixel_values_videos"]
+        video_grid_thw = inputs["video_grid_thw"]
+        position_ids_full, _ = self.model.model.get_rope_index(input_ids, video_grid_thw=video_grid_thw)
+
+        self.last_block_log = []
+        cur_frame = 0
+        with torch.inference_mode():
+            while cur_frame < total_frames:
+                remaining = total_frames - cur_frame
+                used = cache.nbytes() if cur_frame > 0 else system_size * token_bytes
+                fit = (budget_pre - used) // frame_bytes
+                entry = {"frame_start": cur_frame, "bytes_before": used, "compressed": False}
+
+                if fit < min(remaining, step):
+                    target = max(budget_post, budget_pre - remaining * frame_bytes)
+                    target_frames = (target / token_bytes - system_size) / T
+                    compress_start = time.time()
+                    entry["compressed"] = cache.compress(
+                        target_bytes=target,
+                        token_per_frame=T,
+                        recent_frames=R,
+                        method=self.compression_method,
+                        tar_share=tar_share_of_past(self.tar_ratio, target_frames, R),
+                    )
+                    used = cache.nbytes()
+                    fit = (budget_pre - used) // frame_bytes
+                    entry.update(target_bytes=target, bytes_after_compress=used,
+                                 compress_time=time.time() - compress_start)
+
+                frames_in_block = min(remaining, fit)
+                if frames_in_block < 1:
+                    raise RuntimeError(
+                        f"KV budget cannot take a single frame: {used} B in cache after compression, "
+                        f"budget {budget_pre} B, one frame {frame_bytes} B (block_size={self.block_size}, "
+                        f"compress_frame_num={self.compress_frame_num}, recent_fp16_frames={R}, kv_bits={self.kv_bits})")
+                frame_end = cur_frame + frames_in_block
+
+                block_video_embeds = self._visual_encoding_block(
+                    pixel_values_videos, video_grid_thw, cur_frame, frame_end, total_frames
+                ).to(system_embeds.device, system_embeds.dtype)
+                if cur_frame == 0:
+                    block_inputs_embeds = torch.cat([system_embeds, block_video_embeds.unsqueeze(0)], dim=1)
+                    token_start = 0
+                else:
+                    block_inputs_embeds = block_video_embeds.unsqueeze(0)
+                    token_start = system_size + cur_frame * T
+                token_end = system_size + frame_end * T
+
+                self.model(
+                    position_ids=position_ids_full[:, :, token_start:token_end],
+                    past_key_values=cache,
+                    inputs_embeds=block_inputs_embeds,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                del block_video_embeds, block_inputs_embeds
+
+                entry.update(frame_end=frame_end, bytes_after_insert=cache.nbytes(),
+                             budget_pre=budget_pre, budget_post=budget_post, **cache.stats())
+                if entry["bytes_after_insert"] > budget_pre:
+                    raise RuntimeError(f"KV cache {entry['bytes_after_insert']} B exceeds the budget {budget_pre} B")
+                self.last_block_log.append(entry)
+                cur_frame = frame_end
+
+        return cache, position_ids_full
+
     def _generation_stage(self, inputs, past_key_values, position_ids_full):
         """
         Generation stage: generate tokens autoregressively after prefill
@@ -593,30 +763,67 @@ class OfflineVideoEval:
         token_length = input_ids.shape[1]
         vision_length = token_length - system_size - inst_size
         
-        # Initialize past_key_values for caching
-        past_key_values = DynamicCache()
-        
         self._print(f"Block Processing: {total_frames} frames, {token_per_frame} tokens/frame")
-        self._print(f"Block size: {self.block_size}, Compress frames: {self.compress_frame_num}")
-        
+        self._print(f"Block size: {self.block_size}, Compress frames: {self.compress_frame_num}, KV bits: {self.kv_bits}")
+
         # Step 1: Block-wise Prefill with integrated vision encoding
-        past_key_values, position_ids_full = self._block_wise_prefill(
-            inputs, input_ids, past_key_values,
-            system_size, inst_size, token_per_frame, vision_length,
-            total_frames
-        )
-        
+        self._sync()
+        prefill_start = time.time()
+        if self.kv_bits == 16:
+            # Initialize past_key_values for caching
+            past_key_values = DynamicCache()
+            past_key_values, position_ids_full = self._block_wise_prefill(
+                inputs, input_ids, past_key_values,
+                system_size, inst_size, token_per_frame, vision_length,
+                total_frames
+            )
+            kv_stats = dynamic_cache_stats(past_key_values, system_size)
+        else:
+            past_key_values, position_ids_full = self._block_wise_prefill_quant(
+                inputs, input_ids, system_size, token_per_frame, total_frames
+            )
+            kv_stats = past_key_values.stats()
+        self._sync()
+        decode_start = time.time()
+
         # Step 2: Generation Stage
         response = self._generation_stage(inputs, past_key_values, position_ids_full)
-        
+        self._sync()
+
+        self.last_stats = {
+            "prefill_time": decode_start - prefill_start,
+            "decode_time": time.time() - decode_start,
+            "total_frames": total_frames,
+            "token_per_frame": token_per_frame,
+            **kv_stats,
+        }
+        if self.kv_bits < 16:
+            log = self.last_block_log
+            self.last_stats.update(
+                num_blocks=len(log),
+                num_compressions=sum(e["compressed"] for e in log),
+                compress_time=sum(e.get("compress_time", 0.0) for e in log),
+                max_kv_bytes_before_compress=max(e["bytes_after_insert"] for e in log),
+                kv_budget_before_compress=log[0]["budget_pre"],
+                max_kv_bytes_after_compress=max((e["bytes_after_compress"] for e in log if e["compressed"]), default=None),
+                kv_budget_after_compress=log[0]["budget_post"],
+                # Compressions near the end target more than budget_post (dynamic compress_frame_num)
+                kv_budget_ok=all(e["bytes_after_insert"] <= e["budget_pre"]
+                                 and (not e["compressed"] or e["bytes_after_compress"] <= e["target_bytes"])
+                                 for e in log),
+            )
+        self._print(f"KV stats: {kv_stats}")
+
         return response
+
+    def _sync(self):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
     
-    def _save_results(self, final_results, dataset_name, output_dir, exp_tag, shard_tag=None):
-        """Save evaluation results to JSON files"""
-        output_path = os.path.join(output_dir, self.model_path.split("/")[-1], exp_tag)
-        if shard_tag is not None:
-            output_path = os.path.join(output_path, "shards", shard_tag)
-        return save_results(final_results, dataset_name, output_path)
+    def output_path(self, output_dir, exp_tag, shard_tag=None):
+        """<output_dir>/<model name>/<exp_tag>[/shards/<shard_tag>]"""
+        path = os.path.join(output_dir, self.model_path.rstrip("/").split("/")[-1], exp_tag)
+        return os.path.join(path, "shards", shard_tag) if shard_tag else path
     
     def _print_summary(self, final_results, dataset_name, output_path, last_question=None, last_response=None):
         """Print evaluation summary"""
@@ -643,54 +850,91 @@ class OfflineVideoEval:
             for duration, acc in stats["duration_accuracy"].items():
                 details = stats["duration_details"][duration]
                 print(f"  {duration}: {acc:.4f} ({details['correct']}/{details['total']})")
-        
+
+        eff = final_results["efficiency"]["overall"]
+        print(f"\nEfficiency (kv_bits={self.kv_bits}):")
+        for key in EFFICIENCY_KEYS:
+            if key in eff:
+                print(f"  {key}: {eff[key]:.4f}")
         print(f"\nResults saved to: {output_path}")
-    
+
+    def experiment_config(self, dataset_name):
+        return {
+            "dataset": dataset_name,
+            "model_path": self.model_path,
+            "max_frames": self.max_frames_num,
+            "block_size": self.block_size,
+            "compress_frame_num": self.compress_frame_num,
+            "compression_method": self.compression_method,
+            "load_dumped": self.load_dumped,
+            "per_frame": self.per_frame,
+            "kv_bits": self.kv_bits,
+            "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 else None,
+            "low_mem_prefill": self.low_mem,
+            "key_channel_norm": self.key_channel_norm if self.kv_bits < 16 else None,
+            "tar_ratio": self.tar_ratio,
+            "query_ratio": self.query_ratio,
+        }
+
     def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
         """
         Run evaluation on the loaded dataset
-        
+
         Args:
             dataset: EvalDataset instance
             dataset_name: Name of the dataset
             output_dir: Directory to save results
             exp_tag: Experiment tag for output naming
-            shard_tag: Shard name; results go to <exp_tag>/shards/<shard_tag> for merge_shards.py
-            
+            shard_tag: Results go to <exp_tag>/shards/<shard_tag> (merge with scripts/merge_shards.py)
+
         Returns:
             Dictionary containing results and accuracy statistics
         """
+        output_path = self.output_path(output_dir, exp_tag, shard_tag)
+        os.makedirs(output_path, exist_ok=True)
+        # One JSON line per finished question, so an interrupted run resumes where it stopped
+        partial_path = os.path.join(output_path, "partial.jsonl")
         results = []
+        if os.path.exists(partial_path):
+            with open(partial_path) as f:
+                results = [json.loads(line) for line in f if line.strip()]
+            print(f"Resuming: {len(results)} samples already done in {partial_path}")
+        done = {(r["video_path"], r["question"]) for r in results}
         last_question, last_response = None, None
-        
+
         print(f"Starting evaluation on {dataset_name} with {len(dataset)} samples...")
 
         for idx, data_item in enumerate(tqdm(dataset, desc=f"Evaluating {dataset_name}", dynamic_ncols=True)):
+            if (data_item["video"], data_item["questions"]) in done:
+                continue
             is_first_sample = (idx == 0)
             question_text = format_question(data_item, dataset_name)
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
             inputs = self.prepare_video_input(data_item["video"], question_text, is_first_sample)
 
             # Choose and run inference method
             start_time = time.time()
             frame_count = inputs["video_grid_thw"][0, 0].item()
-            use_block_processing = (self.block_size > 0 and frame_count > self.block_size and 
+            use_block_processing = (self.block_size > 0 and frame_count > self.block_size and
                                     self.compress_frame_num > 0)
-            
+
             if is_first_sample:
                 print(f"Frame count: {frame_count}, Block size: {self.block_size}, Compress frames: {self.compress_frame_num}")
                 print(f"Using {'Block Processing' if use_block_processing else 'Standard Generation'}")
-            
+
+            self.last_stats = {}
             response = self.block_process(inputs) if use_block_processing else self.generate(inputs)
+            self._sync()
             inference_time = time.time() - start_time
             last_question, last_response = question_text, response
-            
+
             # Evaluate result
             pred_answer = extract_answer(response, dataset_name)
             ground_truth = data_item["answer"]
             is_correct = pred_answer == ground_truth
-            
             task_type = data_item.get("task_type", "unknown")
-            
+
             # Store result
             result = {
                 "video_name": data_item["video_name"],
@@ -701,32 +945,33 @@ class OfflineVideoEval:
                 "is_correct": is_correct,
                 "task_type": task_type,
                 "inference_time": inference_time,
-                "video_path": data_item["video"]
+                "video_path": data_item["video"],
+                "block_processing": use_block_processing,
+                **self.last_stats,
             }
+            if torch.cuda.is_available():
+                # Everything PyTorch allocated on the GPU: weights, inputs, KV cache and metadata, temporaries
+                result["peak_mem_allocated_gib"] = torch.cuda.max_memory_allocated() / GIB
+                result["peak_mem_reserved_gib"] = torch.cuda.max_memory_reserved() / GIB
             if dataset_name == "videomme":
                 result["duration"] = data_item.get("duration")
                 result["choices"] = data_item.get("choices")
             results.append(result)
-            
+            with open(partial_path, "a") as f:
+                f.write(json.dumps(result) + "\n")
+
             if idx % 100 == 0:
                 torch.cuda.empty_cache()
-        
-        experiment_config = {
-            "dataset": dataset_name,
-            "model_path": self.model_path,
-            "max_frames": self.max_frames_num,
-            "block_size": self.block_size,
-            "compress_frame_num": self.compress_frame_num,
-            "compression_method": self.compression_method,
-            "load_dumped": self.load_dumped,
-            "per_frame": self.per_frame
-        }
-        final_results = build_final_results(results, dataset_name, experiment_config)
-        
+
+        # Build final results
+        experiment_config = self.experiment_config(dataset_name)
+        experiment_config["weights_mem_gib"] = self.weights_mem_gib
+        final_results = summarize_results(results, dataset_name, experiment_config)
+
         # Save and print results
-        output_path = self._save_results(final_results, dataset_name, output_dir, exp_tag, shard_tag)
+        save_results(final_results, dataset_name, output_path)
         self._print_summary(final_results, dataset_name, output_path, last_question, last_response)
-        
+
         return final_results
 
 
@@ -769,14 +1014,33 @@ def main():
                         help="Select complete frames instead of individual tokens (for val_norm method)")
     parser.add_argument("--verbose", action="store_true",
                         help="Verbose output")
+
+    # Mixed-precision KV storage
+    parser.add_argument("--kv_bits", type=int, default=16, choices=[16, 4, 2],
+                        help="16: FP16 eviction (original). 4 / 2: keep the selected past tokens in INT4 / INT2 and "
+                             "the recent frames in FP16; block_size / compress_frame_num become FP16-equivalent "
+                             "byte budgets before / after compression")
+    parser.add_argument("--recent_fp16_frames", type=int, default=None,
+                        help="Recent frames kept in FP16 with --kv_bits 4/2 (default: int(query_ratio * block_size))")
+    parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
+                        help="Upload video pixels block by block and compute only the last prefill logit "
+                             "(auto: on iff kv_bits < 16)")
+    parser.add_argument("--no_key_channel_norm", action="store_true",
+                        help="Quantize raw keys instead of per-channel normalized keys")
+    parser.add_argument("--attn_q_chunk", type=int, default=1024,
+                        help="Query chunk of the quantized-KV attention")
+    parser.add_argument("--attn_k_tile", type=int, default=4096,
+                        help="Tokens per dequantized KV tile in the quantized-KV attention")
+
+    # Sharding (one process per GPU; merge with scripts/merge_shards.py)
     parser.add_argument("--num_shards", type=int, default=1,
-                        help="Split the dataset by video into this many shards (merge with scripts/merge_shards.py)")
+                        help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
                         help="Shard evaluated by this process")
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
-    
+
     # Initialize evaluator
     evaluator = OfflineVideoEval(
         model_path=args.model_path,
@@ -789,9 +1053,15 @@ def main():
         adaptive_pooling=args.adaptive_pooling,
         load_dumped=args.load_dumped,
         per_frame=args.per_frame,
-        verbose=args.verbose
+        verbose=args.verbose,
+        kv_bits=args.kv_bits,
+        recent_fp16_frames=args.recent_fp16_frames,
+        low_mem_prefill=args.low_mem_prefill,
+        key_channel_norm=not args.no_key_channel_norm,
+        attn_q_chunk=args.attn_q_chunk,
+        attn_k_tile=args.attn_k_tile
     )
-    
+
     # Load dataset
     dataset = evaluator.load_dataset(args.dataset, args.data_path)
     shard_tag = None
@@ -800,7 +1070,7 @@ def main():
         dataset.data = shard_by_video(dataset.data, args.num_shards, args.shard_index)
         shard_tag = f"shard_{args.shard_index:02d}_of_{args.num_shards:02d}"
         print(f"Shard {args.shard_index}/{args.num_shards}: {len(dataset)} of {total} samples")
-    
+
     if args.verbose:
         print(f"Dataset: {args.dataset}")
         print(f"Number of samples: {len(dataset)}")
@@ -821,8 +1091,10 @@ def main():
         exp_tag=args.exp_tag,
         shard_tag=shard_tag
     )
-    if torch.cuda.is_available():
-        print(f"Peak GPU memory allocated: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+    peak = results["efficiency"]["overall"].get("peak_mem_allocated_gib")
+    if peak is not None:
+        print(f"Peak GPU memory allocated (max over samples): {peak:.2f} GiB "
+              f"(weights {evaluator.weights_mem_gib:.2f} GiB)")
     if args.dataset != "sample":
         print(f"\n=== Evaluation Complete ===")
         print(f"Overall Accuracy: {results['accuracy_statistics']['overall_accuracy']:.4f}")

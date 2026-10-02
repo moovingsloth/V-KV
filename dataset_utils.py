@@ -39,11 +39,10 @@ class EvalDataset(torch.utils.data.IterableDataset):
             raise NotImplementedError(f"Dataset not available: {self.dataset}. Choose from {{videomme, mlvu, egoschema, lvb, sample}}")
     
     def _load_videomme(self):
-        """Load VideoMME dataset"""
-        # Prefer the local parquet (lmms-lab/Video-MME snapshot) so compute nodes never hit the Hub.
-        parquet_path = os.path.join(self.data_path, "videomme", "test-00000-of-00001.parquet")
-        if os.path.exists(parquet_path):
-            data_list = load_dataset("parquet", data_files=parquet_path, split="train")
+        """Load VideoMME dataset (a local copy of the lmms-lab/Video-MME parquet is used when present)"""
+        local_parquet = os.path.join(self.data_path, "videomme", "test-00000-of-00001.parquet")
+        if os.path.exists(local_parquet):
+            data_list = load_dataset("parquet", data_files=local_parquet, split="train")
         else:
             data_list = load_dataset("lmms-lab/Video-MME", split="test")
         results = []
