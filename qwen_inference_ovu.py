@@ -698,8 +698,10 @@ class OfflineVideoEval:
                 # Memory threshold M in tokens: frames per block follow this video's tokens per frame
                 self.block_size = max(2, self.kv_budget // token_per_frame)
                 self.compress_frame_num = max(1, round(self.block_size * self.compress_ratio))
-            use_block_processing = (self.block_size > 0 and frame_count > self.block_size and 
-                                    (self.compress_frame_num > 0 or self.compression_method == "none"))
+            # "none" always prefills through the block path: model.generate() would materialize logits for
+            # every prompt token (up to 25K tokens for short videos here), which does not fit a 24 GB GPU.
+            use_block_processing = (self.compression_method == "none" and self.block_size > 0) or (
+                self.block_size > 0 and frame_count > self.block_size and self.compress_frame_num > 0)
             
             if is_first_sample:
                 print(f"Frame count: {frame_count}, Block size: {self.block_size}, Compress frames: {self.compress_frame_num}")
