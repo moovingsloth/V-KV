@@ -34,7 +34,7 @@ unchanged (≈120 tokens per frame).
 | **Full KV** (job 109471) | 49.9K max | 74.8 | 62.0 | 53.3 | 63.4 | −0.5 |
 | Paper InfiniPot-V | 6K | 74.1 | 60.8 | 53.4 | 62.8 | |
 | **InfiniPot-V, 6K tokens** (109458) | 6000 tokens | 72.8 | 61.3 | 53.3 | 62.5 | −0.3 |
-| InfiniPot-V, 6K frames (109533) | 46 / 34 frames | _pending_ | | | | |
+| **InfiniPot-V, 6K frames** (110007) | 46 / 34 frames | 74.6 | 61.4 | 52.4 | 62.8 | 0.0 |
 | Paper InfiniPot-V | 3K | 73.9 | 57.8 | 51.8 | 61.2 | |
 | **InfiniPot-V, 3K frames** (109532) | 23 / 17 frames | 72.9 | 57.9 | 52.1 | 61.0 | −0.2 |
 | InfiniPot-V, 3K tokens (109472) | 3000 tokens | 69.6 | 58.7 | 52.8 | 60.3 | −0.9 |
@@ -48,17 +48,23 @@ Ablations at 6K tokens (paper setting except for the listed change):
 | repository defaults: 128×28×28 pixels, r = 0.25, no pooling, block 48 / 36 (109349) | 72.9 | 59.8 | 52.0 | 61.6 | −0.9 |
 | repository defaults, block 24 / 18 (109348) | 71.1 | 58.0 | 50.6 | 59.9 | (3K: −1.3 vs paper) |
 
+The first 6K frame-block run (job 109533) ran out of memory: a short video that fits in one 46-frame block
+(up to 33K tokens) went through `model.generate()`, whose prompt × vocabulary logits do not fit 24 GB. Such videos
+are now prefilled as one uncompressed block (greedy decoding either way), and job 110007 completed.
+
 ### Assessment
 
 - Full KV matches the paper within 0.5 points on average (short +0.1, medium −0.1); the evaluation pipeline
   (frame sampling, prompt, answer extraction) agrees with the paper's. Long is 1.7 below, about one standard
   error of a 900-question split (≈1.6 points). Full KV here prefills in 32-frame chunks (exact causal attention)
   and decodes greedily without the model's `generate()` (see below).
-- InfiniPot-V with the paper's hyper-parameters reproduces Table 2: 6K is 0.3 below and 3K (frame budget)
-  is 0.2 below on average, both inside one standard error of 2700 questions (≈0.9 points).
-- Reading the budget as frames at 130 tokens per frame matches the paper's short-video numbers
-  (3K: 72.9 vs 73.9, against 69.6 with a token budget); medium and long are unaffected because they already have
-  ≈120–130 tokens per frame.
+- InfiniPot-V with the paper's hyper-parameters and a frame budget at 130 tokens per frame reproduces Table 2:
+  6K matches the paper's average exactly (62.8; S/M/L +0.5 / +0.6 / −1.0) and 3K is 0.2 below (61.0 vs 61.2).
+  Every split is within one standard error of a 900-question split (≈1.6 points).
+- The frame reading of the budget is what matches the paper's short videos: with a token budget, short videos
+  (321 tokens per frame on average) keep far fewer frames, and short accuracy drops to 72.8 (6K) / 69.6 (3K)
+  against the paper's 74.1 / 73.9; with frame blocks it is 74.6 / 72.9. Medium and long are nearly unaffected
+  because they already have ≈120–130 tokens per frame.
 - Adaptive pooling (+0.9, mostly long +1.9) and r = 0.125 (+0.8) both help, as the paper reports.
 
 ## Code changes needed
