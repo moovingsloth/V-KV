@@ -106,7 +106,8 @@ def process_kv_cache(
             # tar part
             if tar_ratio > 0:
                 tar_budget = compress_frame_num * token_per_frame - attn_budget
-                query_frame = int(current_frame_num * query_ratio)
+                # At least one recent frame: with 0, the [-0:] slices below would select every frame
+                query_frame = max(1, int(current_frame_num * query_ratio))
                 query_length = int(query_frame * token_per_frame)
                 total_length = key_states_to_compress.shape[2]
                 
