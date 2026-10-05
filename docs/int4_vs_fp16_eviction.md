@@ -35,8 +35,9 @@ from their dequantized values. New tokens are quantized once and never re-quanti
 
 B − A = +1.0 (paired: 119 questions fixed, 92 broken, McNemar p = 0.07). Short +0.0 (most short videos fit in one
 block and are never compressed), medium +1.8, long +1.2. At the same KV bytes INT4 is 0.4 above the paper's 6K row
-(which uses adaptive pooling) and 0.2 below this repository's Full KV (63.4). Per head INT4 keeps 17.1K vision tokens
-on average (13.7K INT4 + 3.4K FP16) against FP16's frame budget; prefill 18.1 s vs 15 s per question, peak 20.2 GiB.
+(which uses adaptive pooling) and 0.2 below this repository's Full KV (63.4). Mean over questions (short videos that fit in
+one block keep everything in both modes): vision tokens kept per head 17.1K (13.7K INT4 + 3.4K FP16) vs 8.3K,
+KV 421 MB vs 474 MB, prefill 18.1 s vs 14.5 s, decode 0.22 s vs 0.08 s, peak GPU memory 20.2 vs 20.4 GiB.
 
 ## Follow-up controls (B > A, submitted: jobs 110210, 110211)
 | Run | What it separates |
