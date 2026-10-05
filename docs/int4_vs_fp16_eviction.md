@@ -1,0 +1,40 @@
+# INT4 KV storage vs FP16 eviction at the paper's budgets (Video-MME, Qwen2-VL-7B)
+
+Question: at the same KV bytes, is it better to keep N tokens in FP16 (InfiniPot-V eviction) or about 3.5 N tokens in
+INT4 (`--kv_bits 4`, same TaR + VaN selection)? Earlier evidence (PR #1, Qwen2.5-VL-7B, repository setting, block
+32 / 24): INT4 65.0 vs FP16 60.8 (+4.2, McNemar p = 3e-11), INT2 59.8. That setting is not in the paper, so the
+comparison is repeated in the paper-matched setting reproduced in `docs/reproduction_videomme.md`.
+
+## Setup
+- Qwen2-VL-7B-Instruct, Video-MME without subtitles (2700 questions), paper sampling
+  (`--video_max_pixels 0 --video_total_pixels $((24576*28*28))`), α = 0.5, r = 0.125.
+- Budgets are the paper's 6K / 3K read as frames at 130 tokens per frame: 46 / 34 and 23 / 17 frames. For INT4 these
+  are FP16-equivalent byte budgets, so both modes hold the same KV bytes.
+- No adaptive pooling in either mode: the INT path keeps tokens per head by bytes, not whole frames, so the frame-grid
+  pooling cannot be applied without changing the method.
+- Byte cost per token and KV head: FP16 512 B (K + V, 128 dims), INT4 148 B (4-bit codes, fp16 scale / zero per
+  64 values, int32 position), so one FP16 token buys about 3.5 INT4 tokens. The most recent 5 frames (TaR queries)
+  stay FP16 in both modes.
+
+## Selection in the INT path
+Same scores as the FP16 path: TaR (negative cosine to the same patch of the recent frames) and VaN (value norm).
+The TaR share of the past budget is the original α converted to past tokens (6K: (0.5·34 − 5) / (34 − 5) = 41 %),
+the rest is filled by VaN. Differences: more tokens are kept (byte budget), and already stored tokens are re-scored
+from their dequantized values. New tokens are quantized once and never re-quantized.
+
+## Results (4 × RTX 3090 per run, 4 shards)
+| Run | Budget | Short | Medium | Long | Avg |
+|---|---|---|---|---|---|
+| Paper InfiniPot-V (pooling) | 6K | 74.1 | 60.8 | 53.4 | 62.8 |
+| Reproduced (pooling, frame budget) | 6K | 74.6 | 61.4 | 52.4 | 62.8 |
+| A: FP16 eviction, no pooling (job 110136) | 46 / 34 | 74.4 | 60.7 | 51.4 | 62.2 |
+| B: INT4, no pooling (job 110137) | 46 / 34 FP16 bytes | _running_ | | | |
+| Paper InfiniPot-V (pooling) | 3K | 73.9 | 57.8 | 51.8 | 61.2 |
+| FP16 eviction, no pooling (job 110138) | 23 / 17 | _running_ | | | |
+| INT4, no pooling (job 110139) | 23 / 17 FP16 bytes | _running_ | | | |
+
+## Follow-up controls (run if B > A)
+| Run | What it separates |
+|---|---|
+| FP16 with INT4's token count: block 117 / compress 105, 5 recent query frames (`--query_ratio 0.045`) | quantization cost at an equal token set (≈ B − this) |
+| INT4 `--compression_method infinipot-v-randextra`: the tokens FP16 eviction keeps, plus random extras | whether the extra 2.5× tokens need to be chosen by score |
