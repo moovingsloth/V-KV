@@ -30,14 +30,19 @@ from their dequantized values. New tokens are quantized once and never re-quanti
 | A: FP16 eviction, no pooling (job 110136) | 46 / 34 | 74.4 | 60.7 | 51.4 | 62.2 |
 | **B: INT4, no pooling** (job 110137) | 46 / 34 FP16 bytes | 74.4 | 62.4 | 52.7 | **63.2** |
 | Paper InfiniPot-V (pooling) | 3K | 73.9 | 57.8 | 51.8 | 61.2 |
-| FP16 eviction, no pooling (job 110138) | 23 / 17 | _running_ | | | |
-| INT4, no pooling (job 110139) | 23 / 17 FP16 bytes | _running_ | | | |
+| FP16 eviction, no pooling (job 110138) | 23 / 17 | 72.7 | 57.8 | 51.1 | 60.5 |
+| **INT4, no pooling** (job 110139) | 23 / 17 FP16 bytes | 74.2 | 60.3 | 53.0 | **62.5** |
 
 B − A = +1.0 (paired: 119 questions fixed, 92 broken, McNemar p = 0.07). Short +0.0 (most short videos fit in one
 block and are never compressed), medium +1.8, long +1.2. At the same KV bytes INT4 is 0.4 above the paper's 6K row
 (which uses adaptive pooling) and 0.2 below this repository's Full KV (63.4). Mean over questions (short videos that fit in
 one block keep everything in both modes): vision tokens kept per head 17.1K (13.7K INT4 + 3.4K FP16) vs 8.3K,
 KV 421 MB vs 474 MB, prefill 18.1 s vs 14.5 s, decode 0.22 s vs 0.08 s, peak GPU memory 20.2 vs 20.4 GiB.
+
+At 3K the gain is larger: INT4 − FP16 = +2.0 (158 fixed, 104 broken, McNemar p = 0.001; short +1.6, medium +2.6,
+long +1.9). INT4 at 3K is 1.3 above the paper's 3K row and statistically tied with FP16 at 6K (+0.3, p = 0.52), i.e.
+the same accuracy with half the KV memory (230 MB vs 474 MB mean). Cost at 3K: 10.5K vs 4.3K vision tokens per head,
+prefill 19.0 s vs 15.5 s, decode 0.17 s vs 0.07 s, peak GPU memory 18.7 vs 18.9 GiB.
 
 ## Follow-up controls (B > A, submitted: jobs 110210, 110211)
 | Run | What it separates |
