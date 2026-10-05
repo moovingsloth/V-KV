@@ -28,12 +28,17 @@ from their dequantized values. New tokens are quantized once and never re-quanti
 | Paper InfiniPot-V (pooling) | 6K | 74.1 | 60.8 | 53.4 | 62.8 |
 | Reproduced (pooling, frame budget) | 6K | 74.6 | 61.4 | 52.4 | 62.8 |
 | A: FP16 eviction, no pooling (job 110136) | 46 / 34 | 74.4 | 60.7 | 51.4 | 62.2 |
-| B: INT4, no pooling (job 110137) | 46 / 34 FP16 bytes | _running_ | | | |
+| **B: INT4, no pooling** (job 110137) | 46 / 34 FP16 bytes | 74.4 | 62.4 | 52.7 | **63.2** |
 | Paper InfiniPot-V (pooling) | 3K | 73.9 | 57.8 | 51.8 | 61.2 |
 | FP16 eviction, no pooling (job 110138) | 23 / 17 | _running_ | | | |
 | INT4, no pooling (job 110139) | 23 / 17 FP16 bytes | _running_ | | | |
 
-## Follow-up controls (run if B > A)
+B − A = +1.0 (paired: 119 questions fixed, 92 broken, McNemar p = 0.07). Short +0.0 (most short videos fit in one
+block and are never compressed), medium +1.8, long +1.2. At the same KV bytes INT4 is 0.4 above the paper's 6K row
+(which uses adaptive pooling) and 0.2 below this repository's Full KV (63.4). Per head INT4 keeps 17.1K vision tokens
+on average (13.7K INT4 + 3.4K FP16) against FP16's frame budget; prefill 18.1 s vs 15 s per question, peak 20.2 GiB.
+
+## Follow-up controls (B > A, submitted: jobs 110210, 110211)
 | Run | What it separates |
 |---|---|
 | FP16 with INT4's token count: block 117 / compress 105, 5 recent query frames (`--query_ratio 0.045`) | quantization cost at an equal token set (≈ B − this) |
