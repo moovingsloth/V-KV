@@ -44,7 +44,20 @@ long +1.9). INT4 at 3K is 1.3 above the paper's 3K row and statistically tied wi
 the same accuracy with half the KV memory (230 MB vs 474 MB mean). Cost at 3K: 10.5K vs 4.3K vision tokens per head,
 prefill 19.0 s vs 15.5 s, decode 0.17 s vs 0.07 s, peak GPU memory 18.7 vs 18.9 GiB.
 
-## Follow-up controls (B > A, submitted: jobs 110210, 110211)
+## Follow-up controls (B > A)
+
+| Run | Short | Medium | Long | Avg | KV (mean) |
+|---|---|---|---|---|---|
+| B: INT4 6K | 74.4 | 62.4 | 52.7 | 63.2 | 421 MB |
+| FP16 with INT4's token count (job 110210) | 74.7 | 62.1 | 52.6 | 63.1 | 966 MB |
+| INT4 6K, InfiniPot-V core + random extras (job 110211) | _running_ | | | | |
+
+**Quantization costs nothing measurable.** With the token count matched (16.8K vs 17.1K vision tokens per head),
+INT4 and FP16 answer differently on only 62 of 2700 questions (32 vs 30, +0.1, McNemar p = 0.90), while INT4 uses
+2.3× less KV memory. The INT4 gain over FP16 eviction comes from keeping more tokens, not from anything else.
+
+Design of the controls:
+
 | Run | What it separates |
 |---|---|
 | FP16 with INT4's token count: block 117 / compress 105, 5 recent query frames (`--query_ratio 0.045`) | quantization cost at an equal token set (≈ B − this) |
