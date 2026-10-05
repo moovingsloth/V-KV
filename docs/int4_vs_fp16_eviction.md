@@ -50,11 +50,22 @@ prefill 19.0 s vs 15.5 s, decode 0.17 s vs 0.07 s, peak GPU memory 18.7 vs 18.9 
 |---|---|---|---|---|---|
 | B: INT4 6K | 74.4 | 62.4 | 52.7 | 63.2 | 421 MB |
 | FP16 with INT4's token count (job 110210) | 74.7 | 62.1 | 52.6 | 63.1 | 966 MB |
-| INT4 6K, InfiniPot-V core + random extras (job 110211) | _running_ | | | | |
+| INT4 6K, InfiniPot-V core + random extras (job 110211) | 74.4 | 61.9 | 52.8 | 63.0 | 421 MB |
 
 **Quantization costs nothing measurable.** With the token count matched (16.8K vs 17.1K vision tokens per head),
 INT4 and FP16 answer differently on only 62 of 2700 questions (32 vs 30, +0.1, McNemar p = 0.90), while INT4 uses
 2.3× less KV memory. The INT4 gain over FP16 eviction comes from keeping more tokens, not from anything else.
+
+**The extra tokens do not need to be chosen by score.** Keeping the InfiniPot-V core (what FP16 eviction keeps) and
+filling the rest of the byte budget with random tokens gives 63.0 vs 63.2 with score-ranked extras (61 vs 65
+questions, −0.1, p = 0.79); short videos are identical because their candidates fit in the INT4 budget.
+
+## Conclusion
+At the paper's budgets, storing InfiniPot-V's evicted cache in INT4 instead of FP16 raises Video-MME accuracy at the
+same KV bytes (+1.0 at 6K, +2.0 at 3K, the latter p = 0.001), reaches FP16-6K accuracy with the 3K budget, and beats
+the paper's pooled InfiniPot-V rows (6K 63.2 vs 62.8, 3K 62.5 vs 61.2). The gain is the larger number of tokens kept:
+quantization error is negligible at an equal token count, and which extra tokens are kept beyond InfiniPot-V's own
+selection hardly matters. Costs: prefill +20–25 %, decode about 2.5× slower (dequantization), peak GPU memory unchanged.
 
 Design of the controls:
 
