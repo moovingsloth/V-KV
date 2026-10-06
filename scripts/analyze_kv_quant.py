@@ -67,65 +67,43 @@ class Analyzer:
         self.samples = {}
         self.meta = {}
 
-    def attend(self, q, k, v, scaling, keep=None):
-        """q [Hq, Q, D], k/v [Hk, L, D] float32; keep: bool [Hk, L] or None. Causal over the trailing Q keys."""
-        Hq, Q, _ = q.shape
-        L = k.shape[1]
-        kr = k.repeat_interleave(self.n_rep, 0)
-        vr = v.repeat_interleave(self.n_rep, 0)
-        logits = torch.einsum("hqd,hkd->hqk", q, kr) * scaling
-        causal = torch.ones(Q, L, dtype=torch.bool, device=q.device).tril(L - Q)
-        mask = causal.unsqueeze(0)
-        if keep is not None:
-            mask = mask & keep.repeat_interleave(self.n_rep, 0).unsqueeze(1)
-        logits = logits.masked_fill(~mask, float("-inf"))
-        p = logits.softmax(-1)
-        return torch.einsum("hqk,hkd->hqd", p, vr), p
+    def attend_head(self, qh, kh, vh, scaling, keeph=None):
+        """qh [n_rep, Q, D] queries sharing one KV head, kh/vh [L, D]; keeph bool [L]. Causal over the last Q keys."""
+        Q, L = qh.shape[1], kh.shape[0]
+        logits = torch.einsum("hqd,kd->hqk", qh, kh) * scaling
+        mask = torch.ones(Q, L, dtype=torch.bool, device=qh.device).tril(L - Q)
+        if keeph is not None:
+            mask = mask & keeph.unsqueeze(0)
+        p = logits.masked_fill_(~mask.unsqueeze(0), float("-inf")).softmax(-1)
+        return torch.einsum("hqk,kd->hqd", p, vh), p
 
     def hook(self, module, query, key, value, scaling):
+        # One KV head (n_rep query heads) at a time keeps the [heads, Q, L] attention small on a 24 GB GPU
         layer = module.layer_idx
-        q = query[0].float()
-        k = key[0].float()
-        v = value[0].float()
+        q, k, v = query[0].float(), key[0].float(), value[0].float()
         s0, s1 = self.vis
-        T = self.T
-        nv = s1 - s0
-        ref, p_ref = self.attend(q, k, v, scaling)
-        ref_norm = ref.norm(dim=-1).clamp_min(1e-9)
-
-        def out_err(o):
-            return float(((o - ref).norm(dim=-1) / ref_norm).mean())
-
-        def kl(p):
-            return float((p_ref * (p_ref.clamp_min(1e-12).log() - p.clamp_min(1e-12).log())).sum(-1).mean())
-
+        T, nv, Hk = self.T, s1 - s0, k.shape[0]
         kv_, vv_ = k[:, s0:s1], v[:, s0:s1]
         row = {"video": self.meta["video"], "duration": self.meta["duration"], "layer": layer, "n_vision": nv,
                "tokens_per_frame": T}
-        quant = {}
+
+        quant, kfull, vfull = {}, {}, {}
         for b in BITS:
             kq_raw, kq, vq = qdq(kv_, b), qdq_key(kv_, b), qdq(vv_, b)
             quant[b] = (kq, vq)
             row[f"sqnr_k_raw_int{b}"] = sqnr_db(kv_, kq_raw)
             row[f"sqnr_k_int{b}"] = sqnr_db(kv_, kq)
             row[f"sqnr_v_int{b}"] = sqnr_db(vv_, vq)
-            for name, kk, vv in (("k", kq, vv_), ("v", kv_, vq), ("kv", kq, vq)):
-                k2, v2 = k.clone(), v.clone()
-                k2[:, s0:s1], v2[:, s0:s1] = kk, vv
-                o, p = self.attend(q, k2, v2, scaling)
-                row[f"err_{name}_int{b}"] = out_err(o)
-                if name == "kv":
-                    row[f"kl_kv_int{b}"] = kl(p)
-                    top_ref = p_ref[..., s0:s1].topk(min(64, nv), -1).indices
-                    top_q = p[..., s0:s1].topk(min(64, nv), -1).indices
-                    row[f"top64_overlap_int{b}"] = float(
-                        (top_ref.unsqueeze(-1) == top_q.unsqueeze(-2)).any(-1).float().mean())
+            kfull[b], vfull[b] = k.clone(), v.clone()
+            kfull[b][:, s0:s1], vfull[b][:, s0:s1] = kq, vq
+            del kq_raw
+
         # Equal bytes: FP16 N tokens vs INT4 / INT2 with as many tokens as the same bytes buy (VaN ranking)
-        van = vv_.norm(dim=-1)  # [Hk, nv]
-        order = van.argsort(dim=-1, descending=True)
+        order = vv_.norm(dim=-1).argsort(dim=-1, descending=True)
         fp16_b = 2 * k.shape[-1] * 2
         ratio = {16: 1.0, 4: fp16_b / quant_token_bytes(k.shape[-1], 4, GROUP),
                  2: fp16_b / quant_token_bytes(k.shape[-1], 2, GROUP)}
+        keeps = {}
         for bname, C in BUDGET_FRAMES.items():
             n16 = min(nv, C * T)
             for b in (16, 4, 2):
@@ -133,19 +111,51 @@ class Analyzer:
                 keep = torch.ones_like(k[..., 0], dtype=torch.bool)
                 keep[:, s0:s1] = False
                 keep.scatter_(1, s0 + order[:, :n], True)
-                k2, v2 = k.clone(), v.clone()
-                if b < 16:
-                    k2[:, s0:s1], v2[:, s0:s1] = quant[b]
-                o, p = self.attend(q, k2, v2, scaling, keep)
-                row[f"eq_{bname}_int{b}_err"] = out_err(o)
+                keeps[(bname, b)] = keep
                 row[f"eq_{bname}_int{b}_tokens"] = n
+
+        # name -> (keys, values, keep mask)
+        variants = {}
+        for b in BITS:
+            variants[f"err_k_int{b}"] = (kfull[b], v, None)
+            variants[f"err_v_int{b}"] = (k, vfull[b], None)
+            variants[f"err_kv_int{b}"] = (kfull[b], vfull[b], None)
+        for (bname, b), keep in keeps.items():
+            kk, vv = (k, v) if b == 16 else (kfull[b], vfull[b])
+            variants[f"eq_{bname}_int{b}_err"] = (kk, vv, keep)
+            if b < 16:  # same tokens in FP16: separates eviction from quantization noise
+                variants[f"eq_{bname}_int{b}_fp16tok_err"] = (k, v, keep)
+
+        acc = {name: 0.0 for name in variants}
+        for b in BITS:
+            acc[f"kl_kv_int{b}"] = acc[f"top64_overlap_int{b}"] = 0.0
+        for key_ in keeps:
+            acc[f"eq_{key_[0]}_int{key_[1]}_mass"] = 0.0
+        topn = min(64, nv)
+        for h in range(Hk):
+            qh = q[h * self.n_rep:(h + 1) * self.n_rep]
+            ref, p_ref = self.attend_head(qh, k[h], v[h], scaling)
+            ref_norm = ref.norm(dim=-1).clamp_min(1e-9)
+            p_vis = p_ref[..., s0:s1]
+            vis_mass = p_vis.sum(-1).clamp_min(1e-12)
+            top_ref = p_vis.topk(topn, -1).indices
+            for name, (kk, vv, keep) in variants.items():
+                o, p = self.attend_head(qh, kk[h], vv[h], scaling, None if keep is None else keep[h])
+                acc[name] += float(((o - ref).norm(dim=-1) / ref_norm).mean()) / Hk
+                if name.startswith("err_kv_int"):
+                    b = name[-1]
+                    acc[f"kl_kv_int{b}"] += float((p_ref * (p_ref.clamp_min(1e-12).log()
+                                                            - p.clamp_min(1e-12).log())).sum(-1).mean()) / Hk
+                    top_q = p[..., s0:s1].topk(topn, -1).indices
+                    acc[f"top64_overlap_int{b}"] += float(
+                        (top_ref.unsqueeze(-1) == top_q.unsqueeze(-2)).any(-1).float().mean()) / Hk
+                del o, p
+            for (bname, b), keep in keeps.items():
                 # Attention mass the kept vision tokens carry in the full-cache attention
-                kept_r = keep.repeat_interleave(self.n_rep, 0).unsqueeze(1)[..., s0:s1]
-                row[f"eq_{bname}_int{b}_mass"] = float(
-                    ((p_ref[..., s0:s1] * kept_r).sum(-1) / p_ref[..., s0:s1].sum(-1).clamp_min(1e-12)).mean())
-                if b < 16:  # same tokens in FP16: separates eviction from quantization noise
-                    o16, _ = self.attend(q, k, v, scaling, keep)
-                    row[f"eq_{bname}_int{b}_fp16tok_err"] = out_err(o16)
+                acc[f"eq_{bname}_int{b}_mass"] += float(
+                    ((p_vis * keep[h, s0:s1]).sum(-1) / vis_mass).mean()) / Hk
+            del ref, p_ref, p_vis
+        row.update(acc)
         self.rows.append(row)
         if self.meta.get("sample") and layer in SAMPLE_LAYERS:
             g = torch.Generator(device="cpu").manual_seed(layer)
@@ -222,6 +232,8 @@ def main():
         print(f"[{i + 1}/{len(picked)}] {item['duration']} {an.meta['video']}: {frames} frames x {T} tokens", flush=True)
         del pkv
         torch.cuda.empty_cache()
+        with open(os.path.join(args.out, "metrics.json"), "w") as f:  # after every video, so partial runs keep data
+            json.dump(an.rows, f)
 
     with open(os.path.join(args.out, "metrics.json"), "w") as f:
         json.dump(an.rows, f)

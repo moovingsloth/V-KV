@@ -16,5 +16,5 @@ export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export TMPDIR=/data/dlehddnjs245/tmp/slurm-${SLURM_JOB_ID:?}
 mkdir -p "$TMPDIR"
 trap 'rm -rf "$TMPDIR"' EXIT
-export PYTHONUNBUFFERED=1 OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}" TOKENIZERS_PARALLELISM=false
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTHONUNBUFFERED=1 OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}" TOKENIZERS_PARALLELISM=false
 .venv/bin/python scripts/analyze_kv_quant.py --model_path "$MODEL_PATH" --out "${OUT:-results/kv_quant_analysis}" "$@"

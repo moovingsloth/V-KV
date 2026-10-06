@@ -145,7 +145,8 @@ def fig_accuracy_vs_error(rows, acc, out):
         ax.annotate(f"{'FP16' if b == 16 else f'INT{b}'} {bud}", (e, a), textcoords="offset points", xytext=(6, 4))
     ax.set_xlabel("mean attention output error at equal bytes (analysis)")
     ax.set_ylabel("Video-MME accuracy (%) (full runs)")
-    ax.set_title("Lower attention error ↔ higher accuracy"); ax.grid(alpha=0.3)
+    ax.set_title("Accuracy vs equal-byte attention error\n(FP16 / INT4 follow the error; INT2 falls far below)", fontsize=10)
+    ax.grid(alpha=0.3)
     fig.tight_layout(); fig.savefig(out, dpi=110); plt.close(fig)
 
 
