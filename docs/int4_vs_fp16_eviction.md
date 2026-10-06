@@ -104,6 +104,13 @@ The same bytes spent on more INT4 tokens (B above) remain better: against INT4 w
 B is +1.2 at 6K (122 vs 90, p = 0.03) and +1.9 at 3K (167 vs 115, p = 0.002), at 3.1–3.3× the KV bytes. So INT4
 offers two uses of the saved memory: keep InfiniPot-V's accuracy at 0.28× the KV, or keep the KV and gain 1–2 points.
 
+## Figures
+`scripts/plot_fp16_vs_int4.py` (numbers from the tables above).
+
+![FP16 vs INT4, same tokens](figures/fp16_vs_int4_same_tokens.png)
+
+![FP16 vs INT4, same KV memory](figures/fp16_vs_int4_same_memory.png)
+
 ## Conclusion
 At the paper's budgets, storing InfiniPot-V's evicted cache in INT4 instead of FP16 raises Video-MME accuracy at the
 same KV bytes (+1.0 at 6K, +2.0 at 3K, the latter p = 0.001), reaches FP16-6K accuracy with the 3K budget, and beats
