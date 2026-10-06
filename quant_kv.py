@@ -275,6 +275,8 @@ class QuantKVLayer:
         fp_bytes = 2 * H * D * self.fp_k.element_size() * (sys_len + recent_frames * T)
         budget = target_bytes - fp_bytes - stat_bytes
         keep = max(0, budget // (H * cache.quant_token_bytes))
+        # Past tokens FP16 eviction would keep in the same bytes (the "core" of infinipot-v-randextra)
+        self.core_keep = max(0, budget // (2 * H * D * self.fp_k.element_size()))
 
         n_prev = self.num_quant()
         n_cand = n_prev + n_old
@@ -315,6 +317,14 @@ class QuantKVLayer:
     def _select(self, keep, method, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T):
         """Indices [1, H, keep] into [stored tokens, FP16 candidates] (unsorted)"""
         H = all_pos.shape[1]
+        if method == "infinipot-v-randextra":
+            # Control: the tokens FP16 eviction would keep (InfiniPot-V top core_keep), plus random others for the
+            # rest of the byte budget. Separates "more tokens" from "the extra tokens chosen by score".
+            core = self._select(min(self.core_keep, keep), "infinipot-v", tar_share, old_k, old_v, all_pos,
+                                recent_k, recent_frames, T)
+            score = torch.rand(all_pos.shape, generator=self.cache.rng).to(all_pos.device)
+            score.scatter_(2, core, float("inf"))
+            return score.topk(keep, dim=2).indices
         if method == "swa":
             return all_pos.float().topk(keep, dim=2).indices
         if method == "uniform":
@@ -361,7 +371,8 @@ class QuantizedKVCache:
 
     def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, bits: int, sys_len: int,
                  group_size: int = GROUP_SIZE, key_channel_norm: bool = True, q_chunk: int = 1024,
-                 k_tile: int = 4096, use_flash: Optional[bool] = None, fp_elem_bytes: int = FP16_BYTES):
+                 k_tile: int = 4096, use_flash: Optional[bool] = None, fp_elem_bytes: int = FP16_BYTES,
+                 seed: int = 0):
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
         assert head_dim % group_size == 0, f"head_dim {head_dim} must be a multiple of {group_size}"
         self.bits, self.group_size = bits, group_size
@@ -372,6 +383,7 @@ class QuantizedKVCache:
         self.use_flash = use_flash
         self.fp_elem_bytes = fp_elem_bytes
         self.quant_token_bytes = quant_token_bytes(head_dim, bits, group_size)
+        self.rng = torch.Generator().manual_seed(seed)  # infinipot-v-randextra only
         self.layers = [QuantKVLayer(self) for _ in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)

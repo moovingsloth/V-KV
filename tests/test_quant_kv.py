@@ -209,6 +209,31 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(tar_share_of_past(1.0, 24, 8), 1.0)
         self.assertEqual(tar_share_of_past(0.5, 8, 8), 0.0)
 
+    def test_randextra_keeps_infinipot_core(self):
+        """infinipot-v-randextra = the infinipot-v selection of core_keep tokens plus random others, reproducibly"""
+        T, block, sys_len, H, D, R = 6, 8, 3, 2, 64, 2
+        g = torch.Generator().manual_seed(7)
+        keys = torch.randn(1, H, sys_len + block * T, D, generator=g)
+        values = torch.randn(1, H, sys_len + block * T, D, generator=g)
+        n_old = (block - R) * T
+        args = (keys[:, :, sys_len:sys_len + n_old], values[:, :, sys_len:sys_len + n_old],
+                torch.arange(sys_len, sys_len + n_old, dtype=torch.int32).view(1, 1, -1).expand(1, H, -1),
+                keys[:, :, sys_len + n_old:], R, T)
+        picks = []
+        for _ in range(2):
+            cache = QuantizedKVCache(1, H, D, 4, sys_len=sys_len, use_flash=False, fp_elem_bytes=4, seed=3)
+            cache.update(keys, values, 0)
+            layer = cache.layers[0]
+            layer.core_keep = 10
+            core = layer._select(10, "infinipot-v", 0.25, *args)
+            sel = layer._select(25, "infinipot-v-randextra", 0.25, *args)
+            self.assertEqual(sel.shape[-1], 25)
+            for h in range(H):
+                self.assertTrue(set(core[0, h].tolist()) <= set(sel[0, h].tolist()), f"head {h}")
+                self.assertEqual(len(set(sel[0, h].tolist())), 25)
+            picks.append(sel)
+        self.assertTrue(torch.equal(picks[0], picks[1]))
+
     def test_swa_keeps_most_recent(self):
         cache = QuantizedKVCache(1, 2, 64, 4, sys_len=2, use_flash=False, fp_elem_bytes=4)
         _fill(cache, 2 + 8 * 4)
