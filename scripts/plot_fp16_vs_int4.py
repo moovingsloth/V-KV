@@ -9,7 +9,7 @@ fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_comp
 - FP16: InfiniPot-V with adaptive pooling (paper setting; jobs 109532 / 110007).
 - INT4: the same, kept tokens stored in INT4 (--kept_kv_bits 4; 110351 / 110350). KV is computed from
   the INT4 storage size.
-- INT4 (more tokens): FP16's KV bytes, INT4 keeps more tokens (--kv_bits 4; 110139 / 110137). This path has no
+- INT4 (FP16 budget): FP16's KV bytes, INT4 keeps more tokens (--kv_bits 4; 110139 / 110137). This path has no
   adaptive pooling, so it runs without it.
 KV is the mean over questions.
 """
@@ -27,7 +27,7 @@ BUDGETS = ("3K", "6K")
 METHODS = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 61.0, None, None), "6K": (474, 62.8, None, None)}),
     "INT4": ("#DD8452", "s", {"3K": (70, 61.7, 0.7, "0.06"), "6K": (134, 63.1, 0.3, "0.52")}),
-    "INT4 (more tokens)": ("#55A868", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
+    "INT4 (FP16 budget)": ("#55A868", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
 }
 
 plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,

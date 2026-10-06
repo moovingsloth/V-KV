@@ -105,10 +105,11 @@ B is +1.2 at 6K (122 vs 90, p = 0.03) and +1.9 at 3K (167 vs 115, p = 0.002), at
 offers two uses of the saved memory: keep InfiniPot-V's accuracy at 0.28× the KV, or keep the KV and gain 1–2 points.
 
 ## Figures
-`scripts/plot_fp16_vs_int4.py` (PNG and PDF). Memory is the KV cache. FP16 and INT4 are the paper setting with adaptive
-pooling (the better of the two settings); "INT4 (more tokens)" keeps more tokens in FP16's KV bytes and has no pooling, since the INT path does not support
-it. INT4 KV is computed from its INT4 storage size. Deltas in the table are paired against FP16 with
-pooling (INT4 more tokens vs FP16 with pooling: 3K +1.6, p = 0.02; 6K +0.4, p = 0.59).
+`scripts/plot_fp16_vs_int4.py` (PNG and PDF). Memory is the KV cache. FP16 and INT4 use the paper setting with
+adaptive pooling, the better of the two settings. INT4 (FP16 budget) gets the same KV memory budget as FP16 and
+therefore keeps more tokens; it runs without pooling, which the INT path does not support. INT4 memory is computed
+from its INT4 storage size. Table deltas are paired against FP16 with pooling (INT4 (FP16 budget): 3K +1.6,
+p = 0.02; 6K +0.4, p = 0.59).
 
 ![FP16 vs INT4: accuracy vs KV cache](figures/fp16_vs_int4.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
