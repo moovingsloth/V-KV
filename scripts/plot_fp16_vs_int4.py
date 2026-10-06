@@ -3,7 +3,8 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
 
     python scripts/plot_fp16_vs_int4.py [--out docs/figures]
 
-fp16_vs_int4.png / .pdf: accuracy vs KV cache, the 3K and 6K budgets of each method joined by a line.
+fp16_vs_int4.png / .pdf: accuracy vs KV cache, the 3K and 6K budgets of each method joined by a line
+(also INT2 (FP16 budget)).
 fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_compare.py).
 
 - FP16: InfiniPot-V with adaptive pooling (paper setting; jobs 109532 / 110007).
@@ -29,25 +30,31 @@ METHODS = {
     "INT4": ("#DD8452", "s", {"3K": (70, 61.7, 0.7, "0.06"), "6K": (134, 63.1, 0.3, "0.52")}),
     "INT4 (FP16 budget)": ("#55A868", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
 }
+# Figure only (not in the table): INT2 with the FP16 memory budget, no pooling (jobs 110266 / 110265)
+FIGURE_ONLY = {
+    "INT2 (FP16 budget)": ("#C44E52", "D", {"3K": (216, 53.8, None, None), "6K": (394, 58.8, None, None)}),
+}
 
 plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,
                      "legend.fontsize": 8.5, "pdf.fonttype": 42, "ps.fonttype": 42})
 
 
 def figure(out):
-    fig, ax = plt.subplots(figsize=(3.2, 2.5))
-    for method, (color, marker, pts) in METHODS.items():
+    fig, ax = plt.subplots(figsize=(3.2, 2.7))
+    for method, (color, marker, pts) in {**METHODS, **FIGURE_ONLY}.items():
         xs = [pts[b][0] for b in BUDGETS]
         ys = [pts[b][1] for b in BUDGETS]
         ax.plot(xs, ys, color=color, linewidth=1.5, zorder=2)
-        ax.scatter(xs, ys, s=42, color=color, marker=marker, edgecolors="white", linewidths=1.2, zorder=3,
+        ax.scatter(xs, ys, s=36 if marker == "D" else 42, color=color, marker=marker, edgecolors="white", linewidths=1.2, zorder=3,
                    label=method)
         for b, x, y in zip(BUDGETS, xs, ys):
-            ax.annotate(b, (x, y), xytext=(0, -10), textcoords="offset points", ha="center", va="center",
+            # Above the points for the series that sits just over FP16, below otherwise
+            dy = 10 if method == "INT4 (FP16 budget)" else -10
+            ax.annotate(b, (x, y), xytext=(0, dy), textcoords="offset points", ha="center", va="center",
                         fontsize=7.5, color=INK)
     ax.set_xlim(0, 520)
-    ax.set_ylim(60, 64)
-    ax.set_yticks(range(60, 65))
+    ax.set_ylim(52, 64.5)
+    ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
     for side in ("top", "right"):

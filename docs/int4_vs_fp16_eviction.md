@@ -109,7 +109,7 @@ offers two uses of the saved memory: keep InfiniPot-V's accuracy at 0.28× the K
 adaptive pooling, the better of the two settings. INT4 (FP16 budget) gets the same KV memory budget as FP16 and
 therefore keeps more tokens; it runs without pooling, which the INT path does not support. INT4 memory is computed
 from its INT4 storage size. Table deltas are paired against FP16 with pooling (INT4 (FP16 budget): 3K +1.6,
-p = 0.02; 6K +0.4, p = 0.59).
+p = 0.02; 6K +0.4, p = 0.59). The figure also shows INT2 (FP16 budget), no pooling (3K 53.8, 6K 58.8; see above).
 
 ![FP16 vs INT4: accuracy vs KV cache](figures/fp16_vs_int4.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
