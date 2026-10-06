@@ -9,7 +9,7 @@ fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_comp
 - FP16: InfiniPot-V with adaptive pooling (paper setting; jobs 109532 / 110007).
 - INT4: the same, kept tokens stored in INT4 (--kept_kv_bits 4; 110351 / 110350). KV is computed from
   the INT4 storage size.
-- INT4 (iso-memory): FP16's KV bytes, INT4 keeps more tokens (--kv_bits 4; 110139 / 110137). This path has no
+- INT4 (more tokens): FP16's KV bytes, INT4 keeps more tokens (--kv_bits 4; 110139 / 110137). This path has no
   adaptive pooling, so it runs without it.
 KV is the mean over questions.
 """
@@ -27,7 +27,7 @@ BUDGETS = ("3K", "6K")
 METHODS = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 61.0, None, None), "6K": (474, 62.8, None, None)}),
     "INT4": ("#DD8452", "s", {"3K": (70, 61.7, 0.7, "0.06"), "6K": (134, 63.1, 0.3, "0.52")}),
-    "INT4 (iso-memory)": ("#55A868", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
+    "INT4 (more tokens)": ("#55A868", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
 }
 
 plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,
@@ -48,7 +48,7 @@ def figure(out):
     ax.set_xlim(0, 520)
     ax.set_ylim(60, 64)
     ax.set_yticks(range(60, 65))
-    ax.set_xlabel("KV cache (MB)")
+    ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
@@ -62,9 +62,9 @@ def figure(out):
 
 
 def table(out):
-    cols = ["Method", "3K Acc", "3K KV (MB)", "6K Acc", "6K KV (MB)"]
+    """Booktabs table drawn by hand: budget headers spanning Acc / Memory, with a rule under each"""
     base = METHODS["FP16"][2]
-    cells = []
+    rows = []
     for method, (_, _, pts) in METHODS.items():
         row = [method]
         for b in BUDGETS:
@@ -73,24 +73,48 @@ def table(out):
                 row += [f"{acc:.1f}", f"{kv}"]
             else:
                 row += [f"{acc:.1f} ({delta:+.1f})".replace("-", "−"), f"{kv} ({kv / base[b][0]:.2f}×)"]
-        cells.append(row)
-    fig, ax = plt.subplots(figsize=(5.5, 0.3 * (len(cells) + 1)))
+        rows.append(row)
+
+    widths = [1.45, 0.95, 1.1, 0.95, 1.1]  # inches
+    x_edges = [0.05]
+    for w in widths:
+        x_edges.append(x_edges[-1] + w)
+    centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
+    row_h, pad = 0.23, 0.06
+    height = row_h * (2 + len(rows)) + 2 * pad
+    width = x_edges[-1] + 0.05
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, width)
+    ax.set_ylim(0, height)
     ax.axis("off")
-    t = ax.table(cellText=cells, colLabels=cols, loc="center", cellLoc="center")
-    t.auto_set_font_size(False)
-    t.set_fontsize(8.5)
-    t.auto_set_column_width(list(range(len(cols))))
-    t.scale(1, 1.4)
-    for (i, j), c in t.get_celld().items():
-        # Booktabs: rules above and below the header and below the last row
-        c.set_edgecolor(INK)
-        c.set_linewidth(0.8)
-        c.visible_edges = "TB" if i == 0 else ("B" if i == len(cells) else "")
-        if i == 0:
-            c.set_text_props(fontweight="bold")
-        if j == 0:
-            c.set_text_props(ha="left")
-    fig.savefig(f"{out}_table.png", dpi=300, bbox_inches="tight")
+
+    def rule(y, x0=x_edges[0], x1=x_edges[-1], lw=0.9):
+        ax.plot([x0, x1], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+
+    def text(x, y, s, **kw):
+        ax.text(x, y, s, va="center", fontsize=8.5, color=INK, **kw)
+
+    top = height - pad
+    rule(top)
+    y = top - row_h / 2
+    text(x_edges[0] + 0.05, y - row_h / 2, "Method", ha="left", fontweight="bold")
+    for i, b in enumerate(BUDGETS):
+        x0, x1 = x_edges[1 + 2 * i], x_edges[3 + 2 * i]
+        text((x0 + x1) / 2, y, b, ha="center", fontweight="bold")
+        rule(top - row_h, x0 + 0.08, x1 - 0.08, lw=0.5)  # cmidrule
+    y -= row_h
+    for i in range(len(BUDGETS)):
+        text(centers[1 + 2 * i], y, "Acc. (%)", ha="center", fontweight="bold")
+        text(centers[2 + 2 * i], y, "Memory (MB)", ha="center", fontweight="bold")
+    rule(top - 2 * row_h, lw=0.5)
+    for r in rows:
+        y -= row_h
+        text(x_edges[0] + 0.05, y, r[0], ha="left")
+        for j, v in enumerate(r[1:], start=1):
+            text(centers[j], y, v, ha="center")
+    rule(top - (2 + len(rows)) * row_h)
+    fig.savefig(f"{out}_table.png", dpi=300)
     plt.close(fig)
     print(f"{out}_table.png")
 
