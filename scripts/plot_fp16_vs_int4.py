@@ -4,7 +4,7 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
     python scripts/plot_fp16_vs_int4.py [--out docs/figures]
 
 fp16_vs_int4.png / .pdf: (a) accuracy vs KV cache, the 3K and 6K budgets of each method joined by a line
-(also INT2 (FP16 budget)); (b) INT4 (FP16 budget) at 3K by how the extra tokens are chosen, FP16 3K dashed.
+(also INT2 (FP16 budget)); (b) INT4 (FP16 budget) at 3K, extra tokens by InfiniPot-V or at random, FP16 3K dashed.
 fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_compare.py).
 
 - FP16: InfiniPot-V with adaptive pooling (paper setting; jobs 109532 / 110007).
@@ -35,14 +35,11 @@ FIGURE_ONLY = {
     "INT2 (FP16 budget)": ("#C44E52", "D", {"3K": (216, 53.8, None, None), "6K": (394, 58.8, None, None)}),
 }
 
-# (b) INT4 (FP16 budget) at 3K, the same 230 MB: the InfiniPot-V core plus extra tokens chosen by
-# score (TaR + VaN over the whole budget, 110139), at random (randextra), or filling the emptiest 1-frame x 2x2 cells
-# first, at random or by score within a cell (eviction-int4-int2-quantization worktree). None = still running.
+# (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
+# whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
-    ("By score", 62.5),
+    ("InfiniPot-V (TaR+VaN)", 62.5),
     ("Random", 61.7),
-    ("Coverage, random", 62.5),
-    ("Coverage, score", None),
 ]
 
 plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,
@@ -89,7 +86,7 @@ def figure(out):
 
     # (b): dot plot, same color and marker as INT4 (FP16 budget) in (a)
     color, marker, _ = METHODS["INT4 (FP16 budget)"]
-    rows = [(name, acc) for name, acc in EXTRA_3K if acc is not None]
+    rows = EXTRA_3K
     ys = list(range(len(rows)))[::-1]
     bx.axvline(METHODS["FP16"][2]["3K"][1], color=METHODS["FP16"][0], linewidth=1.2, linestyle="--", zorder=1)
     bx.hlines(ys, 60.5, [acc for _, acc in rows], color="#D5D5D5", linewidth=0.8, zorder=1)
