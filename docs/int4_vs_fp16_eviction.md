@@ -105,18 +105,13 @@ B is +1.2 at 6K (122 vs 90, p = 0.03) and +1.9 at 3K (167 vs 115, p = 0.002), at
 offers two uses of the saved memory: keep InfiniPot-V's accuracy at 0.28× the KV, or keep the KV and gain 1–2 points.
 
 ## Figures
-`scripts/plot_fp16_vs_int4.py` (PNG and PDF; numbers from the tables above).
+`scripts/plot_fp16_vs_int4.py` (PNG and PDF). FP16 and "INT4, same tokens" are the paper setting with adaptive
+pooling (the better of the two settings); "INT4, same memory" has no pooling, since the INT path does not support
+it. INT4 same-tokens KV is computed from its INT4 storage size. Deltas in the table are paired against FP16 with
+pooling (INT4 same memory vs FP16 with pooling: 3K +1.6, p = 0.02; 6K +0.4, p = 0.59).
 
-FP16 vs INT4 with the same tokens (InfiniPot-V unchanged, kept tokens stored in INT4; INT4 KV computed from its
-storage size):
-
-![FP16 vs INT4, same tokens](figures/fp16_vs_int4_same_tokens.png)
-![FP16 vs INT4, same tokens: table](figures/fp16_vs_int4_same_tokens_table.png)
-
-FP16 vs INT4 with the same KV memory (INT4 keeps more tokens; no pooling):
-
-![FP16 vs INT4, same KV memory](figures/fp16_vs_int4_same_memory.png)
-![FP16 vs INT4, same KV memory: table](figures/fp16_vs_int4_same_memory_table.png)
+![FP16 vs INT4: accuracy vs KV cache](figures/fp16_vs_int4.png)
+![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
 
 ## Conclusion
 At the paper's budgets, storing InfiniPot-V's evicted cache in INT4 instead of FP16 raises Video-MME accuracy at the
