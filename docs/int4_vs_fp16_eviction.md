@@ -111,7 +111,7 @@ therefore keeps more tokens; it runs without pooling, which the INT path does no
 from its INT4 storage size. Table deltas are paired against FP16 with pooling (INT4 (FP16 budget): 3K +1.6,
 p = 0.02; 6K +0.4, p = 0.59). The figure also shows INT2 (FP16 budget), no pooling (3K 53.8, 6K 58.8; see above).
 Second figure: INT4 (FP16 budget) at 3K (230 MB) with the tokens beyond the InfiniPot-V core chosen by InfiniPot-V
-(TaR + VaN) or at random (run in the eviction-int4-int2-quantization worktree); FP16 3K dashed. Paired vs FP16 with
+(TaR + VaN) or at random (run in the eviction-int4-int2-quantization worktree), below the FP16 3K baseline. Paired vs FP16 with
 pooling: InfiniPot-V +1.6 (p = 0.02), random +0.8 (p = 0.26).
 
 ![FP16 vs INT4: accuracy vs KV cache](figures/fp16_vs_int4_memory.png)

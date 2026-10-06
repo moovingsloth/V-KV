@@ -5,7 +5,8 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
 
 fp16_vs_int4_memory.png / .pdf: accuracy vs KV cache, the 3K and 6K budgets of each method joined by a line
 (also INT2 (FP16 budget)).
-fp16_vs_int4_extra.png / .pdf: INT4 (FP16 budget) at 3K, extra tokens by InfiniPot-V or at random, FP16 3K dashed.
+fp16_vs_int4_extra.png / .pdf: 3K, FP16 baseline and INT4 (FP16 budget) with extra tokens by InfiniPot-V or at
+random.
 fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_compare.py).
 
 - FP16: InfiniPot-V with adaptive pooling (paper setting; jobs 109532 / 110007).
@@ -86,28 +87,28 @@ def figure_memory(out):
 
 
 def figure_extra(out):
-    """INT4 (FP16 budget) at 3K by how the extra tokens are chosen; same color and marker as in figure_memory"""
+    """3K: FP16 baseline on top, then INT4 (FP16 budget) by how the extra tokens are chosen (colors and markers as in
+    figure_memory)"""
+    fp16_color, fp16_marker, fp16 = METHODS["FP16"]
     color, marker, _ = METHODS["INT4 (FP16 budget)"]
-    fp16_color, _, fp16 = METHODS["FP16"]
-    fig, ax = plt.subplots(figsize=(3.2, 1.6))
-    ys = list(range(len(EXTRA_3K)))[::-1]
-    accs = [acc for _, acc in EXTRA_3K]
-    ax.axvline(fp16["3K"][1], color=fp16_color, linewidth=1.2, linestyle="--", zorder=1, label="FP16")
-    ax.hlines(ys, 60.5, accs, color="#D5D5D5", linewidth=0.8, zorder=1)
-    ax.scatter(accs, ys, s=42, color=color, marker=marker, edgecolors="white", linewidths=1.2, zorder=3)
-    for y, acc in zip(ys, accs):
+    rows = [("FP16 (baseline)", fp16["3K"][1], fp16_color, fp16_marker)]
+    rows += [(f"INT4, {name}", acc, color, marker) for name, acc in EXTRA_3K]
+    fig, ax = plt.subplots(figsize=(3.2, 1.8))
+    ys = list(range(len(rows)))[::-1]
+    ax.hlines(ys, 60.5, [r[1] for r in rows], color="#D5D5D5", linewidth=0.8, zorder=1)
+    for y, (_, acc, c, m) in zip(ys, rows):
+        ax.scatter(acc, y, s=42, color=c, marker=m, edgecolors="white", linewidths=1.2, zorder=3)
         ax.annotate(f"{acc:.1f}", (acc, y), xytext=(7, 0), textcoords="offset points", va="center", fontsize=7.5,
                     color=INK)
-    ax.set_yticks(ys, [name for name, _ in EXTRA_3K])
-    ax.set_ylim(-0.6, len(EXTRA_3K) - 0.4)
+    ax.set_yticks(ys, [r[0] for r in rows])
+    ax.set_ylim(-0.6, len(rows) - 0.4)
     ax.set_xlim(60.5, 63.5)
     ax.set_xticks([61, 62, 63])
     ax.set_xlabel("Accuracy (%)")
-    ax.set_title("INT4 (FP16 budget), 3K", fontsize=8.5, color=INK)
+    ax.set_title("3K", fontsize=8.5, color=INK)
     ax.tick_params(axis="y", length=0)
     style(ax)
     ax.grid(False, axis="y")
-    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handlelength=1.6)
     save(fig, out)
 
 
