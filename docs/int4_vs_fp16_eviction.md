@@ -60,12 +60,29 @@ INT4 and FP16 answer differently on only 62 of 2700 questions (32 vs 30, +0.1, M
 filling the rest of the byte budget with random tokens gives 63.0 vs 63.2 with score-ranked extras (61 vs 65
 questions, −0.1, p = 0.79); short videos are identical because their candidates fit in the INT4 budget.
 
+## INT2 at the same budgets (jobs 110265, 110266)
+| Budget | Mode | KV (mean) | Tokens / head | Short | Medium | Long | Avg |
+|---|---|---|---|---|---|---|---|
+| 6K | FP16 | 474 MB | 8.3K | 74.4 | 60.7 | 51.4 | 62.2 |
+| 6K | INT4 | 421 MB | 17.1K | 74.4 | 62.4 | 52.7 | 63.2 |
+| 6K | INT2 | 394 MB | 23.7K | 72.8 | 55.9 | 47.7 | 58.8 |
+| 3K | FP16 | 246 MB | 4.3K | 72.7 | 57.8 | 51.1 | 60.5 |
+| 3K | INT4 | 230 MB | 10.5K | 74.2 | 60.3 | 53.0 | 62.5 |
+| 3K | INT2 | 216 MB | 15.6K | 67.8 | 50.2 | 43.4 | 53.8 |
+
+INT2 keeps about 6.1 tokens per FP16 token (84 B per token and head) but loses badly: −3.4 vs FP16 at 6K
+(177 fixed, 269 broken, p = 2e-5) and −6.7 at 3K (p = 1e-12); against INT4 −4.4 and −8.7. Short videos drop too
+(their tokens beyond the first block are stored in 2 bits), and 3 of 2700 answers at 3K contain no option letter.
+Unlike INT4, 2-bit quantization error outweighs the extra tokens, and more so at the smaller budget, where a larger
+share of the cache is quantized.
+
 ## Conclusion
 At the paper's budgets, storing InfiniPot-V's evicted cache in INT4 instead of FP16 raises Video-MME accuracy at the
 same KV bytes (+1.0 at 6K, +2.0 at 3K, the latter p = 0.001), reaches FP16-6K accuracy with the 3K budget, and beats
 the paper's pooled InfiniPot-V rows (6K 63.2 vs 62.8, 3K 62.5 vs 61.2). The gain is the larger number of tokens kept:
 quantization error is negligible at an equal token count, and which extra tokens are kept beyond InfiniPot-V's own
-selection hardly matters. Costs: prefill +20–25 %, decode about 2.5× slower (dequantization), peak GPU memory unchanged.
+selection hardly matters. INT2 goes too far: 2-bit error costs more than its extra tokens recover (−3.4 / −6.7 vs
+FP16), so 4 bits is the useful precision. Costs: prefill +20–25 %, decode about 2.5× slower (dequantization), peak GPU memory unchanged.
 
 Design of the controls:
 
