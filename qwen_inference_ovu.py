@@ -18,13 +18,15 @@ import argparse
 
 # Import utilities
 from kvcache_utils import process_kv_cache
-from quant_kv import QuantizedKVCache, install_quant_attention, tar_share_of_past, dynamic_cache_stats
+from quant_kv import (QuantizedKVCache, KeptKVQuantizer, install_quant_attention, tar_share_of_past,
+                      dynamic_cache_stats)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
 GIB = 2 ** 30
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
-                   "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes"]
+                   "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
+                   "kv_bytes_if_fp16"]
 
 
 def _compute_accuracy(stats_dict):
@@ -153,7 +155,7 @@ class OfflineVideoEval:
                  load_dumped=False, per_frame=False, verbose=False, kv_bits=16, recent_fp16_frames=None,
                  low_mem_prefill="auto", key_channel_norm=True, attn_q_chunk=1024, attn_k_tile=4096,
                  video_max_pixels=DEFAULT_MAX_PIXELS, video_total_pixels=0, kv_budget=0, compress_ratio=0.75,
-                 model=None, processor=None):
+                 kept_kv_bits=16, model=None, processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -183,6 +185,8 @@ class OfflineVideoEval:
             kv_budget: KV cache budget M in vision tokens; if > 0, block_size = M // tokens per frame
                 per video and compress_frame_num = compress_ratio * block_size (overrides both)
             compress_ratio: |C| / |M| used with kv_budget
+            kept_kv_bits: 16 = FP16 (original); 4 / 2 = FP16 eviction unchanged (same tokens kept), but every kept
+                vision token is stored in INT4 / INT2, the last block too before the question (kv_bits must be 16)
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -192,6 +196,11 @@ class OfflineVideoEval:
             raise NotImplementedError("kv_budget sets block_size per video; it is not supported with kv_bits < 16")
         if kv_bits < 16 and adaptive_pooling:
             raise NotImplementedError("adaptive_pooling needs whole frames; it is not supported with kv_bits < 16")
+        if kept_kv_bits not in (16, 4, 2):
+            raise ValueError(f"kept_kv_bits must be 16, 4 or 2, got {kept_kv_bits}")
+        if kept_kv_bits < 16 and kv_bits < 16:
+            raise ValueError("kept_kv_bits quantizes the FP16 eviction path; use it with kv_bits 16")
+        self.kept_kv_bits = kept_kv_bits
         self.kv_bits = kv_bits
         self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
                                    else recent_fp16_frames)
@@ -456,7 +465,7 @@ class OfflineVideoEval:
         return video_embeds
     
     def _block_wise_prefill(self, inputs, input_ids, past_key_values, system_size, inst_size, 
-                             token_per_frame, vision_length, total_frames):
+                             token_per_frame, vision_length, total_frames, quantizer=None):
         """
         Perform block-wise prefill with integrated vision encoding
         
@@ -473,6 +482,7 @@ class OfflineVideoEval:
             token_per_frame: Number of tokens per frame (after patch merger)
             vision_length: Total vision token length
             total_frames: Total number of frames in the video
+            quantizer: KeptKVQuantizer storing the kept vision tokens in INT (None: FP16)
             
         Returns:
             tuple: (past_key_values, position_ids_full) - Updated KV cache and position IDs for generation
@@ -582,7 +592,8 @@ class OfflineVideoEval:
                     adaptive_pooling=self.adaptive_pooling,
                     is_first_block=is_first_block,
                     is_last_block=is_last_block,
-                    per_frame=self.per_frame
+                    per_frame=self.per_frame,
+                    quantizer=quantizer
                 )
             
             # Move to next block
@@ -781,7 +792,8 @@ class OfflineVideoEval:
         vision_length = token_length - system_size - inst_size
         
         self._print(f"Block Processing: {total_frames} frames, {token_per_frame} tokens/frame")
-        self._print(f"Block size: {self.block_size}, Compress frames: {self.compress_frame_num}, KV bits: {self.kv_bits}")
+        self._print(f"Block size: {self.block_size}, Compress frames: {self.compress_frame_num}, KV bits: {self.kv_bits}, "
+                    f"kept KV bits: {self.kept_kv_bits}")
 
         # Step 1: Block-wise Prefill with integrated vision encoding
         self._sync()
@@ -789,12 +801,20 @@ class OfflineVideoEval:
         if self.kv_bits == 16:
             # Initialize past_key_values for caching
             past_key_values = DynamicCache()
+            quantizer = None
+            if self.kept_kv_bits < 16:
+                quantizer = KeptKVQuantizer(len(self.model.model.language_model.layers), self.kept_kv_bits,
+                                            key_channel_norm=self.key_channel_norm)
             past_key_values, position_ids_full = self._block_wise_prefill(
                 inputs, input_ids, past_key_values,
                 system_size, inst_size, token_per_frame, vision_length,
-                total_frames
+                total_frames, quantizer=quantizer
             )
-            kv_stats = dynamic_cache_stats(past_key_values, system_size)
+            if quantizer is None:
+                kv_stats = dynamic_cache_stats(past_key_values, system_size)
+            else:
+                quantizer.finalize(past_key_values, system_size)
+                kv_stats = quantizer.stats(past_key_values, system_size)
         else:
             past_key_values, position_ids_full = self._block_wise_prefill_quant(
                 inputs, input_ids, system_size, token_per_frame, total_frames
@@ -869,7 +889,7 @@ class OfflineVideoEval:
                 print(f"  {duration}: {acc:.4f} ({details['correct']}/{details['total']})")
 
         eff = final_results["efficiency"]["overall"]
-        print(f"\nEfficiency (kv_bits={self.kv_bits}):")
+        print(f"\nEfficiency (kv_bits={self.kv_bits}, kept_kv_bits={self.kept_kv_bits}):")
         for key in EFFICIENCY_KEYS:
             if key in eff:
                 print(f"  {key}: {eff[key]:.4f}")
@@ -888,7 +908,8 @@ class OfflineVideoEval:
             "kv_bits": self.kv_bits,
             "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 else None,
             "low_mem_prefill": self.low_mem,
-            "key_channel_norm": self.key_channel_norm if self.kv_bits < 16 else None,
+            "key_channel_norm": self.key_channel_norm if min(self.kv_bits, self.kept_kv_bits) < 16 else None,
+            "kept_kv_bits": self.kept_kv_bits,
             "tar_ratio": self.tar_ratio,
             "query_ratio": self.query_ratio,
             "adaptive_pooling": self.adaptive_pooling,
@@ -1056,6 +1077,10 @@ def main():
                         help="16: FP16 eviction (original). 4 / 2: keep the selected past tokens in INT4 / INT2 and "
                              "the recent frames in FP16; block_size / compress_frame_num become FP16-equivalent "
                              "byte budgets before / after compression")
+    parser.add_argument("--kept_kv_bits", type=int, default=16, choices=[16, 4, 2],
+                        help="16: FP16 (original). 4 / 2: InfiniPot-V's FP16 eviction keeps the same tokens, but "
+                             "they are stored in INT4 / INT2 (the last block too, before the question); "
+                             "use with --kv_bits 16")
     parser.add_argument("--recent_fp16_frames", type=int, default=None,
                         help="Recent frames kept in FP16 with --kv_bits 4/2 (default: int(query_ratio * block_size))")
     parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
@@ -1110,7 +1135,8 @@ def main():
         video_max_pixels=args.video_max_pixels,
         video_total_pixels=args.video_total_pixels,
         kv_budget=args.kv_budget,
-        compress_ratio=args.compress_ratio
+        compress_ratio=args.compress_ratio,
+        kept_kv_bits=args.kept_kv_bits
     )
 
     # Load dataset
