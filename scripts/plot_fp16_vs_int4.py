@@ -6,8 +6,8 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
 fp16_vs_int4_memory_3k.png / _6k.png (and .pdf): accuracy vs KV cache at one budget for FP16, INT4 and INT2
 (min-max and OSCAR), all without adaptive pooling; color = quantizer, square = FP16's tokens, triangle = FP16's
 memory budget.
-fp16_vs_int4_prefill / _decode / _throughput / _peak_memory: mean prefill / decode time per question, questions per
-minute and peak GPU memory of the same runs, grouped bars per method
+fp16_vs_int4_efficiency: 2 x 2 panels, mean prefill / decode time per question, questions per minute and peak GPU
+memory of the same runs, grouped bars per method
 (3K, 6K), without the runs whose quantization is simulated on an FP16 cache (their latency is FP16 latency).
 fp16_vs_int4_extra.png / .pdf: 3K, FP16 baseline and INT4 (FP16 budget) with extra tokens by InfiniPot-V or at
 random.
@@ -110,31 +110,42 @@ def figure_budget(out, budget):
     save(fig, out)
 
 
-def figure_latency(out, index, ylabel, fmt):
-    """Grouped bars: one group per method, one bar per budget. Runs with simulated quantization are left out: their
-    cache is FP16, so their latency is not that of INT storage."""
+EFFICIENCY_PANELS = [  # (index into LATENCY, y label, value format)
+    (0, "Prefill time (s)", lambda v: f"{v:.1f}"),
+    (1, "Decode time (ms)", lambda v: f"{v:.0f}"),
+    (2, "Throughput (questions / min)", lambda v: f"{v:.2f}"),
+    (3, "Peak GPU memory (GiB)", lambda v: f"{v:.1f}"),
+]
+
+
+def figure_efficiency(out):
+    """2 x 2 panels (prefill, decode, throughput, peak GPU memory), grouped bars per method and budget. Runs with
+    simulated quantization are left out: their cache is FP16, so their efficiency is FP16's."""
     from matplotlib.patches import Patch
     methods = [m for m in MEMORY_SERIES if m not in SIMULATED]
     shades = {"3K": "#9ECAE1", "6K": "#3182BD"}
-    fig, ax = plt.subplots(figsize=(5.2, 2.6))
+    fig, axes = plt.subplots(2, 2, figsize=(7.0, 4.6), sharex=True, gridspec_kw={"hspace": 0.18, "wspace": 0.28})
     w = 0.38
-    for i, budget in enumerate(BUDGETS):
-        xs = [j + (i - 0.5) * (w + 0.02) for j in range(len(methods))]
-        vals = [LATENCY[m][budget][index] for m in methods]
-        bars = ax.bar(xs, vals, w, color=shades[budget], edgecolor="white", linewidth=0.6, zorder=2)
-        for bar, v in zip(bars, vals):
-            ax.annotate(fmt(v), (bar.get_x() + bar.get_width() / 2, v), xytext=(0, 2), textcoords="offset points",
-                        ha="center", va="bottom", fontsize=7, color=INK)
-    ax.set_xticks(range(len(methods)), [m.replace(" (", "\n(") for m in methods], fontsize=8)
-    ax.set_ylabel(ylabel)
-    ax.set_title("KV cache quantization", fontsize=9, color=INK, pad=20)
-    style(ax)
-    ax.grid(False, axis="x")
-    ax.tick_params(axis="x", length=0)
-    ax.set_ylim(0, ax.get_ylim()[1] * 1.08)
+    for ax, (index, ylabel, fmt) in zip(axes.flat, EFFICIENCY_PANELS):
+        for i, budget in enumerate(BUDGETS):
+            xs = [j + (i - 0.5) * (w + 0.02) for j in range(len(methods))]
+            vals = [LATENCY[m][budget][index] for m in methods]
+            bars = ax.bar(xs, vals, w, color=shades[budget], edgecolor="white", linewidth=0.6, zorder=2)
+            for bar, v in zip(bars, vals):
+                ax.annotate(fmt(v), (bar.get_x() + bar.get_width() / 2, v), xytext=(0, 2),
+                            textcoords="offset points", ha="center", va="bottom", fontsize=6.5, color=INK)
+        ax.set_ylabel(ylabel, fontsize=8.5)
+        style(ax)
+        ax.grid(False, axis="x")
+        ax.tick_params(axis="x", length=0)
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.1)
+    for ax in axes[1]:
+        # Every INT run here has FP16's memory budget, which the title says once
+        ax.set_xticks(range(len(methods)), [m.replace(" (FP16 budget)", "").replace(" + ", "\n+ ") for m in methods],
+                      fontsize=8)
     handles = [Patch(color=shades[b], label=f"{b}-token budget") for b in BUDGETS]
-    ax.legend(handles=handles, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, fontsize=8,
-              borderaxespad=0.2)
+    fig.legend(handles=handles, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 0.92), ncol=2, fontsize=8)
+    fig.suptitle("KV cache quantization (FP16 memory budget)", fontsize=9, color=INK, y=1.0)
     save(fig, out)
 
 
@@ -232,10 +243,7 @@ def main():
         b = budget.lower()
         figure_budget(f"{out}_memory_{b}", budget)
 
-    figure_latency(f"{out}_prefill", 0, "Prefill time (s)", lambda v: f"{v:.1f}")
-    figure_latency(f"{out}_decode", 1, "Decode time (ms)", lambda v: f"{v:.0f}")
-    figure_latency(f"{out}_throughput", 2, "Throughput (questions / min)", lambda v: f"{v:.2f}")
-    figure_latency(f"{out}_peak_memory", 3, "Peak GPU memory (GiB)", lambda v: f"{v:.1f}")
+    figure_efficiency(f"{out}_efficiency")
     figure_extra(f"{out}_extra")
     table(out)
 
