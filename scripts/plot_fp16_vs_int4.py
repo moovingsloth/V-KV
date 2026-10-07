@@ -136,7 +136,7 @@ def figure_efficiency(out):
                         textcoords="offset points", ha="center", va="bottom", fontsize=7, color=INK)
     ax.set_xticks(range(len(methods)), [m.replace(" (FP16 budget)", "") for m in methods])
     ax.set_ylabel("Relative to FP16 (×)")
-    ax.set_title("KV cache quantization (FP16 memory budget)", fontsize=9, color=INK, pad=20)
+    ax.set_title("Inference efficiency of KV cache quantization (FP16 memory budget)", fontsize=9, color=INK, pad=20)
     style(ax)
     ax.grid(False, axis="x")
     ax.tick_params(axis="x", length=0)
