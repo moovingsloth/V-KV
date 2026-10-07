@@ -70,6 +70,49 @@ LATENCY = {
 # of a real INT kernel. Left out of the latency figures.
 SIMULATED = {"INT4", "INT2 + OSCAR"}
 
+# Naive projection of the FP16-budget runs with a fused dequantize-attention kernel (an estimate, not a measurement).
+# Measured inputs per budget: mean retained vision tokens per head (the attended context), mean KV GB, and the
+# quantization cost on prefill measured by the simulated same-token runs (INT4 for both min-max INT2 and INT4,
+# INT2 + OSCAR for OSCAR).
+FUSED_INPUTS = {  # {budget: (retained tokens per head, KV GB, quantization s)}
+    "FP16": {"3K": (4267, 0.2456, 0.0), "6K": (8254, 0.4742, 0.0)},
+    "INT4 (FP16 budget)": {"3K": (10540, 0.2301, 1.4), "6K": (17078, 0.4206, 0.5)},
+    "INT2 (FP16 budget)": {"3K": (15621, 0.2157, 1.4), "6K": (23715, 0.3935, 0.5)},
+    "INT2 + OSCAR (FP16 budget)": {"3K": (15623, 0.2156, 2.1), "6K": (23717, 0.3935, 1.9)},
+}
+WEIGHTS_GB = 15.45 * 2 ** 30 / 1e9  # read once per decode step
+VISION_GFLOP = 5.4                  # vision encoder per LLM token: 4 patches x 2 x 0.675B parameters
+LINEAR_GFLOP = 14.0                 # LLM per token: 2 x ~7B parameters
+ATTN_GFLOP = 4 * 3584 * 28 / 1e9    # LLM attention per token and attended token (4 x hidden x layers)
+DEQUANT_OVERHEAD = 0.25             # extra cost of dequantizing inside the attention kernel, on the KV read
+
+
+def project_fused():
+    """
+    LATENCY-shaped estimates for FP16 and the FP16-budget INT runs with a fused kernel:
+    - prefill = FP16 prefill with its LLM share scaled by the FLOPs of attending to more tokens (the vision encoder
+      share unchanged), plus the measured quantization cost; no tile-by-tile dequantization
+    - decode is memory bound: FP16 decode with its KV share of the bytes read (KV / (weights + KV)) scaled by the
+      INT KV bytes and DEQUANT_OVERHEAD
+    - throughput from these; peak GPU memory and compression ratio as measured (set by the budget and the format)
+    """
+    out = {"FP16": LATENCY["FP16"]}
+    for method in ("INT4 (FP16 budget)", "INT2 (FP16 budget)", "INT2 + OSCAR (FP16 budget)"):
+        out[method] = {}
+        for b in BUDGETS:
+            p16, d16, t16, peak16, _ = LATENCY["FP16"][b]
+            ctx16, kv16, _ = FUSED_INPUTS["FP16"][b]
+            ctx, kv, quant_s = FUSED_INPUTS[method][b]
+            llm16 = LINEAR_GFLOP + ATTN_GFLOP * ctx16
+            vision_share = VISION_GFLOP / (VISION_GFLOP + llm16)
+            prefill = p16 * (vision_share + (1 - vision_share) * (LINEAR_GFLOP + ATTN_GFLOP * ctx) / llm16) + quant_s
+            kv_share = kv16 / (WEIGHTS_GB + kv16)
+            decode = d16 * (1 - kv_share + kv_share * kv / kv16 * (1 + DEQUANT_OVERHEAD))
+            throughput = t16 * (p16 + d16 / 1e3) / (prefill + decode / 1e3)
+            measured = LATENCY[method][b]
+            out[method][b] = (prefill, decode, throughput, measured[3], measured[4])
+    return out
+
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
 # whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
@@ -122,7 +165,7 @@ EFFICIENCY_METRICS = [  # (index into LATENCY, label; arrow = better direction, 
 ]
 
 
-def figure_efficiency(out):
+def figure_efficiency(out, data=None, title="Inference efficiency of KV cache quantization (FP16 memory budget)"):
     """One chart: quantized methods on the x axis, one bar per efficiency metric relative to FP16 (mean of the 3K and
     6K ratios), FP16 = 1 as a red dashed baseline. Runs with simulated quantization are left out: their cache is FP16,
     so their efficiency is FP16's."""
@@ -132,7 +175,8 @@ def figure_efficiency(out):
     w = 0.8 / n
     for i, (k, label, color) in enumerate(EFFICIENCY_METRICS):
         xs = [j + (i - (n - 1) / 2) * w for j in range(len(methods))]
-        vals = [sum(LATENCY[m][b][k] / LATENCY["FP16"][b][k] for b in BUDGETS) / len(BUDGETS) for m in methods]
+        data = data or LATENCY
+        vals = [sum(data[m][b][k] / data["FP16"][b][k] for b in BUDGETS) / len(BUDGETS) for m in methods]
         bars = ax.bar(xs, vals, w * 0.92, color=color, zorder=2, label=label)
         for bar, v in zip(bars, vals):
             # White box: the baseline must not run through labels near 1
@@ -143,7 +187,7 @@ def figure_efficiency(out):
     ax.axhline(1.0, color="#D62728", linewidth=1.2, linestyle=(0, (4, 3)), zorder=1.5, label="FP16 (baseline)")
     ax.set_xticks(range(len(methods)), [m.replace(" (FP16 budget)", "") for m in methods])
     ax.set_ylabel("Relative to FP16 (×)")
-    ax.set_title("Inference efficiency of KV cache quantization (FP16 memory budget)", fontsize=9, color=INK, pad=32)
+    ax.set_title(title, fontsize=9, color=INK, pad=32)
     style(ax)
     ax.grid(False, axis="x")
     ax.tick_params(axis="x", length=0)
@@ -157,6 +201,56 @@ def figure_efficiency(out):
               bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=7.5, borderaxespad=0.2, handlelength=1.6,
               columnspacing=1.2, handletextpad=0.4)
     save(fig, out)
+
+
+def efficiency_table(out, projected):
+    """Booktabs table: each metric relative to FP16 (mean of the 3K and 6K ratios), measured and projected"""
+    methods = ["INT4 (FP16 budget)", "INT2 (FP16 budget)", "INT2 + OSCAR (FP16 budget)"]
+    metrics = sorted(EFFICIENCY_METRICS, key=lambda m: m[0] != 4)  # compression ratio first, as in the chart
+    def ratio(data, m, k):
+        return sum(data[m][b][k] / data["FP16"][b][k] for b in BUDGETS) / len(BUDGETS)
+    rows = []
+    for m in methods:
+        for name, data in (("measured", LATENCY), ("projected", projected)):
+            rows.append([m.replace(" (FP16 budget)", "") if name == "measured" else "", name]
+                        + [f"{ratio(data, m, k):.2f}×" for k, _, _ in metrics])
+    cols = ["Method", ""] + [label for _, label, _ in metrics]
+    widths = [1.1, 0.8] + [1.4] * len(metrics)
+    x_edges = [0.05]
+    for w_ in widths:
+        x_edges.append(x_edges[-1] + w_)
+    centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
+    row_h, pad = 0.22, 0.06
+    height = row_h * (1 + len(rows)) + 2 * pad
+    width = x_edges[-1] + 0.05
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, width)
+    ax.set_ylim(0, height)
+    ax.axis("off")
+
+    def rule(y, lw):
+        ax.plot([x_edges[0], x_edges[-1]], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+
+    top = height - pad
+    rule(top, 0.9)
+    y = top - row_h / 2
+    for j, c in enumerate(cols):
+        ax.text(x_edges[0] + 0.05 if j == 0 else centers[j], y, c, ha="left" if j == 0 else "center",
+                va="center", fontsize=8, color=INK, fontweight="bold")
+    rule(top - row_h, 0.5)
+    for i, r in enumerate(rows):
+        y -= row_h
+        for j, v in enumerate(r):
+            ax.text(x_edges[0] + 0.05 if j == 0 else centers[j], y, v, ha="left" if j == 0 else "center",
+                    va="center", fontsize=8, color=INK if r[1] == "measured" or j < 2 else "#0072B2",
+                    style="italic" if j == 1 else "normal")
+        if i % 2 == 1 and i < len(rows) - 1:
+            rule(y - row_h / 2, 0.3)
+    rule(top - (1 + len(rows)) * row_h, 0.9)
+    fig.savefig(f"{out}.png", dpi=300)
+    plt.close(fig)
+    print(f"{out}.png")
 
 
 def figure_extra(out):
@@ -254,6 +348,10 @@ def main():
         figure_budget(f"{out}_memory_{b}", budget)
 
     figure_efficiency(f"{out}_efficiency")
+    projected = project_fused()
+    figure_efficiency(f"{out}_efficiency_projected", projected,
+                      "Projected inference efficiency with a fused INT kernel (FP16 memory budget)")
+    efficiency_table(f"{out}_efficiency_projected_table", projected)
     figure_extra(f"{out}_extra")
     table(out)
 
