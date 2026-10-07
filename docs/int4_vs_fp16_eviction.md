@@ -125,6 +125,19 @@ pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4
 
 ![Accuracy vs KV memory, 3K](figures/fp16_vs_int4_memory_3k.png)
 ![Accuracy vs KV memory, 6K](figures/fp16_vs_int4_memory_6k.png)
+
+Latency figures (`fp16_vs_int4_prefill_3k` / `_6k`, `fp16_vs_int4_decode_3k` / `_6k`): the same runs and markers
+with the mean prefill time (vision encoder, block prefill and compressions) or decode time (the whole answer) per
+question on the x axis. Hollow = quantization simulated on an FP16 cache, so its decode is FP16 decode and not that of
+an INT kernel. The FP16-budget runs store INT4 / INT2 and dequantize tile by tile in PyTorch without a fused kernel,
+which makes decode 2.2–4× slower than FP16 (3K: FP16 74 ms, INT4 171, INT2 + OSCAR 214, INT2 297; 6K: 78, 218, 275,
+268) and prefill 3–6 s longer. Peak GPU memory is 16.3–17.4 GiB for every run (15.5 GiB are weights), so it is not
+plotted.
+
+![Prefill time, 3K](figures/fp16_vs_int4_prefill_3k.png)
+![Prefill time, 6K](figures/fp16_vs_int4_prefill_6k.png)
+![Decode time, 3K](figures/fp16_vs_int4_decode_3k.png)
+![Decode time, 6K](figures/fp16_vs_int4_decode_6k.png)
 ![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
 
