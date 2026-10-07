@@ -3,8 +3,9 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
 
     python scripts/plot_fp16_vs_int4.py [--out docs/figures]
 
-fp16_vs_int4_memory.png / .pdf: accuracy vs KV cache, the 3K and 6K budgets of each method joined by a line
-(also INT2 (FP16 budget)).
+fp16_vs_int4_memory_3k.png / _6k.png (and .pdf): accuracy vs KV cache at one budget for FP16, INT4 and INT2
+(min-max and OSCAR), all without adaptive pooling; color = quantizer, square = FP16's tokens, triangle = FP16's
+memory budget.
 fp16_vs_int4_extra.png / .pdf: 3K, FP16 baseline and INT4 (FP16 budget) with extra tokens by InfiniPot-V or at
 random.
 fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_compare.py).
@@ -30,11 +31,53 @@ BUDGETS = ("3K", "6K")
 METHODS = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 61.0, None, None), "6K": (474, 62.8, None, None)}),
     "INT4": ("#DD8452", "s", {"3K": (70, 61.7, 0.7, "0.06"), "6K": (134, 63.1, 0.3, "0.52")}),
-    "INT4 (FP16 budget)": ("#55A868", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
+    "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
 }
-# Figure only (not in the table): INT2 with the FP16 memory budget, no pooling (jobs 110266 / 110265)
-FIGURE_ONLY = {
-    "INT2 (FP16 budget)": ("#C44E52", "D", {"3K": (216, 53.8, None, None), "6K": (394, 58.8, None, None)}),
+# Memory figure: every method without adaptive pooling, the setting all of them were run in
+# (name: color = quantizer, marker = circle FP16 / square FP16's tokens / triangle FP16's memory budget,
+#  {budget: (KV MB, accuracy %)})
+# FP16 110138 / 110136; INT4 110353 / 110352; INT4 (FP16 budget) 110139 / 110137; INT2 (FP16 budget, min-max)
+# 110266 / 110265; INT2 + OSCAR (same tokens, fake quantization, KV = INT2 storage size; key-centered OSCAR) and
+# INT2 + OSCAR (FP16 budget): cmp_oscar_fq2_* / cmp_oscar_int2_* in the 2bit-quantization-submodule worktree
+MEMORY_SERIES = {
+    "FP16": ("#4C72B0", "o", {"3K": (246, 60.5), "6K": (474, 62.2)}),
+    "INT4": ("#DD8452", "s", {"3K": (70, 60.6), "6K": (134, 62.0)}),
+    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
+    "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5), "6K": (421, 63.2)}),
+    "INT2 (FP16 budget)": ("#C44E52", "^", {"3K": (216, 53.8), "6K": (394, 58.8)}),
+    "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
+}
+
+# Line figure (fp16_vs_int4_memory): the same runs, both budgets in one plot, legend ordered FP16, then FP16's tokens (INT4, INT2 + OSCAR), then FP16's budget
+# (name: color, marker, dashed = FP16 memory budget, {budget: (KV MB, accuracy %)})
+LINE_SERIES = {
+    "FP16": ("#4C72B0", "o", False, MEMORY_SERIES["FP16"][2]),
+    "INT4": ("#DD8452", "s", False, MEMORY_SERIES["INT4"][2]),
+    "INT2 + OSCAR": ("#8172B3", "s", False, MEMORY_SERIES["INT2 + OSCAR"][2]),
+    "INT4 (FP16 budget)": ("#55A868", "^", True, MEMORY_SERIES["INT4 (FP16 budget)"][2]),
+    "INT2 (FP16 budget)": ("#C44E52", "D", True, MEMORY_SERIES["INT2 (FP16 budget)"][2]),
+    "INT2 + OSCAR (FP16 budget)": ("#937860", "^", True, MEMORY_SERIES["INT2 + OSCAR (FP16 budget)"][2]),
+}
+
+# Duration table (fp16_vs_int4_duration_table): the LINE_SERIES runs (no pooling), Video-MME accuracy per duration
+# {budget: {method: (KV MB, short, medium, long, avg)}}, recomputed from each run's results.json (2700 questions)
+DURATION = {
+    "3K": {
+        "FP16": (246, 72.7, 57.8, 51.1, 60.5),
+        "INT4": (70, 72.6, 58.8, 50.4, 60.6),
+        "INT2 + OSCAR": (84, 72.4, 57.9, 49.8, 60.0),
+        "INT4 (FP16 budget)": (230, 74.2, 60.3, 53.0, 62.5),
+        "INT2 (FP16 budget)": (216, 67.8, 50.2, 43.4, 53.8),
+        "INT2 + OSCAR (FP16 budget)": (216, 74.4, 58.6, 50.9, 61.3),
+    },
+    "6K": {
+        "FP16": (474, 74.4, 60.7, 51.4, 62.2),
+        "INT4": (134, 74.2, 60.4, 51.3, 62.0),
+        "INT2 + OSCAR": (190, 74.1, 56.3, 51.8, 60.7),
+        "INT4 (FP16 budget)": (421, 74.4, 62.4, 52.7, 63.2),
+        "INT2 (FP16 budget)": (394, 72.8, 55.9, 47.7, 58.8),
+        "INT2 + OSCAR (FP16 budget)": (394, 73.6, 60.6, 53.0, 62.4),
+    },
 }
 
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
@@ -62,25 +105,42 @@ def save(fig, out):
     print(f"{out}.png")
 
 
-def figure_memory(out):
-    """Accuracy vs KV memory, the 3K and 6K budgets of each method joined by a line"""
-    fig, ax = plt.subplots(figsize=(3.2, 2.7))
-    for method, (color, marker, pts) in {**METHODS, **FIGURE_ONLY}.items():
+def figure_lines(out):
+    """Accuracy vs KV memory; each method's 3K (left) and 6K (right) budgets joined by a line, dashed for the
+    methods given FP16's memory budget"""
+    fig, ax = plt.subplots(figsize=(3.4, 2.8))
+    for method, (color, marker, dashed, pts) in LINE_SERIES.items():
         xs = [pts[b][0] for b in BUDGETS]
         ys = [pts[b][1] for b in BUDGETS]
-        ax.plot(xs, ys, color=color, linewidth=1.5, zorder=2)
-        ax.scatter(xs, ys, s=36 if marker == "D" else 42, color=color, marker=marker, edgecolors="white",
-                   linewidths=1.2, zorder=3, label=method)
-        for b, x, y in zip(BUDGETS, xs, ys):
-            # Above the points for the series that sits just over FP16, below otherwise
-            dy = 10 if method == "INT4 (FP16 budget)" else -10
-            ax.annotate(b, (x, y), xytext=(0, dy), textcoords="offset points", ha="center", va="center",
-                        fontsize=7.5, color=INK)
-    ax.set_xlim(0, 520)
-    ax.set_ylim(52, 64.5)
+        linestyle = (0, (4, 2)) if dashed else "-"
+        ax.plot(xs, ys, color=color, linewidth=1.4, linestyle=linestyle, zorder=2)
+        ax.scatter(xs, ys, s=34 if marker == "D" else 40, color=color, marker=marker, edgecolors="white",
+                   linewidths=1.0, zorder=3)
+        ax.plot([], [], color=color, marker=marker, markersize=6, markeredgecolor="white", linestyle=linestyle,
+                linewidth=1.4, label=method)
+    ax.set_xlim(0, 500)
+    ax.set_ylim(53, 64)
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
+    style(ax)
+    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handlelength=2.4, handletextpad=0.5)
+    save(fig, out)
+
+
+def figure_budget(out, budget):
+    """Accuracy vs KV memory at one budget, one point per method (no lines: only 3K and 6K were measured)"""
+    fig, ax = plt.subplots(figsize=(3.4, 2.6))
+    for method, (color, marker, pts) in MEMORY_SERIES.items():
+        x, y = pts[budget]
+        ax.scatter(x, y, s=62 if marker == "^" else 48, color=color, marker=marker, edgecolors="white", linewidths=1.0, zorder=3,
+                   label=method)
+    ax.set_xlim(0, 270 if budget == "3K" else 520)
+    ax.set_ylim(53, 64)
+    ax.set_yticks(range(54, 65, 2))
+    ax.set_xlabel("Memory (MB)")
+    ax.set_ylabel("Accuracy (%)")
+    ax.set_title(f"Quantizing InfiniPot-V's KV cache ({budget}-token budget)", fontsize=9, color=INK)
     style(ax)
     ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handletextpad=0.3)
     save(fig, out)
@@ -105,7 +165,7 @@ def figure_extra(out):
     ax.set_xlim(60.5, 63.5)
     ax.set_xticks([61, 62, 63])
     ax.set_xlabel("Accuracy (%)")
-    ax.set_title("3K", fontsize=8.5, color=INK)
+    ax.set_title("Choosing extra tokens for INT4 at FP16 memory\n(3K-token budget)", fontsize=9, color=INK)
     ax.tick_params(axis="y", length=0)
     style(ax)
     ax.grid(False, axis="y")
@@ -170,15 +230,69 @@ def table(out):
     print(f"{out}_table.png")
 
 
+def duration_table(out):
+    """Booktabs table: per budget, each method's KV memory and accuracy on short / medium / long videos; the best
+    average of each budget in bold"""
+    cols = ["Budget", "Method", "Memory (MB)", "Short", "Medium", "Long", "Avg."]
+    widths = [0.6, 1.75, 0.95, 0.65, 0.7, 0.6, 0.6]  # inches
+    x_edges = [0.05]
+    for w in widths:
+        x_edges.append(x_edges[-1] + w)
+    centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
+    n_rows = sum(len(v) for v in DURATION.values())
+    row_h, pad = 0.22, 0.06
+    height = row_h * (1 + n_rows) + 2 * pad
+    width = x_edges[-1] + 0.05
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, width)
+    ax.set_ylim(0, height)
+    ax.axis("off")
+
+    def rule(y, lw):
+        ax.plot([x_edges[0], x_edges[-1]], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+
+    def cell(j, y, text, **kw):
+        if j < 2:
+            ax.text(x_edges[j] + 0.05, y, text, ha="left", va="center", fontsize=8.5, color=INK, **kw)
+        else:
+            ax.text(centers[j], y, text, ha="center", va="center", fontsize=8.5, color=INK, **kw)
+
+    top = height - pad
+    rule(top, 0.9)
+    for j, c in enumerate(cols):
+        cell(j, top - row_h / 2, c, fontweight="bold")
+    y = top - row_h
+    rule(y, 0.5)
+    for i, (budget, rows) in enumerate(DURATION.items()):
+        best = max(v[4] for v in rows.values())
+        for k, (method, (kv, *accs)) in enumerate(rows.items()):
+            yc = y - row_h * (k + 0.5)
+            if k == 0:
+                cell(0, yc, budget)
+            cell(1, yc, method)
+            cell(2, yc, f"{kv}")
+            for j, a in enumerate(accs, start=3):
+                cell(j, yc, f"{a:.1f}", fontweight="bold" if j == 6 and a == best else "normal")
+        y -= row_h * len(rows)
+        rule(y, 0.9 if i == len(DURATION) - 1 else 0.5)
+    fig.savefig(f"{out}_duration_table.png", dpi=300)
+    plt.close(fig)
+    print(f"{out}_duration_table.png")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default="docs/figures")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     out = os.path.join(args.out, "fp16_vs_int4")
-    figure_memory(f"{out}_memory")
+    figure_lines(f"{out}_memory")
+    for budget in BUDGETS:
+        figure_budget(f"{out}_memory_{budget.lower()}", budget)
     figure_extra(f"{out}_extra")
     table(out)
+    duration_table(out)
 
 
 if __name__ == "__main__":
