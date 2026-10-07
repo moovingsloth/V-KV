@@ -129,6 +129,10 @@ pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4
 ![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
 
+Per video length, every method without pooling (the runs of the memory figures; best average per budget in bold):
+
+![Accuracy by video length](figures/fp16_vs_int4_duration_table.png)
+
 ## Conclusion
 At the paper's budgets, storing InfiniPot-V's evicted cache in INT4 instead of FP16 raises Video-MME accuracy at the
 same KV bytes (+1.0 at 6K, +2.0 at 3K, the latter p = 0.001), reaches FP16-6K accuracy with the 3K budget, and beats

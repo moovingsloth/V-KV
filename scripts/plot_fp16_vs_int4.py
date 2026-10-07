@@ -59,6 +59,27 @@ LINE_SERIES = {
     "INT2 + OSCAR (FP16 budget)": ("#937860", "^", True, MEMORY_SERIES["INT2 + OSCAR (FP16 budget)"][2]),
 }
 
+# Duration table (fp16_vs_int4_duration_table): the LINE_SERIES runs (no pooling), Video-MME accuracy per duration
+# {budget: {method: (KV MB, short, medium, long, avg)}}, recomputed from each run's results.json (2700 questions)
+DURATION = {
+    "3K": {
+        "FP16": (246, 72.7, 57.8, 51.1, 60.5),
+        "INT4": (70, 72.6, 58.8, 50.4, 60.6),
+        "INT4 (FP16 budget)": (230, 74.2, 60.3, 53.0, 62.5),
+        "INT2 (FP16 budget)": (216, 67.8, 50.2, 43.4, 53.8),
+        "INT2 + OSCAR": (84, 72.4, 57.9, 49.8, 60.0),
+        "INT2 + OSCAR (FP16 budget)": (216, 74.4, 58.6, 50.9, 61.3),
+    },
+    "6K": {
+        "FP16": (474, 74.4, 60.7, 51.4, 62.2),
+        "INT4": (134, 74.2, 60.4, 51.3, 62.0),
+        "INT4 (FP16 budget)": (421, 74.4, 62.4, 52.7, 63.2),
+        "INT2 (FP16 budget)": (394, 72.8, 55.9, 47.7, 58.8),
+        "INT2 + OSCAR": (190, 74.1, 56.3, 51.8, 60.7),
+        "INT2 + OSCAR (FP16 budget)": (394, 73.6, 60.6, 53.0, 62.4),
+    },
+}
+
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
 # whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
@@ -209,6 +230,57 @@ def table(out):
     print(f"{out}_table.png")
 
 
+def duration_table(out):
+    """Booktabs table: per budget, each method's KV memory and accuracy on short / medium / long videos; the best
+    average of each budget in bold"""
+    cols = ["Budget", "Method", "Memory (MB)", "Short", "Medium", "Long", "Avg."]
+    widths = [0.6, 1.75, 0.95, 0.65, 0.7, 0.6, 0.6]  # inches
+    x_edges = [0.05]
+    for w in widths:
+        x_edges.append(x_edges[-1] + w)
+    centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
+    n_rows = sum(len(v) for v in DURATION.values())
+    row_h, pad = 0.22, 0.06
+    height = row_h * (1 + n_rows) + 2 * pad
+    width = x_edges[-1] + 0.05
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, width)
+    ax.set_ylim(0, height)
+    ax.axis("off")
+
+    def rule(y, lw):
+        ax.plot([x_edges[0], x_edges[-1]], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+
+    def cell(j, y, text, **kw):
+        if j < 2:
+            ax.text(x_edges[j] + 0.05, y, text, ha="left", va="center", fontsize=8.5, color=INK, **kw)
+        else:
+            ax.text(centers[j], y, text, ha="center", va="center", fontsize=8.5, color=INK, **kw)
+
+    top = height - pad
+    rule(top, 0.9)
+    for j, c in enumerate(cols):
+        cell(j, top - row_h / 2, c, fontweight="bold")
+    y = top - row_h
+    rule(y, 0.5)
+    for i, (budget, rows) in enumerate(DURATION.items()):
+        best = max(v[4] for v in rows.values())
+        for k, (method, (kv, *accs)) in enumerate(rows.items()):
+            yc = y - row_h * (k + 0.5)
+            if k == 0:
+                cell(0, yc, budget)
+            cell(1, yc, method)
+            cell(2, yc, f"{kv}")
+            for j, a in enumerate(accs, start=3):
+                cell(j, yc, f"{a:.1f}", fontweight="bold" if j == 6 and a == best else "normal")
+        y -= row_h * len(rows)
+        rule(y, 0.9 if i == len(DURATION) - 1 else 0.5)
+    fig.savefig(f"{out}_duration_table.png", dpi=300)
+    plt.close(fig)
+    print(f"{out}_duration_table.png")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default="docs/figures")
@@ -220,6 +292,7 @@ def main():
         figure_budget(f"{out}_memory_{budget.lower()}", budget)
     figure_extra(f"{out}_extra")
     table(out)
+    duration_table(out)
 
 
 if __name__ == "__main__":
