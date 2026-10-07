@@ -6,8 +6,9 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
 fp16_vs_int4_memory_3k.png / _6k.png (and .pdf): accuracy vs KV cache at one budget for FP16, INT4 and INT2
 (min-max and OSCAR), all without adaptive pooling; color = quantizer, square = FP16's tokens, triangle = FP16's
 memory budget.
-fp16_vs_int4_prefill_3k / _6k, fp16_vs_int4_decode_3k / _6k: the same with mean prefill / decode time per question on
-the x axis; hollow = quantization simulated on an FP16 cache (decode is FP16 decode, not a real INT kernel).
+fp16_vs_int4_prefill_3k / _6k, fp16_vs_int4_decode_3k / _6k: mean prefill / decode time per question of the same
+runs, one row per method; hollow = quantization simulated on an FP16 cache (decode is FP16 decode, not a real INT
+kernel).
 fp16_vs_int4_extra.png / .pdf: 3K, FP16 baseline and INT4 (FP16 budget) with extra tokens by InfiniPot-V or at
 random.
 fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_compare.py).
@@ -88,26 +89,48 @@ def save(fig, out):
     print(f"{out}.png")
 
 
-def figure_budget(out, budget, x_of=lambda method: MEMORY_SERIES[method][2], xlabel="Memory (MB)", xlim=None,
-                  hollow=()):
-    """Accuracy vs a cost at one budget, one point per method (no lines: only 3K and 6K were measured)"""
+def figure_budget(out, budget):
+    """Accuracy vs KV memory at one budget, one point per method (no lines: only 3K and 6K were measured)"""
     fig, ax = plt.subplots(figsize=(3.4, 2.6))
     for method, (color, marker, pts) in MEMORY_SERIES.items():
-        x, y = x_of(method)[budget], pts[budget][1]
-        if isinstance(x, tuple):  # memory: (MB, accuracy)
-            x = x[0]
-        empty = method in hollow
-        ax.scatter(x, y, s=62 if marker == "^" else 48, marker=marker, zorder=3, label=method,
-                   facecolors="none" if empty else color, edgecolors=color if empty else "white",
-                   linewidths=1.4 if empty else 1.0)
-    ax.set_xlim(*(xlim or (0, 270 if budget == "3K" else 520)))
+        x, y = pts[budget]
+        ax.scatter(x, y, s=62 if marker == "^" else 48, color=color, marker=marker, edgecolors="white",
+                   linewidths=1.0, zorder=3, label=method)
+    ax.set_xlim(0, 270 if budget == "3K" else 520)
     ax.set_ylim(53, 64)
     ax.set_yticks(range(54, 65, 2))
-    ax.set_xlabel(xlabel)
+    ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
     ax.set_title(f"KV cache quantization ({budget}-token budget)", fontsize=9, color=INK)
     style(ax)
     ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handletextpad=0.3)
+    save(fig, out)
+
+
+def figure_latency(out, budget, index, xlabel, xmax, fmt):
+    """One latency (LATENCY[method][budget][index]) per method as a dot plot, methods in legend order top to bottom;
+    hollow = simulated quantization"""
+    methods = list(MEMORY_SERIES)
+    fig, ax = plt.subplots(figsize=(3.4, 2.4))
+    ys = list(range(len(methods)))[::-1]
+    for y, method in zip(ys, methods):
+        color, marker, _ = MEMORY_SERIES[method]
+        x = LATENCY[method][budget][index]
+        empty = method in SIMULATED
+        ax.hlines(y, 0, x, color="#D5D5D5", linewidth=0.8, zorder=1)
+        ax.scatter(x, y, s=62 if marker == "^" else 48, marker=marker, zorder=3,
+                   facecolors="none" if empty else color, edgecolors=color if empty else "white",
+                   linewidths=1.4 if empty else 1.0)
+        ax.annotate(fmt(x), (x, y), xytext=(7, 0), textcoords="offset points", va="center", fontsize=7.5,
+                    color=INK)
+    ax.set_yticks(ys, methods)
+    ax.set_ylim(-0.6, len(methods) - 0.4)
+    ax.set_xlim(0, xmax)
+    ax.set_xlabel(xlabel)
+    ax.set_title(f"KV cache quantization ({budget}-token budget)", fontsize=9, color=INK)
+    ax.tick_params(axis="y", length=0)
+    style(ax)
+    ax.grid(False, axis="y")
     save(fig, out)
 
 
@@ -204,10 +227,8 @@ def main():
     for budget in BUDGETS:
         b = budget.lower()
         figure_budget(f"{out}_memory_{b}", budget)
-        figure_budget(f"{out}_prefill_{b}", budget, lambda m: {k: v[0] for k, v in LATENCY[m].items()},
-                      "Prefill time (s)", (0, 25), SIMULATED)
-        figure_budget(f"{out}_decode_{b}", budget, lambda m: {k: v[1] for k, v in LATENCY[m].items()},
-                      "Decode time (ms)", (0, 320), SIMULATED)
+        figure_latency(f"{out}_prefill_{b}", budget, 0, "Prefill time (s)", 25, lambda v: f"{v:.1f}")
+        figure_latency(f"{out}_decode_{b}", budget, 1, "Decode time (ms)", 340, lambda v: f"{v:.0f}")
     figure_extra(f"{out}_extra")
     table(out)
 
