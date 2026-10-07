@@ -7,7 +7,7 @@ fp16_vs_int4_memory_3k.png / _6k.png (and .pdf): accuracy vs KV cache at one bud
 (min-max and OSCAR), all without adaptive pooling; color = quantizer, square = FP16's tokens, triangle = FP16's
 memory budget.
 fp16_vs_int4_prefill / _decode: mean prefill / decode time per question of the same runs, grouped bars per method
-(3K, 6K); hatched = quantization simulated on an FP16 cache (decode is FP16 decode, not a real INT kernel).
+(3K, 6K), without the runs whose quantization is simulated on an FP16 cache (their latency is FP16 latency).
 fp16_vs_int4_extra.png / .pdf: 3K, FP16 baseline and INT4 (FP16 budget) with extra tokens by InfiniPot-V or at
 random.
 fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_compare.py).
@@ -61,7 +61,7 @@ LATENCY = {
     "INT2 (FP16 budget)": {"3K": (20.3, 297), "6K": (19.9, 268)},
 }
 # Quantization simulated on an FP16 cache (dequantized values stored in FP16): their decode is FP16 decode, not that
-# of a real INT kernel. Drawn hollow in the latency figures.
+# of a real INT kernel. Left out of the latency figures.
 SIMULATED = {"INT4", "INT2 + OSCAR"}
 
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
@@ -108,20 +108,18 @@ def figure_budget(out, budget):
 
 
 def figure_latency(out, index, ylabel, fmt):
-    """Grouped bars: one group per method, one bar per budget; hatched = simulated quantization"""
+    """Grouped bars: one group per method, one bar per budget. Runs with simulated quantization are left out: their
+    cache is FP16, so their latency is not that of INT storage."""
     from matplotlib.patches import Patch
-    methods = list(MEMORY_SERIES)
+    methods = [m for m in MEMORY_SERIES if m not in SIMULATED]
     shades = {"3K": "#9ECAE1", "6K": "#3182BD"}
-    fig, ax = plt.subplots(figsize=(7.0, 2.6))
+    fig, ax = plt.subplots(figsize=(5.2, 2.6))
     w = 0.38
     for i, budget in enumerate(BUDGETS):
         xs = [j + (i - 0.5) * (w + 0.02) for j in range(len(methods))]
         vals = [LATENCY[m][budget][index] for m in methods]
         bars = ax.bar(xs, vals, w, color=shades[budget], edgecolor="white", linewidth=0.6, zorder=2)
-        for bar, m, v in zip(bars, methods, vals):
-            if m in SIMULATED:
-                bar.set_hatch("////")
-                bar.set_edgecolor("white")
+        for bar, v in zip(bars, vals):
             ax.annotate(fmt(v), (bar.get_x() + bar.get_width() / 2, v), xytext=(0, 2), textcoords="offset points",
                         ha="center", va="bottom", fontsize=7, color=INK)
     ax.set_xticks(range(len(methods)), [m.replace(" (", "\n(") for m in methods], fontsize=8)
@@ -132,8 +130,7 @@ def figure_latency(out, index, ylabel, fmt):
     ax.tick_params(axis="x", length=0)
     ax.set_ylim(0, ax.get_ylim()[1] * 1.08)
     handles = [Patch(color=shades[b], label=f"{b}-token budget") for b in BUDGETS]
-    handles.append(Patch(facecolor="white", edgecolor="#777777", hatch="////", label="Simulated quantization"))
-    ax.legend(handles=handles, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=8,
+    ax.legend(handles=handles, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, fontsize=8,
               borderaxespad=0.2)
     save(fig, out)
 
