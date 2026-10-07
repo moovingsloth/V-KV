@@ -1,6 +1,6 @@
 """
-Quantization error at every stage (OSCAR Figure 2 style) on real Qwen2-VL-7B Video-MME caches: FP16, INT4, INT2 and
-OSCAR INT2.
+Quantization error at every stage (OSCAR Figure 2 style) on real Qwen2-VL-7B Video-MME caches: FP16, INT4, INT2,
+Hadamard-only INT2 and OSCAR INT2.
 
 Same 9 videos and prefill as scripts/analyze_kv_quant.py (full KV, paper sampling). Only the vision tokens are
 quantized; system and question tokens stay FP16. Per layer and mode:
@@ -12,7 +12,8 @@ quantized; system and question tokens stay FP16. Per layer and mode:
       every layer of one forward pass (errors propagate).
 Modes: int4 / int2 = quant_kv min-max in groups of 64 with key channel normalization (the default INT path),
 oscar2 = quant_kv.oscar_quantize with the calibrated per-layer rotations, 0.96 / 0.92 clipping and the per-channel key
-mean subtracted first (the default of --kv_quantizer oscar). FP16 is the reference (error 0).
+mean subtracted first (the default of --kv_quantizer oscar), had2 = the same without the calibrated part: a plain
+Hadamard rotation (OSCAR's data-free --method hadamard) and no clipping. FP16 is the reference (error 0).
 
     python scripts/analyze_quant_error_stages.py --model_path <Qwen2-VL-7B> --oscar_rotation_dir <rotations> \
         --out results/quant_error_stages
@@ -35,7 +36,15 @@ from dataset_utils import format_question  # noqa: E402
 from quant_kv import load_oscar_rotations, OSCAR_K_ROTATION, OSCAR_V_ROTATION, OSCAR_CLIP_K, OSCAR_CLIP_V  # noqa: E402
 from analyze_kv_quant import qdq, qdq_key, qdq_oscar  # noqa: E402
 
-MODES = ("int4", "int2", "oscar2")
+MODES = ("int4", "int2", "had2", "oscar2")
+
+
+def hadamard(n):
+    """Orthonormal Sylvester Hadamard matrix [n, n] (OSCAR's build_hadamard)"""
+    h = torch.ones(1, 1)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h / n ** 0.5
 
 
 def rel_mse(x, xhat):
@@ -56,6 +65,9 @@ class Stages:
         if mode == "int2":
             return qdq_key(k, 2), qdq(v, 2)
         mean = k.mean(dim=1, keepdim=True)
+        if mode == "had2":
+            h = hadamard(k.shape[-1]).to(k.device)
+            return qdq_oscar(k - mean, h, 0.0) + mean, qdq_oscar(v, h, 0.0)
         rk, rv = self.rot_k[layer].to(k.device), self.rot_v[layer].to(k.device)
         return qdq_oscar(k - mean, rk, OSCAR_CLIP_K) + mean, qdq_oscar(v, rv, OSCAR_CLIP_V)
 

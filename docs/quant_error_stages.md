@@ -7,15 +7,18 @@ RTX 3090). Only the vision tokens are quantized; system and question tokens stay
 
 ![quantization error by stage](figures/kv_quant/quant_error_stages.png)
 
-- **FP16**: the reference cache (error 0; the y axes are symmetric-log so it stays on the plot).
-- **INT4 / INT2**: the default INT path, min-max in groups of 64, keys channel-normalized.
-- **OSCAR INT2**: `quant_kv.oscar_quantize` with the MLVU-calibrated rotations of `docs/oscar_int2.md`
+The figure compares the 2-bit variants (FP16 is the reference, error 0; INT4 is in the table below):
+- **Baseline INT2**: the default INT path, min-max in groups of 64, keys channel-normalized (INT4 is the same at 4
+  bits).
+- **Hadamard only**: plain Hadamard rotation (OSCAR's data-free `--method hadamard`), no clipping, per-row INT2 over
+  head_dim, key mean subtracted. Added to the analysis after job 110717 and not measured yet; the plot shows it once
+  `metrics.json` has the `had2` columns.
+- **OSCAR**: `quant_kv.oscar_quantize` with the MLVU-calibrated rotations of `docs/oscar_int2.md`
   (`R_K = U_Q H P_br`, `R_V = U_S H P_br`), per-row clip at 0.96 / 0.92, per-channel key mean subtracted first
   (the default `--kv_quantizer oscar`, the variant that ran the Video-MME evaluations).
 
 Panels: (a) relative MSE `||x̂ − x||² / ||x||²` of the vision keys (solid) and values (dashed); (b) KL(p_FP16 ‖ p_q)
-of the question tokens' attention over the whole cache; (c) relative MSE of the attention-block output after `o_proj`
-(W_O). (a)–(c) use each layer's clean FP16 inputs. (d) relative MSE of the question tokens' hidden states after each
+of the question tokens' attention over the whole cache; (c) relative MSE of the attention-block output (AV)W_O. (a)–(c) use each layer's clean FP16 inputs. (d) relative MSE of the question tokens' hidden states after each
 decoder layer, with the quantized cache used in every layer of one forward pass, so errors propagate. Points are means
 over the 9 videos.
 
@@ -38,7 +41,7 @@ over the 9 videos.
   bias holds almost all the key energy there; the attention metrics (b)–(c) are what show the damage.
 
 Differences from OSCAR's figure: Qwen2-VL-7B on Video-MME instead of Qwen3-4B-Thinking on AIME; the comparison is
-FP16 / INT4 / INT2 / OSCAR INT2 rather than OSCAR's naive / Hadamard-only / clip-only / full ablation; one question
+baseline INT2 / Hadamard only / OSCAR (no clip-only curve); one question
 per video, the prefill itself unquantized (only the question tokens see the quantized cache).
 
 ```bash

@@ -1,29 +1,28 @@
 """
-OSCAR-Figure-2-style plot for scripts/analyze_quant_error_stages.py output: quantization error per layer at the KV
-cache (a), attention scores (b), attention-block output after W_O (c) and propagated hidden states (d), for FP16
-(reference, error 0), INT4, INT2 and OSCAR INT2. Points are means over videos.
+OSCAR-Figure-2-style plot for scripts/analyze_quant_error_stages.py output: 2-bit quantization error per layer at the
+KV cache (a), attention scores (b), attention-block output (AV)W_O (c) and propagated hidden states (d), for the
+baseline INT2, Hadamard-only INT2 and OSCAR INT2. Points are means over videos.
 
     python scripts/plot_quant_error_stages.py results/quant_error_stages [--out docs/figures/kv_quant/quant_error_stages.png]
 """
 
 import argparse
 import json
-import math
 import os
 from collections import defaultdict
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.ticker  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-# FP16 / INT4 / INT2 colors of scripts/plot_kv_quant.py, OSCAR added
-MODES = [("fp16", "FP16 (reference)", "#4C72B0"), ("int4", "INT4", "#55A868"), ("int2", "INT2", "#C44E52"),
-         ("oscar2", "OSCAR INT2", "#8172B2")]
-PANELS = [("(a) KV cache", "Relative MSE", ("relmse_k", "relmse_v")),
-          ("(b) Attention scores", r"KL($p_{\mathrm{FP16}}\,\|\,p_q$)", ("kl",)),
-          ("(c) Attention output (post-$W_O$)", "Relative MSE", ("relmse_attn",)),
-          ("(d) Hidden states (propagated)", "Relative MSE", ("relmse_hidden",))]
+# INT2 / OSCAR colors of the earlier figures, Hadamard-only added
+MODES = [("int2", "Baseline INT2", "#C44E52"), ("had2", "Hadamard only", "#DD8452"), ("oscar2", "OSCAR", "#8172B2")]
+PANELS = [("(a) K and V cache quantization noise", "Relative MSE", ("relmse_k", "relmse_v")),
+          ("(b) Attention-score divergence", r"KL($p_{\mathrm{FP16}}\,\|\,p_q$)", ("kl",)),
+          ("(c) Attention block Output $(AV)W_O$", "Relative MSE", ("relmse_attn",)),
+          ("(d) Layer hidden state (propagated)", "Relative MSE", ("relmse_hidden",))]
 MS = 6  # marker size
 
 
@@ -43,40 +42,34 @@ def main():
     with open(os.path.join(args.result_dir, "metrics.json")) as f:
         rows = json.load(f)
     n_videos = len({r["video"] for r in rows})
+    modes = [m for m in MODES if f"kl_{m[0]}" in rows[0]]  # runs from before had2 lack Hadamard-only
 
     fig, axes = plt.subplots(1, 4, figsize=(19, 4.1))
     summary = {}
     for ax, (title, ylabel, keys) in zip(axes, PANELS):
-        lo = math.inf
-        for mode, label, color in MODES:
+        for mode, label, color in modes:
             for key, ls in zip(keys, ("-", "--")):
-                if mode == "fp16":  # the reference itself: error 0 on every layer
-                    layers = np.array(sorted({r["layer"] for r in rows}))
-                    if ls == "-":
-                        ax.plot(layers, np.zeros(len(layers)), color=color, lw=2, marker="o", ms=MS, label=label, clip_on=False,
-                                zorder=3)
-                    continue
                 layers, m = per_layer(rows, f"{key}_{mode}")
                 ax.plot(layers, m, color=color, lw=1.5, ls=ls, marker="o" if ls == "-" else "s", ms=MS,
                         label=label if ls == "-" else None)
-                lo = min(lo, m[m > 0].min())
                 summary[f"{key}_{mode}"] = float(m.mean())
-        # Symmetric log scale: a thin linear band around 0 keeps the FP16 reference on the axis
-        ax.set_yscale("symlog", linthresh=10 ** math.floor(math.log10(lo)), linscale=0.3)
-        ax.set_ylim(bottom=0)
+        if len(keys) == 2:  # (a): line style tells keys from values
+            ax.plot([], [], color="0.3", lw=1.5, ls="-", marker="o", ms=MS, label="keys")
+            ax.plot([], [], color="0.3", lw=1.5, ls="--", marker="s", ms=MS, label="values")
+        ax.set_yscale("log")
+        ax.yaxis.set_major_locator(matplotlib.ticker.LogLocator(subs=(1.0, 2.0, 5.0)))  # 1-2-5 ticks: panels can span < 1 decade
+        ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _: f"{y:g}"))
+        ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
         ax.set_title(title)
         ax.set_xlabel("Layer")
         ax.set_ylabel(ylabel)
+        ax.legend(fontsize=8, frameon=False, ncol=2 if len(keys) == 2 else 1)
         ax.grid(True, which="major", color="0.9", lw=0.8)
         ax.set_axisbelow(True)
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
-    axes[0].plot([], [], color="0.3", lw=1.5, ls="-", marker="o", ms=MS, label="keys")
-    axes[0].plot([], [], color="0.3", lw=1.5, ls="--", marker="s", ms=MS, label="values")
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="upper center", ncol=len(labels), frameon=False, bbox_to_anchor=(0.5, 1.02))
-    fig.suptitle(f"Quantization error of the vision KV cache (Qwen2-VL-7B, Video-MME, {n_videos} videos)",
-                 y=1.09, fontsize=12)
+    fig.suptitle(f"2-bit quantization error of the vision KV cache (Qwen2-VL-7B, Video-MME, {n_videos} videos)",
+                 fontsize=12)
     fig.tight_layout()
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     fig.savefig(args.out, dpi=150, bbox_inches="tight")
@@ -85,9 +78,9 @@ def main():
     summary_path = os.path.join(os.path.dirname(args.out), "quant_error_stages_summary.json")
     with open(summary_path, "w") as f:
         json.dump(summary, f, indent=1)
-    print(f"{'mean over layers':<16}" + "".join(f"{lab:>12}" for _, lab, _ in MODES[1:]))
+    print(f"{'mean over layers':<16}" + "".join(f"{lab:>15}" for _, lab, _ in modes))
     for key in ("relmse_k", "relmse_v", "kl", "relmse_attn", "relmse_hidden"):
-        print(f"{key:<16}" + "".join(f"{summary[f'{key}_{m}']:>12.4g}" for m, _, _ in MODES[1:]))
+        print(f"{key:<16}" + "".join(f"{summary[f'{key}_{m}']:>15.4g}" for m, _, _ in modes))
     print(f"wrote {args.out} and {summary_path}")
 
 
