@@ -114,11 +114,11 @@ def figure_budget(out, budget):
 
 
 EFFICIENCY_METRICS = [  # (index into LATENCY, label; arrow = better direction, color: Okabe-Ito)
+    (4, "Compression ratio ↑", "#D55E00"),
     (0, "Prefill time ↓", "#0072B2"),
     (1, "Decode time ↓", "#E69F00"),
     (2, "Throughput ↑", "#009E73"),
     (3, "Peak GPU memory ↓", "#CC79A7"),
-    (4, "Compression ratio ↑", "#D55E00"),
 ]
 
 
