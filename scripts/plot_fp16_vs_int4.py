@@ -42,10 +42,10 @@ METHODS = {
 MEMORY_SERIES = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 60.5), "6K": (474, 62.2)}),
     "INT4": ("#DD8452", "s", {"3K": (70, 60.6), "6K": (134, 62.0)}),
-    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
     "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5), "6K": (421, 63.2)}),
-    "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
     "INT2 (FP16 budget)": ("#C44E52", "^", {"3K": (216, 53.8), "6K": (394, 58.8)}),
+    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
+    "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
 }
 
 # Line figure (fp16_vs_int4_memory): the same runs, both budgets in one plot, legend ordered FP16, INT4, INT2, OSCAR
@@ -140,7 +140,7 @@ def figure_budget(out, budget):
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
-    ax.set_title(f"KV cache quantization ({budget}-token budget)", fontsize=9, color=INK)
+    ax.set_title(f"Quantizing InfiniPot-V's KV cache ({budget}-token budget)", fontsize=9, color=INK)
     style(ax)
     ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handletextpad=0.3)
     save(fig, out)
