@@ -232,7 +232,7 @@ def table(out):
 
 def duration_table(out):
     """Booktabs table: per budget, each method's KV memory and accuracy on short / medium / long videos; the best
-    average of each budget in bold"""
+    value of each accuracy column per budget in bold"""
     cols = ["Budget", "Method", "Memory (MB)", "Short", "Medium", "Long", "Avg."]
     widths = [0.6, 1.75, 0.95, 0.65, 0.7, 0.6, 0.6]  # inches
     x_edges = [0.05]
@@ -265,7 +265,8 @@ def duration_table(out):
     y = top - row_h
     rule(y, 0.5)
     for i, (budget, rows) in enumerate(DURATION.items()):
-        best = max(v[4] for v in rows.values())
+        # Best of each accuracy column (short, medium, long, avg) within the budget; ties are all bold
+        best = [max(v[i] for v in rows.values()) for i in range(1, 5)]
         for k, (method, (kv, *accs)) in enumerate(rows.items()):
             yc = y - row_h * (k + 0.5)
             if k == 0:
@@ -273,7 +274,7 @@ def duration_table(out):
             cell(1, yc, method)
             cell(2, yc, f"{kv}")
             for j, a in enumerate(accs, start=3):
-                cell(j, yc, f"{a:.1f}", fontweight="bold" if j == 6 and a == best else "normal")
+                cell(j, yc, f"{a:.1f}", fontweight="bold" if a == best[j - 3] else "normal")
         y -= row_h * len(rows)
         rule(y, 0.9 if i == len(DURATION) - 1 else 0.5)
     fig.savefig(f"{out}_duration_table.png", dpi=300)
