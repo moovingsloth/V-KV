@@ -51,17 +51,20 @@ MEMORY_SERIES = {
     "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
     "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
 }
-# Efficiency of the same runs over the 2700 questions, {budget: (prefill s, decode ms, questions / min, peak GiB)}:
+# Efficiency of the same runs over the 2700 questions,
+# {budget: (prefill s, decode ms, questions / min, peak GiB, KV compression ratio)}:
 # mean prefill (vision encoder, block prefill and compressions) and decode (the whole answer, one option letter) time;
 # throughput = questions / total inference time on one RTX 3090 (video loading excluded); peak = max over questions
-# of torch.cuda.max_memory_allocated (15.45 GiB weights included). The simulated runs have prefill and decode only.
+# of torch.cuda.max_memory_allocated (15.45 GiB weights included); compression ratio = FP16 size of the cached tokens
+# (57344 B per token over all layers, K and V) / actual KV bytes, recent FP16 frames, system tokens and quantization
+# metadata included. The simulated runs have prefill and decode only.
 LATENCY = {
-    "FP16": {"3K": (15.5, 74, 3.85, 18.88), "6K": (14.5, 78, 4.11, 20.36)},
+    "FP16": {"3K": (15.5, 74, 3.85, 18.88, 1.0), "6K": (14.5, 78, 4.11, 20.36, 1.0)},
     "INT4": {"3K": (16.9, 74), "6K": (15.0, 77)},
     "INT2 + OSCAR": {"3K": (17.6, 71), "6K": (16.4, 76)},
-    "INT4 (FP16 budget)": {"3K": (19.0, 171, 3.13, 18.67), "6K": (18.1, 218, 3.28, 20.15)},
-    "INT2 + OSCAR (FP16 budget)": {"3K": (20.8, 214, 2.86, 18.67), "6K": (20.3, 275, 2.92, 20.15)},
-    "INT2 (FP16 budget)": {"3K": (20.3, 297, 2.92, 18.67), "6K": (19.9, 268, 2.98, 20.15)},
+    "INT4 (FP16 budget)": {"3K": (19.0, 171, 3.13, 18.67, 2.63), "6K": (18.1, 218, 3.28, 20.15, 2.33)},
+    "INT2 + OSCAR (FP16 budget)": {"3K": (20.8, 214, 2.86, 18.67, 4.16), "6K": (20.3, 275, 2.92, 20.15, 3.46)},
+    "INT2 (FP16 budget)": {"3K": (20.3, 297, 2.92, 18.67, 4.16), "6K": (19.9, 268, 2.98, 20.15, 3.46)},
 }
 # Quantization simulated on an FP16 cache (dequantized values stored in FP16): their decode is FP16 decode, not that
 # of a real INT kernel. Left out of the latency figures.
@@ -115,6 +118,7 @@ EFFICIENCY_METRICS = [  # (index into LATENCY, label; arrow = better direction, 
     (1, "Decode time ↓", "#E69F00"),
     (2, "Throughput ↑", "#009E73"),
     (3, "Peak GPU memory ↓", "#CC79A7"),
+    (4, "Compression ratio ↑", "#D55E00"),
 ]
 
 
@@ -122,7 +126,7 @@ def figure_efficiency(out):
     """One chart: methods on the x axis, one bar per efficiency metric relative to FP16 (mean of the 3K and 6K
     ratios). Runs with simulated quantization are left out: their cache is FP16, so their efficiency is FP16's."""
     methods = [m for m in MEMORY_SERIES if m not in SIMULATED]
-    fig, ax = plt.subplots(figsize=(6.4, 2.6))
+    fig, ax = plt.subplots(figsize=(7.0, 2.6))
     n = len(EFFICIENCY_METRICS)
     w = 0.8 / n
     for i, (k, label, color) in enumerate(EFFICIENCY_METRICS):
@@ -141,8 +145,8 @@ def figure_efficiency(out):
     ax.grid(False, axis="x")
     ax.tick_params(axis="x", length=0)
     ax.set_ylim(0, ax.get_ylim()[1] * 1.06)
-    ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=n, fontsize=8, borderaxespad=0.2,
-              handlelength=1.2, columnspacing=1.2)
+    ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=n, fontsize=7.5, borderaxespad=0.2,
+              handlelength=1.2, columnspacing=1.0, handletextpad=0.4)
     save(fig, out)
 
 

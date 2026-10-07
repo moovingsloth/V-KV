@@ -130,6 +130,9 @@ Efficiency figure (`fp16_vs_int4_efficiency`): the same runs in one chart, metho
 metric relative to FP16 (the mean
 of the 3K and 6K ratios; ↓ / ↑ = lower / higher is better); every INT run here has FP16's memory budget. Per budget
 the ratios agree within 0.06 except decode (INT4 2.31 / 2.79, INT2 4.01 / 3.44, INT2 + OSCAR 2.89 / 3.53 at 3K / 6K).
+Compression ratio = FP16 size of the cached tokens (57344 B per token over all layers, K and V) / actual KV bytes,
+with the recent FP16 frames, the system tokens and the quantization metadata counted: INT4 2.63 / 2.33, INT2 and
+INT2 + OSCAR 4.16 / 3.46 (3K / 6K; nominal 3.5× and 6.1× per quantized token).
 Mean prefill time (vision encoder, block prefill and compressions) or decode time (the whole
 answer) per question. INT4 and INT2 + OSCAR with FP16's tokens are left out: their quantization is simulated on an FP16 cache, so their
 latency is FP16 latency, not that of INT storage. The FP16-budget runs store INT4 / INT2 and dequantize tile by tile in PyTorch without a fused kernel,
