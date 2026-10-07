@@ -126,7 +126,8 @@ pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4
 ![Accuracy vs KV memory, 3K](figures/fp16_vs_int4_memory_3k.png)
 ![Accuracy vs KV memory, 6K](figures/fp16_vs_int4_memory_6k.png)
 
-Efficiency figure (`fp16_vs_int4_efficiency`): the same runs in one chart, each metric relative to FP16 (the mean
+Efficiency figure (`fp16_vs_int4_efficiency`): the same runs in one chart, methods on the x axis and one bar per
+metric relative to FP16 (the mean
 of the 3K and 6K ratios; ↓ / ↑ = lower / higher is better); every INT run here has FP16's memory budget. Per budget
 the ratios agree within 0.06 except decode (INT4 2.31 / 2.79, INT2 4.01 / 3.44, INT2 + OSCAR 2.89 / 3.53 at 3K / 6K).
 Mean prefill time (vision encoder, block prefill and compressions) or decode time (the whole
