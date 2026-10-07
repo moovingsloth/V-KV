@@ -48,6 +48,17 @@ MEMORY_SERIES = {
     "INT2 (FP16 budget)": ("#C44E52", "^", {"3K": (216, 53.8), "6K": (394, 58.8)}),
 }
 
+# Line figure (fp16_vs_int4_memory): the same runs, both budgets in one plot, legend ordered FP16, INT4, INT2, OSCAR
+# (name: color, marker, dashed = FP16 memory budget, {budget: (KV MB, accuracy %)})
+LINE_SERIES = {
+    "FP16": ("#4C72B0", "o", False, MEMORY_SERIES["FP16"][2]),
+    "INT4": ("#DD8452", "s", False, MEMORY_SERIES["INT4"][2]),
+    "INT4 (FP16 budget)": ("#55A868", "^", True, MEMORY_SERIES["INT4 (FP16 budget)"][2]),
+    "INT2 (FP16 budget)": ("#C44E52", "D", True, MEMORY_SERIES["INT2 (FP16 budget)"][2]),
+    "INT2 + OSCAR": ("#8172B3", "s", False, MEMORY_SERIES["INT2 + OSCAR"][2]),
+    "INT2 + OSCAR (FP16 budget)": ("#937860", "^", True, MEMORY_SERIES["INT2 + OSCAR (FP16 budget)"][2]),
+}
+
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
 # whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
@@ -71,6 +82,29 @@ def save(fig, out):
         fig.savefig(f"{out}.{ext}", dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"{out}.png")
+
+
+def figure_lines(out):
+    """Accuracy vs KV memory; each method's 3K (left) and 6K (right) budgets joined by a line, dashed for the
+    methods given FP16's memory budget"""
+    fig, ax = plt.subplots(figsize=(3.4, 2.8))
+    for method, (color, marker, dashed, pts) in LINE_SERIES.items():
+        xs = [pts[b][0] for b in BUDGETS]
+        ys = [pts[b][1] for b in BUDGETS]
+        linestyle = (0, (4, 2)) if dashed else "-"
+        ax.plot(xs, ys, color=color, linewidth=1.4, linestyle=linestyle, zorder=2)
+        ax.scatter(xs, ys, s=34 if marker == "D" else 40, color=color, marker=marker, edgecolors="white",
+                   linewidths=1.0, zorder=3)
+        ax.plot([], [], color=color, marker=marker, markersize=6, markeredgecolor="white", linestyle=linestyle,
+                linewidth=1.4, label=method)
+    ax.set_xlim(0, 500)
+    ax.set_ylim(53, 64)
+    ax.set_yticks(range(54, 65, 2))
+    ax.set_xlabel("Memory (MB)")
+    ax.set_ylabel("Accuracy (%)")
+    style(ax)
+    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handlelength=2.4, handletextpad=0.5)
+    save(fig, out)
 
 
 def figure_budget(out, budget):
@@ -181,6 +215,7 @@ def main():
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     out = os.path.join(args.out, "fp16_vs_int4")
+    figure_lines(f"{out}_memory")
     for budget in BUDGETS:
         figure_budget(f"{out}_memory_{budget.lower()}", budget)
     figure_extra(f"{out}_extra")

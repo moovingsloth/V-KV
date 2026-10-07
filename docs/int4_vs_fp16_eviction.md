@@ -123,6 +123,7 @@ in INT2, memory computed from the INT2 storage size; `cmp_oscar_int2_*`: FP16 bu
 pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4 (p = 0.01); INT2 + OSCAR (FP16 budget)
 3K +0.8 (p = 0.29) / 6K +0.2 (p = 0.81); INT4 (FP16 budget) +2.0 / +1.0; INT2 (FP16 budget) −6.7 / −3.4.
 
+![Accuracy vs KV memory, 3K and 6K joined](figures/fp16_vs_int4_memory.png)
 ![Accuracy vs KV memory, 3K](figures/fp16_vs_int4_memory_3k.png)
 ![Accuracy vs KV memory, 6K](figures/fp16_vs_int4_memory_6k.png)
 ![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
