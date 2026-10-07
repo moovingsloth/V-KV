@@ -114,6 +114,13 @@ Second figure: INT4 (FP16 budget) at 3K (230 MB) with the tokens beyond the Infi
 (TaR + VaN) or at random (run in the eviction-int4-int2-quantization worktree), below the FP16 3K baseline. Paired vs FP16 with
 pooling: InfiniPot-V +1.6 (p = 0.02), random +0.8 (p = 0.26).
 
+Memory figure (`fp16_vs_int4_memory`): every method without adaptive pooling, the one setting all of them were run
+in; each line joins a method's 3K (left) and 6K (right) points, dashed when the method gets FP16's memory budget.
+INT2 + OSCAR is key-centered OSCAR from the 2bit-quantization-submodule worktree (`cmp_oscar_fq2_*`: FP16's tokens
+in INT2, memory computed from the INT2 storage size; `cmp_oscar_int2_*`: FP16 budget). Paired vs FP16 without
+pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4 (p = 0.01); INT2 + OSCAR (FP16 budget)
+3K +0.8 (p = 0.29) / 6K +0.2 (p = 0.81); INT4 (FP16 budget) +2.0 / +1.0; INT2 (FP16 budget) −6.7 / −3.4.
+
 ![FP16 vs INT4: accuracy vs KV cache](figures/fp16_vs_int4_memory.png)
 ![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)

@@ -3,8 +3,8 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
 
     python scripts/plot_fp16_vs_int4.py [--out docs/figures]
 
-fp16_vs_int4_memory.png / .pdf: accuracy vs KV cache, the 3K and 6K budgets of each method joined by a line
-(also INT2 (FP16 budget)).
+fp16_vs_int4_memory.png / .pdf: accuracy vs KV cache for FP16, INT4 and INT2 (min-max and OSCAR), all without
+adaptive pooling; each method's 3K (left) and 6K (right) budgets joined by a line, dashed with FP16's memory budget.
 fp16_vs_int4_extra.png / .pdf: 3K, FP16 baseline and INT4 (FP16 budget) with extra tokens by InfiniPot-V or at
 random.
 fp16_vs_int4_table.png: the same numbers with paired deltas (scripts/paired_compare.py).
@@ -32,9 +32,18 @@ METHODS = {
     "INT4": ("#DD8452", "s", {"3K": (70, 61.7, 0.7, "0.06"), "6K": (134, 63.1, 0.3, "0.52")}),
     "INT4 (FP16 budget)": ("#55A868", "^", {"3K": (230, 62.5, 1.6, "0.02"), "6K": (421, 63.2, 0.4, "0.59")}),
 }
-# Figure only (not in the table): INT2 with the FP16 memory budget, no pooling (jobs 110266 / 110265)
-FIGURE_ONLY = {
-    "INT2 (FP16 budget)": ("#C44E52", "D", {"3K": (216, 53.8, None, None), "6K": (394, 58.8, None, None)}),
+# Memory figure: every method without adaptive pooling, the setting all of them were run in
+# (name: color, marker, dashed = FP16 memory budget, {budget: (KV MB, accuracy %)})
+# FP16 110138 / 110136; INT4 110353 / 110352; INT4 (FP16 budget) 110139 / 110137; INT2 (FP16 budget, min-max)
+# 110266 / 110265; INT2 + OSCAR (same tokens, fake quantization, KV = INT2 storage size; key-centered OSCAR) and
+# INT2 + OSCAR (FP16 budget): cmp_oscar_fq2_* / cmp_oscar_int2_* in the 2bit-quantization-submodule worktree
+MEMORY_SERIES = {
+    "FP16": ("#4C72B0", "o", False, {"3K": (246, 60.5), "6K": (474, 62.2)}),
+    "INT4": ("#DD8452", "s", False, {"3K": (70, 60.6), "6K": (134, 62.0)}),
+    "INT2 + OSCAR": ("#8172B3", "s", False, {"3K": (84, 60.0), "6K": (190, 60.7)}),
+    "INT4 (FP16 budget)": ("#55A868", "^", True, {"3K": (230, 62.5), "6K": (421, 63.2)}),
+    "INT2 + OSCAR (FP16 budget)": ("#937860", "^", True, {"3K": (216, 61.3), "6K": (394, 62.4)}),
+    "INT2 (FP16 budget)": ("#C44E52", "D", True, {"3K": (216, 53.8), "6K": (394, 58.8)}),
 }
 
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
@@ -63,26 +72,24 @@ def save(fig, out):
 
 
 def figure_memory(out):
-    """Accuracy vs KV memory, the 3K and 6K budgets of each method joined by a line"""
-    fig, ax = plt.subplots(figsize=(3.2, 2.7))
-    for method, (color, marker, pts) in {**METHODS, **FIGURE_ONLY}.items():
+    """Accuracy vs KV memory; each method's 3K (left) and 6K (right) budgets joined by a line, dashed for the
+    methods given FP16's memory budget"""
+    fig, ax = plt.subplots(figsize=(3.4, 2.8))
+    for method, (color, marker, dashed, pts) in MEMORY_SERIES.items():
         xs = [pts[b][0] for b in BUDGETS]
         ys = [pts[b][1] for b in BUDGETS]
-        ax.plot(xs, ys, color=color, linewidth=1.5, zorder=2)
-        ax.scatter(xs, ys, s=36 if marker == "D" else 42, color=color, marker=marker, edgecolors="white",
-                   linewidths=1.2, zorder=3, label=method)
-        for b, x, y in zip(BUDGETS, xs, ys):
-            # Above the points for the series that sits just over FP16, below otherwise
-            dy = 10 if method == "INT4 (FP16 budget)" else -10
-            ax.annotate(b, (x, y), xytext=(0, dy), textcoords="offset points", ha="center", va="center",
-                        fontsize=7.5, color=INK)
-    ax.set_xlim(0, 520)
-    ax.set_ylim(52, 64.5)
+        ax.plot(xs, ys, color=color, linewidth=1.4, linestyle=(0, (4, 2)) if dashed else "-", zorder=2)
+        ax.scatter(xs, ys, s=34 if marker == "D" else 40, color=color, marker=marker, edgecolors="white",
+                   linewidths=1.0, zorder=3)
+        ax.plot([], [], color=color, marker=marker, markersize=6, markeredgecolor="white",
+                linestyle=(0, (4, 2)) if dashed else "-", linewidth=1.4, label=method)
+    ax.set_xlim(0, 500)
+    ax.set_ylim(53, 64)
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
     style(ax)
-    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handletextpad=0.3)
+    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handlelength=2.4, handletextpad=0.5)
     save(fig, out)
 
 
