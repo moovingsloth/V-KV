@@ -85,7 +85,7 @@ def figure_budget(out, budget):
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
-    ax.set_title(f"KV cache quantization: accuracy vs. memory\n({budget}-token budget)", fontsize=9, color=INK)
+    ax.set_title(f"KV cache quantization ({budget}-token budget)", fontsize=9, color=INK)
     style(ax)
     ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handletextpad=0.3)
     save(fig, out)
