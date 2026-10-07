@@ -114,7 +114,7 @@ def figure_budget(out, budget):
 
 
 EFFICIENCY_METRICS = [  # (index into LATENCY, label; arrow = better direction, color: Okabe-Ito)
-    (4, "Compression ratio ↑", "#D55E00"),
+    (4, "Compression ratio ↑", "#56B4E9"),
     (0, "Prefill time ↓", "#0072B2"),
     (1, "Decode time ↓", "#E69F00"),
     (2, "Throughput ↑", "#009E73"),
@@ -123,9 +123,10 @@ EFFICIENCY_METRICS = [  # (index into LATENCY, label; arrow = better direction, 
 
 
 def figure_efficiency(out):
-    """One chart: methods on the x axis, one bar per efficiency metric relative to FP16 (mean of the 3K and 6K
-    ratios). Runs with simulated quantization are left out: their cache is FP16, so their efficiency is FP16's."""
-    methods = [m for m in MEMORY_SERIES if m not in SIMULATED]
+    """One chart: quantized methods on the x axis, one bar per efficiency metric relative to FP16 (mean of the 3K and
+    6K ratios), FP16 = 1 as a red dashed baseline. Runs with simulated quantization are left out: their cache is FP16,
+    so their efficiency is FP16's."""
+    methods = [m for m in MEMORY_SERIES if m not in SIMULATED and m != "FP16"]
     fig, ax = plt.subplots(figsize=(7.0, 2.6))
     n = len(EFFICIENCY_METRICS)
     w = 0.8 / n
@@ -133,20 +134,28 @@ def figure_efficiency(out):
         xs = [j + (i - (n - 1) / 2) * w for j in range(len(methods))]
         vals = [sum(LATENCY[m][b][k] / LATENCY["FP16"][b][k] for b in BUDGETS) / len(BUDGETS) for m in methods]
         bars = ax.bar(xs, vals, w * 0.92, color=color, zorder=2, label=label)
-        for bar, m, v in zip(bars, methods, vals):
-            if m == "FP16":  # 1.00 everywhere
-                continue
+        for bar, v in zip(bars, vals):
+            # White box: the baseline must not run through labels near 1
             ax.annotate(f"{v:.2f}", (bar.get_x() + bar.get_width() / 2, v), xytext=(0, 2),
-                        textcoords="offset points", ha="center", va="bottom", fontsize=7, color=INK)
+                        textcoords="offset points", ha="center", va="bottom", fontsize=7, color=INK, zorder=4,
+                        bbox=dict(boxstyle="square,pad=0.05", facecolor="white", edgecolor="none"))
+    # Behind the bars, above the grid
+    ax.axhline(1.0, color="#D62728", linewidth=1.2, linestyle=(0, (4, 3)), zorder=1.5, label="FP16 (baseline)")
     ax.set_xticks(range(len(methods)), [m.replace(" (FP16 budget)", "") for m in methods])
     ax.set_ylabel("Relative to FP16 (×)")
-    ax.set_title("Inference efficiency of KV cache quantization (FP16 memory budget)", fontsize=9, color=INK, pad=20)
+    ax.set_title("Inference efficiency of KV cache quantization (FP16 memory budget)", fontsize=9, color=INK, pad=32)
     style(ax)
     ax.grid(False, axis="x")
     ax.tick_params(axis="x", length=0)
     ax.set_ylim(0, ax.get_ylim()[1] * 1.06)
-    ax.legend(frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=n, fontsize=7.5, borderaxespad=0.2,
-              handlelength=1.2, columnspacing=1.0, handletextpad=0.4)
+    handles, labels = ax.get_legend_handles_labels()
+    order = [labels.index("FP16 (baseline)")] + [i for i, l in enumerate(labels) if l != "FP16 (baseline)"]
+    # Legends fill column by column: reorder so that the two rows read left to right
+    ncol = 3
+    order = [order[r * ncol + c] for c in range(ncol) for r in range(len(order) // ncol)]
+    ax.legend([handles[i] for i in order], [labels[i] for i in order], frameon=False, loc="lower center",
+              bbox_to_anchor=(0.5, 1.0), ncol=3, fontsize=7.5, borderaxespad=0.2, handlelength=1.6,
+              columnspacing=1.2, handletextpad=0.4)
     save(fig, out)
 
 
