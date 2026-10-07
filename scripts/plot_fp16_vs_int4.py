@@ -6,7 +6,8 @@ FP16 vs INT4 summary figure and table for docs/int4_vs_fp16_eviction.md (Video-M
 fp16_vs_int4_memory_3k.png / _6k.png (and .pdf): accuracy vs KV cache at one budget for FP16, INT4 and INT2
 (min-max and OSCAR), all without adaptive pooling; color = quantizer, square = FP16's tokens, triangle = FP16's
 memory budget.
-fp16_vs_int4_prefill / _decode: mean prefill / decode time per question of the same runs, grouped bars per method
+fp16_vs_int4_prefill / _decode / _throughput / _peak_memory: mean prefill / decode time per question, questions per
+minute and peak GPU memory of the same runs, grouped bars per method
 (3K, 6K), without the runs whose quantization is simulated on an FP16 cache (their latency is FP16 latency).
 fp16_vs_int4_extra.png / .pdf: 3K, FP16 baseline and INT4 (FP16 budget) with extra tokens by InfiniPot-V or at
 random.
@@ -50,15 +51,17 @@ MEMORY_SERIES = {
     "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
     "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
 }
-# Efficiency of the same runs, means over the 2700 questions: {budget: (prefill s, decode ms)}. Prefill covers the
-# vision encoder, the block prefill and the compressions; decode is the whole answer.
+# Efficiency of the same runs over the 2700 questions, {budget: (prefill s, decode ms, questions / min, peak GiB)}:
+# mean prefill (vision encoder, block prefill and compressions) and decode (the whole answer, one option letter) time;
+# throughput = questions / total inference time on one RTX 3090 (video loading excluded); peak = max over questions
+# of torch.cuda.max_memory_allocated (15.45 GiB weights included). The simulated runs have prefill and decode only.
 LATENCY = {
-    "FP16": {"3K": (15.5, 74), "6K": (14.5, 78)},
+    "FP16": {"3K": (15.5, 74, 3.85, 18.88), "6K": (14.5, 78, 4.11, 20.36)},
     "INT4": {"3K": (16.9, 74), "6K": (15.0, 77)},
     "INT2 + OSCAR": {"3K": (17.6, 71), "6K": (16.4, 76)},
-    "INT4 (FP16 budget)": {"3K": (19.0, 171), "6K": (18.1, 218)},
-    "INT2 + OSCAR (FP16 budget)": {"3K": (20.8, 214), "6K": (20.3, 275)},
-    "INT2 (FP16 budget)": {"3K": (20.3, 297), "6K": (19.9, 268)},
+    "INT4 (FP16 budget)": {"3K": (19.0, 171, 3.13, 18.67), "6K": (18.1, 218, 3.28, 20.15)},
+    "INT2 + OSCAR (FP16 budget)": {"3K": (20.8, 214, 2.86, 18.67), "6K": (20.3, 275, 2.92, 20.15)},
+    "INT2 (FP16 budget)": {"3K": (20.3, 297, 2.92, 18.67), "6K": (19.9, 268, 2.98, 20.15)},
 }
 # Quantization simulated on an FP16 cache (dequantized values stored in FP16): their decode is FP16 decode, not that
 # of a real INT kernel. Left out of the latency figures.
@@ -231,6 +234,8 @@ def main():
 
     figure_latency(f"{out}_prefill", 0, "Prefill time (s)", lambda v: f"{v:.1f}")
     figure_latency(f"{out}_decode", 1, "Decode time (ms)", lambda v: f"{v:.0f}")
+    figure_latency(f"{out}_throughput", 2, "Throughput (questions / min)", lambda v: f"{v:.2f}")
+    figure_latency(f"{out}_peak_memory", 3, "Peak GPU memory (GiB)", lambda v: f"{v:.1f}")
     figure_extra(f"{out}_extra")
     table(out)
 

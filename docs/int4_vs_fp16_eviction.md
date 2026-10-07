@@ -131,11 +131,18 @@ Latency figures (`fp16_vs_int4_prefill`, `fp16_vs_int4_decode`): the same runs, 
 answer) per question. INT4 and INT2 + OSCAR with FP16's tokens are left out: their quantization is simulated on an FP16 cache, so their
 latency is FP16 latency, not that of INT storage. The FP16-budget runs store INT4 / INT2 and dequantize tile by tile in PyTorch without a fused kernel,
 which makes decode 2.2–4× slower than FP16 (3K: FP16 74 ms, INT4 171, INT2 + OSCAR 214, INT2 297; 6K: 78, 218, 275,
-268) and prefill 3–6 s longer. Peak GPU memory is 16.3–17.4 GiB for every run (15.5 GiB are weights), so it is not
-plotted.
+268) and prefill 3–6 s longer. Throughput (`fp16_vs_int4_throughput`) is questions per minute on one RTX 3090
+(total inference time, video loading excluded; answers are one option letter, so tokens per second would say nothing):
+FP16 3.85 / 4.11 (3K / 6K), INT4 3.13 / 3.28, INT2 2.92 / 2.98, INT2 + OSCAR 2.86 / 2.92. Peak GPU memory
+(`fp16_vs_int4_peak_memory`, max over questions) is nearly the same for all (3K 18.9 vs 18.7 GiB, 6K 20.4 vs 20.1):
+15.45 GiB are weights, and the peak comes while the first block is prefilled, before any compression, at the same
+FP16 block budget for every method. The INT runs also upload the video pixels block by block (low-memory prefill)
+while FP16 holds them on the GPU, which accounts for part of the 0.2 GiB.
 
 ![Prefill time](figures/fp16_vs_int4_prefill.png)
 ![Decode time](figures/fp16_vs_int4_decode.png)
+![Throughput](figures/fp16_vs_int4_throughput.png)
+![Peak GPU memory](figures/fp16_vs_int4_peak_memory.png)
 ![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
 
