@@ -1,7 +1,7 @@
 """
 OSCAR-Figure-2-style plot for scripts/analyze_quant_error_stages.py output: quantization error per layer at the KV
 cache (a), attention scores (b), attention-block output after W_O (c) and propagated hidden states (d), for FP16
-(reference, error 0), INT4, INT2 and OSCAR INT2. Lines are means over videos, bands the min-max over videos.
+(reference, error 0), INT4, INT2 and OSCAR INT2. Points are means over videos.
 
     python scripts/plot_quant_error_stages.py results/quant_error_stages [--out docs/figures/kv_quant/quant_error_stages.png]
 """
@@ -24,6 +24,7 @@ PANELS = [("(a) KV cache", "Relative MSE", ("relmse_k", "relmse_v")),
           ("(b) Attention scores", r"KL($p_{\mathrm{FP16}}\,\|\,p_q$)", ("kl",)),
           ("(c) Attention output (post-$W_O$)", "Relative MSE", ("relmse_attn",)),
           ("(d) Hidden states (propagated)", "Relative MSE", ("relmse_hidden",))]
+MS = 6  # marker size
 
 
 def per_layer(rows, key):
@@ -31,9 +32,7 @@ def per_layer(rows, key):
     for r in rows:
         d[r["layer"]].append(r[key])
     layers = np.array(sorted(d))
-    vals = [np.array(d[l]) for l in layers]
-    return layers, np.array([v.mean() for v in vals]), np.array([v.min() for v in vals]), \
-        np.array([v.max() for v in vals])
+    return layers, np.array([np.mean(d[l]) for l in layers])
 
 
 def main():
@@ -54,12 +53,13 @@ def main():
                 if mode == "fp16":  # the reference itself: error 0 on every layer
                     layers = np.array(sorted({r["layer"] for r in rows}))
                     if ls == "-":
-                        ax.plot(layers, np.zeros(len(layers)), color=color, lw=2.5, label=label, clip_on=False, zorder=3)
+                        ax.plot(layers, np.zeros(len(layers)), color=color, lw=2, marker="o", ms=MS, label=label, clip_on=False,
+                                zorder=3)
                     continue
-                layers, m, mn, mx = per_layer(rows, f"{key}_{mode}")
-                ax.plot(layers, m, color=color, lw=2, ls=ls, label=label if ls == "-" else None)
-                ax.fill_between(layers, mn, mx, color=color, alpha=0.12, lw=0)
-                lo = min(lo, mn[mn > 0].min())
+                layers, m = per_layer(rows, f"{key}_{mode}")
+                ax.plot(layers, m, color=color, lw=1.5, ls=ls, marker="o" if ls == "-" else "s", ms=MS,
+                        label=label if ls == "-" else None)
+                lo = min(lo, m[m > 0].min())
                 summary[f"{key}_{mode}"] = float(m.mean())
         # Symmetric log scale: a thin linear band around 0 keeps the FP16 reference on the axis
         ax.set_yscale("symlog", linthresh=10 ** math.floor(math.log10(lo)), linscale=0.3)
@@ -71,8 +71,8 @@ def main():
         ax.set_axisbelow(True)
         for s in ("top", "right"):
             ax.spines[s].set_visible(False)
-    axes[0].plot([], [], color="0.3", lw=2, ls="-", label="keys")
-    axes[0].plot([], [], color="0.3", lw=2, ls="--", label="values")
+    axes[0].plot([], [], color="0.3", lw=1.5, ls="-", marker="o", ms=MS, label="keys")
+    axes[0].plot([], [], color="0.3", lw=1.5, ls="--", marker="s", ms=MS, label="values")
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", ncol=len(labels), frameon=False, bbox_to_anchor=(0.5, 1.02))
     fig.suptitle(f"Quantization error of the vision KV cache (Qwen2-VL-7B, Video-MME, {n_videos} videos)",

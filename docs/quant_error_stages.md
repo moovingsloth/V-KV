@@ -16,8 +16,8 @@ RTX 3090). Only the vision tokens are quantized; system and question tokens stay
 Panels: (a) relative MSE `||x̂ − x||² / ||x||²` of the vision keys (solid) and values (dashed); (b) KL(p_FP16 ‖ p_q)
 of the question tokens' attention over the whole cache; (c) relative MSE of the attention-block output after `o_proj`
 (W_O). (a)–(c) use each layer's clean FP16 inputs. (d) relative MSE of the question tokens' hidden states after each
-decoder layer, with the quantized cache used in every layer of one forward pass, so errors propagate. Lines are means
-over the 9 videos, bands the min–max.
+decoder layer, with the quantized cache used in every layer of one forward pass, so errors propagate. Points are means
+over the 9 videos.
 
 | Mean over layers | INT4 | INT2 | OSCAR INT2 | INT2 / OSCAR |
 |---|---|---|---|---|
