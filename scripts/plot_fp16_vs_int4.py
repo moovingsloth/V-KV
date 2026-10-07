@@ -42,20 +42,20 @@ METHODS = {
 MEMORY_SERIES = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 60.5), "6K": (474, 62.2)}),
     "INT4": ("#DD8452", "s", {"3K": (70, 60.6), "6K": (134, 62.0)}),
+    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
     "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5), "6K": (421, 63.2)}),
     "INT2 (FP16 budget)": ("#C44E52", "^", {"3K": (216, 53.8), "6K": (394, 58.8)}),
-    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
     "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
 }
 
-# Line figure (fp16_vs_int4_memory): the same runs, both budgets in one plot, legend ordered FP16, INT4, INT2, OSCAR
+# Line figure (fp16_vs_int4_memory): the same runs, both budgets in one plot, legend ordered FP16, then FP16's tokens (INT4, INT2 + OSCAR), then FP16's budget
 # (name: color, marker, dashed = FP16 memory budget, {budget: (KV MB, accuracy %)})
 LINE_SERIES = {
     "FP16": ("#4C72B0", "o", False, MEMORY_SERIES["FP16"][2]),
     "INT4": ("#DD8452", "s", False, MEMORY_SERIES["INT4"][2]),
+    "INT2 + OSCAR": ("#8172B3", "s", False, MEMORY_SERIES["INT2 + OSCAR"][2]),
     "INT4 (FP16 budget)": ("#55A868", "^", True, MEMORY_SERIES["INT4 (FP16 budget)"][2]),
     "INT2 (FP16 budget)": ("#C44E52", "D", True, MEMORY_SERIES["INT2 (FP16 budget)"][2]),
-    "INT2 + OSCAR": ("#8172B3", "s", False, MEMORY_SERIES["INT2 + OSCAR"][2]),
     "INT2 + OSCAR (FP16 budget)": ("#937860", "^", True, MEMORY_SERIES["INT2 + OSCAR (FP16 budget)"][2]),
 }
 
@@ -65,17 +65,17 @@ DURATION = {
     "3K": {
         "FP16": (246, 72.7, 57.8, 51.1, 60.5),
         "INT4": (70, 72.6, 58.8, 50.4, 60.6),
+        "INT2 + OSCAR": (84, 72.4, 57.9, 49.8, 60.0),
         "INT4 (FP16 budget)": (230, 74.2, 60.3, 53.0, 62.5),
         "INT2 (FP16 budget)": (216, 67.8, 50.2, 43.4, 53.8),
-        "INT2 + OSCAR": (84, 72.4, 57.9, 49.8, 60.0),
         "INT2 + OSCAR (FP16 budget)": (216, 74.4, 58.6, 50.9, 61.3),
     },
     "6K": {
         "FP16": (474, 74.4, 60.7, 51.4, 62.2),
         "INT4": (134, 74.2, 60.4, 51.3, 62.0),
+        "INT2 + OSCAR": (190, 74.1, 56.3, 51.8, 60.7),
         "INT4 (FP16 budget)": (421, 74.4, 62.4, 52.7, 63.2),
         "INT2 (FP16 budget)": (394, 72.8, 55.9, 47.7, 58.8),
-        "INT2 + OSCAR": (190, 74.1, 56.3, 51.8, 60.7),
         "INT2 + OSCAR (FP16 budget)": (394, 73.6, 60.6, 53.0, 62.4),
     },
 }
