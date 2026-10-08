@@ -43,7 +43,9 @@ METHODS = {
 MEMORY_SERIES = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 60.5), "6K": (474, 62.2), "12K": (828, 62.7)}),
     "INT4": ("#DD8452", "s", {"3K": (70, 60.6), "6K": (134, 62.0), "12K": (234, 62.4)}),
-    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
+    # Memory estimated with every vision token in INT2 (see TOKEN_MATCHED); accuracy from the run that kept the
+    # recent and last-block frames in FP16
+    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (39, 60.0), "6K": (75, 60.7)}),
     "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5), "6K": (421, 63.2), "12K": (755, 63.0)}),
     "INT2 (FP16 budget)": ("#C44E52", "^", {"3K": (216, 53.8), "6K": (394, 58.8)}),
     "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
@@ -66,7 +68,7 @@ DURATION = {
     "3K": {
         "FP16": (246, 72.7, 57.8, 51.1, 60.5),
         "INT4": (70, 72.6, 58.8, 50.4, 60.6),
-        "INT2 + OSCAR": (84, 72.4, 57.9, 49.8, 60.0),
+        "INT2 + OSCAR": (39, 72.4, 57.9, 49.8, 60.0),
         "INT4 (FP16 budget)": (230, 74.2, 60.3, 53.0, 62.5),
         "INT2 (FP16 budget)": (216, 67.8, 50.2, 43.4, 53.8),
         "INT2 + OSCAR (FP16 budget)": (216, 74.4, 58.6, 50.9, 61.3),
@@ -74,7 +76,7 @@ DURATION = {
     "6K": {
         "FP16": (474, 74.4, 60.7, 51.4, 62.2),
         "INT4": (134, 74.2, 60.4, 51.3, 62.0),
-        "INT2 + OSCAR": (190, 74.1, 56.3, 51.8, 60.7),
+        "INT2 + OSCAR": (75, 74.1, 56.3, 51.8, 60.7),
         "INT4 (FP16 budget)": (421, 74.4, 62.4, 52.7, 63.2),
         "INT2 (FP16 budget)": (394, 72.8, 55.9, 47.7, 58.8),
         "INT2 + OSCAR (FP16 budget)": (394, 73.6, 60.6, 53.0, 62.4),
@@ -89,8 +91,8 @@ DURATION = {
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
 # whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
-    ("InfiniPot-V (TaR+VaN)", 62.5),
-    ("Random", 61.7),
+    ("CTR + OQM", 62.5),
+    ("random", 61.7),
 ]
 
 plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,
@@ -112,7 +114,7 @@ def save(fig, out):
 
 
 def figure_lines(out):
-    """Accuracy vs KV memory; each method's 3K (left) and 6K (right) budgets (12K for FP16 and INT4) joined by a line, dashed for the
+    """Accuracy vs KV memory; each method's 3K (left) and 6K (right) budgets joined by a line, dashed for the
     methods given FP16's memory budget"""
     fig, ax = plt.subplots(figsize=(3.4, 2.8))
     for method, (color, marker, dashed, pts) in LINE_SERIES.items():
@@ -148,7 +150,8 @@ def figure_budget(out, budget):
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
-    ax.set_title(f"Quantizing InfiniPot-V's KV cache ({budget}-token budget)", fontsize=9, color=INK)
+    ax.set_title(f"Low-bit KV cache: token-matched vs. memory-matched\n({budget}-token budget)", fontsize=9,
+                 color=INK)
     style(ax)
     ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handletextpad=0.3)
     save(fig, out)
@@ -159,7 +162,7 @@ def figure_extra(out):
     figure_memory)"""
     fp16_color, fp16_marker, fp16 = METHODS["FP16"]
     color, marker, _ = METHODS["INT4 (FP16 budget)"]
-    rows = [("FP16 (baseline)", fp16["3K"][1], fp16_color, fp16_marker)]
+    rows = [("FP16, CTR + OQM (baseline)", fp16["3K"][1], fp16_color, fp16_marker)]
     rows += [(f"INT4, {name}", acc, color, marker) for name, acc in EXTRA_3K]
     fig, ax = plt.subplots(figsize=(3.2, 1.8))
     ys = list(range(len(rows)))[::-1]
@@ -173,7 +176,7 @@ def figure_extra(out):
     ax.set_xlim(60.5, 63.5)
     ax.set_xticks([61, 62, 63])
     ax.set_xlabel("Accuracy (%)")
-    ax.set_title("Choosing extra tokens for INT4 at FP16 memory\n(3K-token budget)", fontsize=9, color=INK)
+    ax.set_title("Selection of additional INT4 tokens: CTR + OQM vs. random\n(memory-matched, 3K-token budget)", fontsize=9, color=INK)
     ax.tick_params(axis="y", length=0)
     style(ax)
     ax.grid(False, axis="y")
@@ -238,11 +241,22 @@ def table(out):
     print(f"{out}_table.png")
 
 
+# Duration table groups: setting label and the methods (DURATION keys) shown under their short names
+DURATION_GROUPS = [
+    ("Baseline", [("FP16", "FP16")]),
+    ("Token-matched", [("INT4", "INT4"), ("INT2 + OSCAR", "INT2 + OSCAR")]),
+    ("Memory-matched", [("INT4 (FP16 budget)", "INT4"), ("INT2 (FP16 budget)", "INT2"),
+                        ("INT2 + OSCAR (FP16 budget)", "INT2 + OSCAR")]),
+]
+
+
 def duration_table(out):
-    """Booktabs table: per budget, each method's KV memory and accuracy on short / medium / long videos; the best
-    average of each budget in bold"""
-    cols = ["Budget", "Method", "Memory (MB)", "Short", "Medium", "Long", "Avg."]
-    widths = [0.6, 1.75, 0.95, 0.65, 0.7, 0.6, 0.6]  # inches
+    """Booktabs table: per budget, each method's KV memory and accuracy on short / medium / long videos, grouped
+    into the FP16 baseline, token-matched (FP16's tokens) and memory-matched (FP16's KV memory) methods; the best
+    value of each accuracy column per budget in bold"""
+    cols = ["Budget", "Setting", "Method", "Memory (MB)", "Short", "Medium", "Long", "Avg."]
+    widths = [0.6, 1.15, 1.05, 0.95, 0.65, 0.7, 0.6, 0.6]  # inches
+    n_left = 3  # left-aligned columns
     x_edges = [0.05]
     for w in widths:
         x_edges.append(x_edges[-1] + w)
@@ -257,11 +271,11 @@ def duration_table(out):
     ax.set_ylim(0, height)
     ax.axis("off")
 
-    def rule(y, lw):
-        ax.plot([x_edges[0], x_edges[-1]], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+    def rule(y, lw, x0=x_edges[0], color=INK):
+        ax.plot([x0, x_edges[-1]], [y, y], color=color, linewidth=lw, solid_capstyle="butt")
 
     def cell(j, y, text, **kw):
-        if j < 2:
+        if j < n_left:
             ax.text(x_edges[j] + 0.05, y, text, ha="left", va="center", fontsize=8.5, color=INK, **kw)
         else:
             ax.text(centers[j], y, text, ha="center", va="center", fontsize=8.5, color=INK, **kw)
@@ -273,20 +287,90 @@ def duration_table(out):
     y = top - row_h
     rule(y, 0.5)
     for i, (budget, rows) in enumerate(DURATION.items()):
-        best = max(v[4] for v in rows.values())
-        for k, (method, (kv, *accs)) in enumerate(rows.items()):
-            yc = y - row_h * (k + 0.5)
-            if k == 0:
-                cell(0, yc, budget)
-            cell(1, yc, method)
-            cell(2, yc, f"{kv}")
-            for j, a in enumerate(accs, start=3):
-                cell(j, yc, f"{a:.1f}", fontweight="bold" if j == 6 and a == best else "normal")
-        y -= row_h * len(rows)
+        # Best of each accuracy column (short, medium, long, avg) within the budget; ties are all bold
+        best = [max(v[c] for v in rows.values()) for c in range(1, 5)]
+        cell(0, y - row_h / 2, budget)
+        groups = [(setting, [(key, name) for key, name in methods if key in rows])
+                  for setting, methods in DURATION_GROUPS]
+        for g, (setting, methods) in enumerate([grp for grp in groups if grp[1]]):  # 12K: FP16 and INT4 only
+            if g > 0:
+                rule(y, 0.4, x0=x_edges[1], color="#BBBBBB")  # light rule between the settings of a budget
+            for k, (key, name) in enumerate(methods):
+                kv, *accs = rows[key]
+                yc = y - row_h * (k + 0.5)
+                if k == 0:
+                    cell(1, yc, setting)
+                cell(2, yc, name)
+                cell(3, yc, f"{kv}")
+                for j, a in enumerate(accs, start=4):
+                    cell(j, yc, f"{a:.1f}", fontweight="bold" if a == best[j - 4] else "normal")
+            y -= row_h * len(methods)
         rule(y, 0.9 if i == len(DURATION) - 1 else 0.5)
     fig.savefig(f"{out}_duration_table.png", dpi=300)
     plt.close(fig)
     print(f"{out}_duration_table.png")
+
+
+# Token-matched table (fp16_vs_int4_token_matched_table): every kept vision token in INT, no FP16 window. INT4 is
+# measured (keptint4_nopool_*, 144 B per token and head: 4-bit codes, fp16 scale / zero per 64). INT2 + OSCAR is
+# estimated from cmp_oscar_fq2_* (which kept the recent and last-block frames in FP16) with every vision token at
+# 80 B (2-bit codes, fp32 scale / zero per row); no positions in either. Means over the 2700 questions.
+# {budget: [(method, vision tokens / head, INT tokens / head, FP16 tokens / head, KV MB, estimated)]}
+TOKEN_MATCHED = {
+    "3K": [("INT4", 4267, 4267, 0, 70, False), ("INT2 + OSCAR", 4267, 4267, 0, 39, True)],
+    "6K": [("INT4", 8254, 8254, 0, 134, False), ("INT2 + OSCAR", 8254, 8254, 0, 75, True)],
+}
+
+
+def token_matched_table(out):
+    """Booktabs table: token-matched INT4 and INT2 + OSCAR with every vision token in INT"""
+    cols = ["Budget", "Method", "Vision tokens / head", "Stored in INT", "Kept in FP16", "Memory (MB)"]
+    widths = [0.6, 1.15, 1.4, 1.2, 1.05, 0.95]  # inches
+    n_left = 2
+    x_edges = [0.05]
+    for w in widths:
+        x_edges.append(x_edges[-1] + w)
+    centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
+    n_rows = sum(len(v) for v in TOKEN_MATCHED.values())
+    row_h, pad = 0.22, 0.06
+    height = row_h * (1 + n_rows) + 2 * pad
+    width = x_edges[-1] + 0.05
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, width)
+    ax.set_ylim(0, height)
+    ax.axis("off")
+
+    def rule(y, lw):
+        ax.plot([x_edges[0], x_edges[-1]], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+
+    def cell(j, y, text, **kw):
+        if j < n_left:
+            ax.text(x_edges[j] + 0.05, y, text, ha="left", va="center", fontsize=8.5, color=INK, **kw)
+        else:
+            ax.text(centers[j], y, text, ha="center", va="center", fontsize=8.5, color=INK, **kw)
+
+    top = height - pad
+    rule(top, 0.9)
+    for j, c in enumerate(cols):
+        cell(j, top - row_h / 2, c, fontweight="bold")
+    y = top - row_h
+    rule(y, 0.5)
+    for i, (budget, rows) in enumerate(TOKEN_MATCHED.items()):
+        for k, (method, vis, n_int, n_fp, kv, est) in enumerate(rows):
+            yc = y - row_h * (k + 0.5)
+            if k == 0:
+                cell(0, yc, budget)
+            cell(1, yc, method)
+            cell(2, yc, f"{vis:,}")
+            cell(3, yc, f"{n_int:,} ({100 * n_int / vis:.0f}%)")
+            cell(4, yc, f"{n_fp:,}")
+            cell(5, yc, f"{kv}")
+        y -= row_h * len(rows)
+        rule(y, 0.9 if i == len(TOKEN_MATCHED) - 1 else 0.5)
+    fig.savefig(f"{out}_token_matched_table.png", dpi=300)
+    plt.close(fig)
+    print(f"{out}_token_matched_table.png")
 
 
 def main():
@@ -301,6 +385,7 @@ def main():
     figure_extra(f"{out}_extra")
     table(out)
     duration_table(out)
+    token_matched_table(out)
 
 
 if __name__ == "__main__":

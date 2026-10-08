@@ -133,7 +133,7 @@ measured, so the budgets are not joined by lines): every method without adaptive
 them were run in. Color = quantizer; square = FP16's tokens (moves left of FP16), triangle = FP16's memory budget
 (stays at FP16's memory, moves up or down).
 INT2 + OSCAR is key-centered OSCAR from the 2bit-quantization-submodule worktree (`cmp_oscar_fq2_*`: FP16's tokens
-in INT2, memory computed from the INT2 storage size; `cmp_oscar_int2_*`: FP16 budget). Paired vs FP16 without
+in INT2, memory counted with every vision token in INT2 (39 / 75 MB); `cmp_oscar_int2_*`: FP16 budget). Paired vs FP16 without
 pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4 (p = 0.01); INT2 + OSCAR (FP16 budget)
 3K +0.8 (p = 0.29) / 6K +0.2 (p = 0.81); INT4 (FP16 budget) +2.0 / +1.0; INT2 (FP16 budget) −6.7 / −3.4.
 
