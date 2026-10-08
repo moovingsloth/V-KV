@@ -298,19 +298,19 @@ def duration_table(out):
     print(f"{out}_duration_table.png")
 
 
-# FP16-share table (fp16_vs_int4_fp16_share_table): token-matched INT2 + OSCAR (cmp_oscar_fq2_*) kept the recent
-# and last-block frames in FP16; INT4 is estimated with the same FP16 tokens, its INT tokens counted at 148 B per token
-# and head (4-bit codes, fp16 scale / zero per 64, int32 position) instead of OSCAR's 84 B (2-bit codes, fp32 scale /
-# zero per row, int32 position). Means over the 2700 questions.
+# Token-matched table (fp16_vs_int4_token_matched_table): every kept vision token in INT, no FP16 window. INT4 is
+# measured (keptint4_nopool_*, 144 B per token and head: 4-bit codes, fp16 scale / zero per 64). INT2 + OSCAR is
+# estimated from cmp_oscar_fq2_* (which kept the recent and last-block frames in FP16) with every vision token at
+# 80 B (2-bit codes, fp32 scale / zero per row); no positions in either. Means over the 2700 questions.
 # {budget: [(method, vision tokens / head, INT tokens / head, FP16 tokens / head, KV MB, estimated)]}
-FP16_SHARE = {
-    "3K": [("INT4", 4267, 3368, 900, 108, True), ("INT2 + OSCAR", 4267, 3368, 900, 84, False)],
-    "6K": [("INT4", 8254, 5923, 2330, 233, True), ("INT2 + OSCAR", 8254, 5923, 2330, 190, False)],
+TOKEN_MATCHED = {
+    "3K": [("INT4", 4267, 4267, 0, 70, False), ("INT2 + OSCAR", 4267, 4267, 0, 39, True)],
+    "6K": [("INT4", 8254, 8254, 0, 134, False), ("INT2 + OSCAR", 8254, 8254, 0, 75, True)],
 }
 
 
-def fp16_share_table(out):
-    """Booktabs table: token-matched INT4 and INT2 + OSCAR with the same tokens left in FP16"""
+def token_matched_table(out):
+    """Booktabs table: token-matched INT4 and INT2 + OSCAR with every vision token in INT"""
     cols = ["Budget", "Method", "Vision tokens / head", "Stored in INT", "Kept in FP16", "Memory (MB)"]
     widths = [0.6, 1.15, 1.4, 1.2, 1.05, 0.95]  # inches
     n_left = 2
@@ -318,7 +318,7 @@ def fp16_share_table(out):
     for w in widths:
         x_edges.append(x_edges[-1] + w)
     centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
-    n_rows = sum(len(v) for v in FP16_SHARE.values())
+    n_rows = sum(len(v) for v in TOKEN_MATCHED.values())
     row_h, pad, note_h = 0.22, 0.06, 0.22
     height = row_h * (1 + n_rows) + 2 * pad + note_h
     width = x_edges[-1] + 0.05
@@ -343,7 +343,7 @@ def fp16_share_table(out):
         cell(j, top - row_h / 2, c, fontweight="bold")
     y = top - row_h
     rule(y, 0.5)
-    for i, (budget, rows) in enumerate(FP16_SHARE.items()):
+    for i, (budget, rows) in enumerate(TOKEN_MATCHED.items()):
         for k, (method, vis, n_int, n_fp, kv, est) in enumerate(rows):
             yc = y - row_h * (k + 0.5)
             if k == 0:
@@ -351,15 +351,15 @@ def fp16_share_table(out):
             cell(1, yc, method)
             cell(2, yc, f"{vis:,}")
             cell(3, yc, f"{n_int:,} ({100 * n_int / vis:.0f}%)")
-            cell(4, yc, f"{n_fp:,} ({100 * n_fp / vis:.0f}%)")
+            cell(4, yc, f"{n_fp:,}")
             cell(5, yc, f"{kv}†" if est else f"{kv}")
         y -= row_h * len(rows)
-        rule(y, 0.9 if i == len(FP16_SHARE) - 1 else 0.5)
-    ax.text(x_edges[0] + 0.05, y - note_h / 2 - 0.02, "† Estimated: INT4 with the same FP16 tokens as INT2 + OSCAR.",
+        rule(y, 0.9 if i == len(TOKEN_MATCHED) - 1 else 0.5)
+    ax.text(x_edges[0] + 0.05, y - note_h / 2 - 0.02, "† Estimated: every vision token in INT2 (the run kept the recent and last-block frames in FP16).",
             ha="left", va="center", fontsize=7.5, color="#555555")
-    fig.savefig(f"{out}_fp16_share_table.png", dpi=300)
+    fig.savefig(f"{out}_token_matched_table.png", dpi=300)
     plt.close(fig)
-    print(f"{out}_fp16_share_table.png")
+    print(f"{out}_token_matched_table.png")
 
 
 def main():
@@ -374,7 +374,7 @@ def main():
     figure_extra(f"{out}_extra")
     table(out)
     duration_table(out)
-    fp16_share_table(out)
+    token_matched_table(out)
 
 
 if __name__ == "__main__":
