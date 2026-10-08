@@ -85,7 +85,7 @@ DURATION = {
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
 # whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
-    ("CTR", 62.5),
+    ("CTR + OQM", 62.5),
     ("random", 61.7),
 ]
 
@@ -153,7 +153,7 @@ def figure_extra(out):
     figure_memory)"""
     fp16_color, fp16_marker, fp16 = METHODS["FP16"]
     color, marker, _ = METHODS["INT4 (FP16 budget)"]
-    rows = [("FP16 (baseline)", fp16["3K"][1], fp16_color, fp16_marker)]
+    rows = [("FP16, CTR + OQM (baseline)", fp16["3K"][1], fp16_color, fp16_marker)]
     rows += [(f"INT4, {name}", acc, color, marker) for name, acc in EXTRA_3K]
     fig, ax = plt.subplots(figsize=(3.2, 1.8))
     ys = list(range(len(rows)))[::-1]
@@ -167,7 +167,7 @@ def figure_extra(out):
     ax.set_xlim(60.5, 63.5)
     ax.set_xticks([61, 62, 63])
     ax.set_xlabel("Accuracy (%)")
-    ax.set_title("Selection of additional INT4 tokens: CTR vs. random\n(memory-matched, 3K-token budget)", fontsize=9, color=INK)
+    ax.set_title("Selection of additional INT4 tokens: CTR + OQM vs. random\n(memory-matched, 3K-token budget)", fontsize=9, color=INK)
     ax.tick_params(axis="y", length=0)
     style(ax)
     ax.grid(False, axis="y")
