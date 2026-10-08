@@ -230,11 +230,22 @@ def table(out):
     print(f"{out}_table.png")
 
 
+# Duration table groups: setting label and the methods (DURATION keys) shown under their short names
+DURATION_GROUPS = [
+    ("Baseline", [("FP16", "FP16")]),
+    ("Token-matched", [("INT4", "INT4"), ("INT2 + OSCAR", "INT2 + OSCAR")]),
+    ("Memory-matched", [("INT4 (FP16 budget)", "INT4"), ("INT2 (FP16 budget)", "INT2"),
+                        ("INT2 + OSCAR (FP16 budget)", "INT2 + OSCAR")]),
+]
+
+
 def duration_table(out):
-    """Booktabs table: per budget, each method's KV memory and accuracy on short / medium / long videos; the best
+    """Booktabs table: per budget, each method's KV memory and accuracy on short / medium / long videos, grouped
+    into the FP16 baseline, token-matched (FP16's tokens) and memory-matched (FP16's KV memory) methods; the best
     value of each accuracy column per budget in bold"""
-    cols = ["Budget", "Method", "Memory (MB)", "Short", "Medium", "Long", "Avg."]
-    widths = [0.6, 1.75, 0.95, 0.65, 0.7, 0.6, 0.6]  # inches
+    cols = ["Budget", "Setting", "Method", "Memory (MB)", "Short", "Medium", "Long", "Avg."]
+    widths = [0.6, 1.15, 1.05, 0.95, 0.65, 0.7, 0.6, 0.6]  # inches
+    n_left = 3  # left-aligned columns
     x_edges = [0.05]
     for w in widths:
         x_edges.append(x_edges[-1] + w)
@@ -249,11 +260,11 @@ def duration_table(out):
     ax.set_ylim(0, height)
     ax.axis("off")
 
-    def rule(y, lw):
-        ax.plot([x_edges[0], x_edges[-1]], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+    def rule(y, lw, x0=x_edges[0], color=INK):
+        ax.plot([x0, x_edges[-1]], [y, y], color=color, linewidth=lw, solid_capstyle="butt")
 
     def cell(j, y, text, **kw):
-        if j < 2:
+        if j < n_left:
             ax.text(x_edges[j] + 0.05, y, text, ha="left", va="center", fontsize=8.5, color=INK, **kw)
         else:
             ax.text(centers[j], y, text, ha="center", va="center", fontsize=8.5, color=INK, **kw)
@@ -266,16 +277,21 @@ def duration_table(out):
     rule(y, 0.5)
     for i, (budget, rows) in enumerate(DURATION.items()):
         # Best of each accuracy column (short, medium, long, avg) within the budget; ties are all bold
-        best = [max(v[i] for v in rows.values()) for i in range(1, 5)]
-        for k, (method, (kv, *accs)) in enumerate(rows.items()):
-            yc = y - row_h * (k + 0.5)
-            if k == 0:
-                cell(0, yc, budget)
-            cell(1, yc, method)
-            cell(2, yc, f"{kv}")
-            for j, a in enumerate(accs, start=3):
-                cell(j, yc, f"{a:.1f}", fontweight="bold" if a == best[j - 3] else "normal")
-        y -= row_h * len(rows)
+        best = [max(v[c] for v in rows.values()) for c in range(1, 5)]
+        cell(0, y - row_h / 2, budget)
+        for g, (setting, methods) in enumerate(DURATION_GROUPS):
+            if g > 0:
+                rule(y, 0.4, x0=x_edges[1], color="#BBBBBB")  # light rule between the settings of a budget
+            for k, (key, name) in enumerate(methods):
+                kv, *accs = rows[key]
+                yc = y - row_h * (k + 0.5)
+                if k == 0:
+                    cell(1, yc, setting)
+                cell(2, yc, name)
+                cell(3, yc, f"{kv}")
+                for j, a in enumerate(accs, start=4):
+                    cell(j, yc, f"{a:.1f}", fontweight="bold" if a == best[j - 4] else "normal")
+            y -= row_h * len(methods)
         rule(y, 0.9 if i == len(DURATION) - 1 else 0.5)
     fig.savefig(f"{out}_duration_table.png", dpi=300)
     plt.close(fig)
