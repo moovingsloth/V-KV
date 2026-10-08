@@ -85,7 +85,7 @@ DURATION = {
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
 # whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
-    ("InfiniPot-V (TaR+VaN)", 62.5),
+    ("CTR", 62.5),
     ("Random", 61.7),
 ]
 
