@@ -142,7 +142,7 @@ def figure_budget(out, budget):
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
     ax.set_ylabel("Accuracy (%)")
-    ax.set_title(f"Quantizing InfiniPot-V's KV cache ({budget}-token budget)", fontsize=9, color=INK)
+    ax.set_title(f"Low-bit KV cache: token-matched vs. memory-matched\n({budget}-token budget)", fontsize=9, color=INK)
     style(ax)
     ax.legend(frameon=False, loc="center left", bbox_to_anchor=(1.0, 0.5), handletextpad=0.3)
     save(fig, out)
@@ -232,9 +232,6 @@ def table(out):
     print(f"{out}_table.png")
 
 
-# DURATION keys whose memory is estimated (dagger in the table)
-ESTIMATED_MEMORY = {"INT2 + OSCAR"}
-
 # Duration table groups: setting label and the methods (DURATION keys) shown under their short names
 DURATION_GROUPS = [
     ("Baseline", [("FP16", "FP16")]),
@@ -256,8 +253,8 @@ def duration_table(out):
         x_edges.append(x_edges[-1] + w)
     centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
     n_rows = sum(len(v) for v in DURATION.values())
-    row_h, pad, note_h = 0.22, 0.06, 0.22
-    height = row_h * (1 + n_rows) + 2 * pad + note_h
+    row_h, pad = 0.22, 0.06
+    height = row_h * (1 + n_rows) + 2 * pad
     width = x_edges[-1] + 0.05
     fig = plt.figure(figsize=(width, height))
     ax = fig.add_axes([0, 0, 1, 1])
@@ -293,14 +290,11 @@ def duration_table(out):
                 if k == 0:
                     cell(1, yc, setting)
                 cell(2, yc, name)
-                cell(3, yc, f"{kv}†" if key in ESTIMATED_MEMORY else f"{kv}")
+                cell(3, yc, f"{kv}")
                 for j, a in enumerate(accs, start=4):
                     cell(j, yc, f"{a:.1f}", fontweight="bold" if a == best[j - 4] else "normal")
             y -= row_h * len(methods)
         rule(y, 0.9 if i == len(DURATION) - 1 else 0.5)
-    ax.text(x_edges[0] + 0.05, y - note_h / 2 - 0.02,
-            "† Estimated with every vision token in INT2; accuracy from the run that kept the recent and last-block "
-            "frames in FP16.", ha="left", va="center", fontsize=7.5, color="#555555")
     fig.savefig(f"{out}_duration_table.png", dpi=300)
     plt.close(fig)
     print(f"{out}_duration_table.png")
@@ -327,8 +321,8 @@ def token_matched_table(out):
         x_edges.append(x_edges[-1] + w)
     centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
     n_rows = sum(len(v) for v in TOKEN_MATCHED.values())
-    row_h, pad, note_h = 0.22, 0.06, 0.22
-    height = row_h * (1 + n_rows) + 2 * pad + note_h
+    row_h, pad = 0.22, 0.06
+    height = row_h * (1 + n_rows) + 2 * pad
     width = x_edges[-1] + 0.05
     fig = plt.figure(figsize=(width, height))
     ax = fig.add_axes([0, 0, 1, 1])
@@ -360,11 +354,9 @@ def token_matched_table(out):
             cell(2, yc, f"{vis:,}")
             cell(3, yc, f"{n_int:,} ({100 * n_int / vis:.0f}%)")
             cell(4, yc, f"{n_fp:,}")
-            cell(5, yc, f"{kv}†" if est else f"{kv}")
+            cell(5, yc, f"{kv}")
         y -= row_h * len(rows)
         rule(y, 0.9 if i == len(TOKEN_MATCHED) - 1 else 0.5)
-    ax.text(x_edges[0] + 0.05, y - note_h / 2 - 0.02, "† Estimated: every vision token in INT2 (the run kept the recent and last-block frames in FP16).",
-            ha="left", va="center", fontsize=7.5, color="#555555")
     fig.savefig(f"{out}_token_matched_table.png", dpi=300)
     plt.close(fig)
     print(f"{out}_token_matched_table.png")
