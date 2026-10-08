@@ -298,6 +298,70 @@ def duration_table(out):
     print(f"{out}_duration_table.png")
 
 
+# FP16-share table (fp16_vs_int4_fp16_share_table): token-matched INT2 + OSCAR (cmp_oscar_fq2_*) kept the recent
+# and last-block frames in FP16; INT4 is estimated with the same FP16 tokens, its INT tokens counted at 148 B per token
+# and head (4-bit codes, fp16 scale / zero per 64, int32 position) instead of OSCAR's 84 B (2-bit codes, fp32 scale /
+# zero per row, int32 position). Means over the 2700 questions.
+# {budget: [(method, vision tokens / head, INT tokens / head, FP16 tokens / head, KV MB, estimated)]}
+FP16_SHARE = {
+    "3K": [("INT4", 4267, 3368, 900, 108, True), ("INT2 + OSCAR", 4267, 3368, 900, 84, False)],
+    "6K": [("INT4", 8254, 5923, 2330, 233, True), ("INT2 + OSCAR", 8254, 5923, 2330, 190, False)],
+}
+
+
+def fp16_share_table(out):
+    """Booktabs table: token-matched INT4 and INT2 + OSCAR with the same tokens left in FP16"""
+    cols = ["Budget", "Method", "Vision tokens / head", "Stored in INT", "Kept in FP16", "Memory (MB)"]
+    widths = [0.6, 1.15, 1.4, 1.2, 1.05, 0.95]  # inches
+    n_left = 2
+    x_edges = [0.05]
+    for w in widths:
+        x_edges.append(x_edges[-1] + w)
+    centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
+    n_rows = sum(len(v) for v in FP16_SHARE.values())
+    row_h, pad, note_h = 0.22, 0.06, 0.22
+    height = row_h * (1 + n_rows) + 2 * pad + note_h
+    width = x_edges[-1] + 0.05
+    fig = plt.figure(figsize=(width, height))
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, width)
+    ax.set_ylim(0, height)
+    ax.axis("off")
+
+    def rule(y, lw):
+        ax.plot([x_edges[0], x_edges[-1]], [y, y], color=INK, linewidth=lw, solid_capstyle="butt")
+
+    def cell(j, y, text, **kw):
+        if j < n_left:
+            ax.text(x_edges[j] + 0.05, y, text, ha="left", va="center", fontsize=8.5, color=INK, **kw)
+        else:
+            ax.text(centers[j], y, text, ha="center", va="center", fontsize=8.5, color=INK, **kw)
+
+    top = height - pad
+    rule(top, 0.9)
+    for j, c in enumerate(cols):
+        cell(j, top - row_h / 2, c, fontweight="bold")
+    y = top - row_h
+    rule(y, 0.5)
+    for i, (budget, rows) in enumerate(FP16_SHARE.items()):
+        for k, (method, vis, n_int, n_fp, kv, est) in enumerate(rows):
+            yc = y - row_h * (k + 0.5)
+            if k == 0:
+                cell(0, yc, budget)
+            cell(1, yc, method)
+            cell(2, yc, f"{vis:,}")
+            cell(3, yc, f"{n_int:,} ({100 * n_int / vis:.0f}%)")
+            cell(4, yc, f"{n_fp:,} ({100 * n_fp / vis:.0f}%)")
+            cell(5, yc, f"{kv}†" if est else f"{kv}")
+        y -= row_h * len(rows)
+        rule(y, 0.9 if i == len(FP16_SHARE) - 1 else 0.5)
+    ax.text(x_edges[0] + 0.05, y - note_h / 2 - 0.02, "† Estimated: INT4 with the same FP16 tokens as INT2 + OSCAR.",
+            ha="left", va="center", fontsize=7.5, color="#555555")
+    fig.savefig(f"{out}_fp16_share_table.png", dpi=300)
+    plt.close(fig)
+    print(f"{out}_fp16_share_table.png")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", default="docs/figures")
@@ -310,6 +374,7 @@ def main():
     figure_extra(f"{out}_extra")
     table(out)
     duration_table(out)
+    fp16_share_table(out)
 
 
 if __name__ == "__main__":
