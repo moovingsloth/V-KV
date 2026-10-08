@@ -178,7 +178,7 @@ def figure(out, data, full):
     fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False,
                bbox_to_anchor=(0.5, -0.05 if len(BUDGETS) > 1 else -0.13),
                handletextpad=0.4, columnspacing=1.4)
-    fig.suptitle("INT4 KV extra tokens: CTR vs. random (Video-MME, Qwen2-VL-7B)", fontsize=10, color=INK,
+    fig.suptitle("Selection of additional INT4 tokens: CTR vs. random (Video-MME, Qwen2-VL-7B)", fontsize=10, color=INK,
                  y=1.04 if len(BUDGETS) > 1 else 1.06)
     for ext in ("png", "pdf"):
         fig.savefig(f"{out}.{ext}", dpi=300, bbox_inches="tight")

@@ -86,7 +86,7 @@ DURATION = {
 # whole budget (110139) or at random (randextra, eviction-int4-int2-quantization worktree)
 EXTRA_3K = [
     ("CTR", 62.5),
-    ("Random", 61.7),
+    ("random", 61.7),
 ]
 
 plt.rcParams.update({"font.size": 9, "axes.labelsize": 9, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,
@@ -167,7 +167,7 @@ def figure_extra(out):
     ax.set_xlim(60.5, 63.5)
     ax.set_xticks([61, 62, 63])
     ax.set_xlabel("Accuracy (%)")
-    ax.set_title("Choosing extra tokens for INT4 at FP16 memory\n(3K-token budget)", fontsize=9, color=INK)
+    ax.set_title("Selection of additional INT4 tokens: CTR vs. random\n(memory-matched, 3K-token budget)", fontsize=9, color=INK)
     ax.tick_params(axis="y", length=0)
     style(ax)
     ax.grid(False, axis="y")
