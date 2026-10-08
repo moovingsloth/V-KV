@@ -202,6 +202,11 @@ class OfflineVideoEval:
             raise ValueError("kept_kv_bits quantizes the FP16 eviction path; use it with kv_bits 16")
         self.kept_kv_bits = kept_kv_bits
         self.kv_bits = kv_bits
+        self.fake_quant_bits = fake_quant_bits
+        self.kv_quantizer = kv_quantizer
+        self.oscar_rotation_dir = oscar_rotation_dir
+        self.oscar_clip_k, self.oscar_clip_v = oscar_clip_k, oscar_clip_v
+        self.oscar_center_keys = oscar_center_keys
         self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
                                    else recent_fp16_frames)
         self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and kv_bits < 16)
@@ -233,6 +238,13 @@ class OfflineVideoEval:
             self._initialize_model()
         if self.kv_bits < 16:
             install_quant_attention()
+        self.oscar_rot_k = self.oscar_rot_v = None
+        if self.kv_quantizer == "oscar":
+            num_layers, _, head_dim = self._kv_shape()
+            self.oscar_rot_k = load_oscar_rotations(os.path.join(oscar_rotation_dir, OSCAR_K_ROTATION),
+                                                    num_layers, head_dim)
+            self.oscar_rot_v = load_oscar_rotations(os.path.join(oscar_rotation_dir, OSCAR_V_ROTATION),
+                                                    num_layers, head_dim)
         self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
     def _print(self, message):
@@ -506,6 +518,9 @@ class OfflineVideoEval:
             position_ids_full[1, :, system_size:system_size + token_per_frame].min() + 1
         )
         
+        self.fake_quant = (FakeQuantEviction(self._new_quant_cache(system_size, self.fake_quant_bits),
+                                             self.recent_fp16_frames) if self.fake_quant_bits else None)
+
         # Calculate how many frames to process per block
         # Considering compression: actual new frames = block_size - compress_frame_num (except first block)
         
@@ -579,7 +594,8 @@ class OfflineVideoEval:
                     compress_frame_num = self.block_size - res_frame_num
                 
                 # Apply KV cache compression
-                past_key_values, _ = process_kv_cache(
+                n_vis_before = past_key_values.get_seq_length() - system_size
+                past_key_values, kept_indices = process_kv_cache(
                     past_key_values=past_key_values,
                     model=self.model,
                     system_size=system_size,
@@ -595,6 +611,8 @@ class OfflineVideoEval:
                     per_frame=self.per_frame,
                     quantizer=quantizer
                 )
+                if self.fake_quant is not None and kept_indices is not None:
+                    self.fake_quant.apply(past_key_values, kept_indices, n_vis_before, token_per_frame)
             
             # Move to next block
             cur_frame = frame_end
@@ -602,18 +620,30 @@ class OfflineVideoEval:
         # Return the last position for generation stage
         return past_key_values, position_ids_full
 
-    def _new_quant_cache(self, system_size):
+    def _kv_shape(self):
+        """(layers, KV heads, head_dim) of the language model"""
         text_config = getattr(self.model.config, "text_config", self.model.config)
+        return (len(self.model.model.language_model.layers), text_config.num_key_value_heads,
+                text_config.hidden_size // text_config.num_attention_heads)
+
+    def _new_quant_cache(self, system_size, bits=None):
+        num_layers, num_kv_heads, head_dim = self._kv_shape()
         return QuantizedKVCache(
-            num_layers=len(self.model.model.language_model.layers),
-            num_kv_heads=text_config.num_key_value_heads,
-            head_dim=text_config.hidden_size // text_config.num_attention_heads,
-            bits=self.kv_bits,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            bits=self.kv_bits if bits is None else bits,
             sys_len=system_size,
             key_channel_norm=self.key_channel_norm,
             q_chunk=self.attn_q_chunk,
             k_tile=self.attn_k_tile,
             fp_elem_bytes=torch.finfo(self.model.dtype).bits // 8,
+            quantizer=self.kv_quantizer,
+            oscar_rot_k=self.oscar_rot_k,
+            oscar_rot_v=self.oscar_rot_v,
+            oscar_clip_k=self.oscar_clip_k,
+            oscar_clip_v=self.oscar_clip_v,
+            oscar_center_keys=self.oscar_center_keys,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -906,7 +936,8 @@ class OfflineVideoEval:
             "load_dumped": self.load_dumped,
             "per_frame": self.per_frame,
             "kv_bits": self.kv_bits,
-            "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 else None,
+            "fake_quant_bits": self.fake_quant_bits,
+            "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 or self.fake_quant_bits else None,
             "low_mem_prefill": self.low_mem,
             "key_channel_norm": self.key_channel_norm if min(self.kv_bits, self.kept_kv_bits) < 16 else None,
             "kept_kv_bits": self.kept_kv_bits,
