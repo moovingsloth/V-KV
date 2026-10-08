@@ -104,6 +104,20 @@ The same bytes spent on more INT4 tokens (B above) remain better: against INT4 w
 B is +1.2 at 6K (122 vs 90, p = 0.03) and +1.9 at 3K (167 vs 115, p = 0.002), at 3.1–3.3× the KV bytes. So INT4
 offers two uses of the saved memory: keep InfiniPot-V's accuracy at 0.28× the KV, or keep the KV and gain 1–2 points.
 
+## 12K budget (jobs 111182–111184)
+Twice the 6K frame budget: block 92 / compress 68 frames, no pooling, otherwise the setting above. Peak GPU memory
+20.4 GiB, as at 6K (weights and one block's activations dominate).
+
+| Run | Short | Medium | Long | Avg | Δ vs FP16 | fixed / broken | p | Vision tok/head | KV (mean) |
+|---|---|---|---|---|---|---|---|---|---|
+| FP16 | 74.7 | 61.3 | 52.1 | 62.7 | | | | 14.4K | 828 MB |
+| INT4 (same tokens, `--kept_kv_bits 4`) | 74.4 | 60.8 | 52.1 | 62.4 | −0.3 | 29 / 36 | 0.46 | 14.4K | 234 MB |
+| INT4 (FP16 budget, `--kv_bits 4`) | 74.4 | 62.0 | 52.6 | 63.0 | +0.3 | 71 / 63 | 0.55 | 26.7K | 755 MB |
+
+INT4 with FP16's tokens is again lossless at 0.28× the KV. The gain from spending FP16's budget on more INT4 tokens
+shrinks with the budget (3K +2.0, 6K +1.0, 12K +0.3): at 12K FP16 already keeps 14.4K tokens per head and is 0.7
+below Full KV (63.4).
+
 ## Figures
 `scripts/plot_fp16_vs_int4.py` (PNG and PDF). Memory is the KV cache. FP16 and INT4 use the paper setting with
 adaptive pooling, the better of the two settings. INT4 (FP16 budget) gets the same KV memory budget as FP16 and
@@ -126,6 +140,7 @@ pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4
 ![Accuracy vs KV memory, 3K and 6K joined](figures/fp16_vs_int4_memory.png)
 ![Accuracy vs KV memory, 3K](figures/fp16_vs_int4_memory_3k.png)
 ![Accuracy vs KV memory, 6K](figures/fp16_vs_int4_memory_6k.png)
+![Accuracy vs KV memory, 12K](figures/fp16_vs_int4_memory_12k.png)
 ![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
 
