@@ -42,7 +42,9 @@ METHODS = {
 MEMORY_SERIES = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 60.5), "6K": (474, 62.2)}),
     "INT4": ("#DD8452", "s", {"3K": (70, 60.6), "6K": (134, 62.0)}),
-    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (84, 60.0), "6K": (190, 60.7)}),
+    # Memory estimated with every vision token in INT2 (see TOKEN_MATCHED); accuracy from the run that kept the
+    # recent and last-block frames in FP16
+    "INT2 + OSCAR": ("#8172B3", "s", {"3K": (39, 60.0), "6K": (75, 60.7)}),
     "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5), "6K": (421, 63.2)}),
     "INT2 (FP16 budget)": ("#C44E52", "^", {"3K": (216, 53.8), "6K": (394, 58.8)}),
     "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
@@ -65,7 +67,7 @@ DURATION = {
     "3K": {
         "FP16": (246, 72.7, 57.8, 51.1, 60.5),
         "INT4": (70, 72.6, 58.8, 50.4, 60.6),
-        "INT2 + OSCAR": (84, 72.4, 57.9, 49.8, 60.0),
+        "INT2 + OSCAR": (39, 72.4, 57.9, 49.8, 60.0),
         "INT4 (FP16 budget)": (230, 74.2, 60.3, 53.0, 62.5),
         "INT2 (FP16 budget)": (216, 67.8, 50.2, 43.4, 53.8),
         "INT2 + OSCAR (FP16 budget)": (216, 74.4, 58.6, 50.9, 61.3),
@@ -73,7 +75,7 @@ DURATION = {
     "6K": {
         "FP16": (474, 74.4, 60.7, 51.4, 62.2),
         "INT4": (134, 74.2, 60.4, 51.3, 62.0),
-        "INT2 + OSCAR": (190, 74.1, 56.3, 51.8, 60.7),
+        "INT2 + OSCAR": (75, 74.1, 56.3, 51.8, 60.7),
         "INT4 (FP16 budget)": (421, 74.4, 62.4, 52.7, 63.2),
         "INT2 (FP16 budget)": (394, 72.8, 55.9, 47.7, 58.8),
         "INT2 + OSCAR (FP16 budget)": (394, 73.6, 60.6, 53.0, 62.4),
@@ -230,6 +232,9 @@ def table(out):
     print(f"{out}_table.png")
 
 
+# DURATION keys whose memory is estimated (dagger in the table)
+ESTIMATED_MEMORY = {"INT2 + OSCAR"}
+
 # Duration table groups: setting label and the methods (DURATION keys) shown under their short names
 DURATION_GROUPS = [
     ("Baseline", [("FP16", "FP16")]),
@@ -251,8 +256,8 @@ def duration_table(out):
         x_edges.append(x_edges[-1] + w)
     centers = [(a + b) / 2 for a, b in zip(x_edges, x_edges[1:])]
     n_rows = sum(len(v) for v in DURATION.values())
-    row_h, pad = 0.22, 0.06
-    height = row_h * (1 + n_rows) + 2 * pad
+    row_h, pad, note_h = 0.22, 0.06, 0.22
+    height = row_h * (1 + n_rows) + 2 * pad + note_h
     width = x_edges[-1] + 0.05
     fig = plt.figure(figsize=(width, height))
     ax = fig.add_axes([0, 0, 1, 1])
@@ -288,11 +293,14 @@ def duration_table(out):
                 if k == 0:
                     cell(1, yc, setting)
                 cell(2, yc, name)
-                cell(3, yc, f"{kv}")
+                cell(3, yc, f"{kv}†" if key in ESTIMATED_MEMORY else f"{kv}")
                 for j, a in enumerate(accs, start=4):
                     cell(j, yc, f"{a:.1f}", fontweight="bold" if a == best[j - 4] else "normal")
             y -= row_h * len(methods)
         rule(y, 0.9 if i == len(DURATION) - 1 else 0.5)
+    ax.text(x_edges[0] + 0.05, y - note_h / 2 - 0.02,
+            "† Estimated with every vision token in INT2; accuracy from the run that kept the recent and last-block "
+            "frames in FP16.", ha="left", va="center", fontsize=7.5, color="#555555")
     fig.savefig(f"{out}_duration_table.png", dpi=300)
     plt.close(fig)
     print(f"{out}_duration_table.png")
