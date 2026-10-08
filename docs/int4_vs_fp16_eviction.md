@@ -76,6 +76,48 @@ INT2 keeps about 6.1 tokens per FP16 token (84 B per token and head) but loses b
 Unlike INT4, 2-bit quantization error outweighs the extra tokens, and more so at the smaller budget, where a larger
 share of the cache is quantized.
 
+## Same tokens as FP16, stored in INT4 (`--kept_kv_bits 4`, jobs 110350–110353)
+Question: what happens if InfiniPot-V is left exactly as it is (same blocks, budget, TaR + VaN, adaptive pooling, so
+the same tokens are kept) and the kept FP16 tokens are simply stored in INT4? Each kept vision token is quantized
+once, when a compression first keeps it (same quantizer as above: groups of 64, fp16 scale / zero, per-channel key
+normalization), and the last block is quantized before the question, so the whole video KV is INT4 at decode;
+system and text tokens stay FP16. Later compressions score the dequantized values. Simulated: the DynamicCache holds
+the dequantized values that the attention over a real INT4 cache would see; KV MB counts 144 B per token and head.
+
+| Run | Budget | Short | Medium | Long | Avg | Δ vs FP16 | fixed / broken | p | KV (mean) |
+|---|---|---|---|---|---|---|---|---|---|
+| FP16, pooling (paper setting, 110007) | 6K | 74.6 | 61.4 | 52.4 | 62.8 | | | | 474 MB |
+| **INT4 kept tokens, pooling** (110350) | 6K | 74.7 | 60.8 | 53.8 | **63.1** | +0.3 | 47 / 40 | 0.52 | 134 MB |
+| FP16, pooling (109532) | 3K | 72.9 | 57.9 | 52.1 | 61.0 | | | | 246 MB |
+| **INT4 kept tokens, pooling** (110351) | 3K | 73.4 | 58.4 | 53.2 | **61.7** | +0.7 | 63 / 43 | 0.06 | 70 MB |
+| A: FP16, no pooling (110136) | 6K | 74.4 | 60.7 | 51.4 | 62.2 | | | | 474 MB |
+| **INT4 kept tokens, no pooling** (110352) | 6K | 74.2 | 60.4 | 51.3 | **62.0** | −0.2 | 40 / 45 | 0.66 | 134 MB |
+| FP16, no pooling (110138) | 3K | 72.7 | 57.8 | 51.1 | 60.5 | | | | 246 MB |
+| **INT4 kept tokens, no pooling** (110353) | 3K | 72.6 | 58.8 | 50.4 | **60.6** | +0.1 | 45 / 43 | 0.92 | 70 MB |
+
+**Quantizing InfiniPot-V's kept tokens to INT4 costs no accuracy** at either budget, with or without pooling
+(Δ −0.2 to +0.7, no p below 0.05; 85–106 of 2700 answers change, in both directions), and cuts the KV cache to
+0.28× (474 → 134 MB at 6K, 246 → 70 MB at 3K). Prefill +0.5–1.4 s, decode unchanged, peak GPU memory unchanged
+(20.4 / 18.9 GiB, weights dominate). The pooling gain carries over (+1.1 over INT4 without pooling at both budgets).
+
+The same bytes spent on more INT4 tokens (B above) remain better: against INT4 with the kept tokens and no pooling,
+B is +1.2 at 6K (122 vs 90, p = 0.03) and +1.9 at 3K (167 vs 115, p = 0.002), at 3.1–3.3× the KV bytes. So INT4
+offers two uses of the saved memory: keep InfiniPot-V's accuracy at 0.28× the KV, or keep the KV and gain 1–2 points.
+
+## Figures
+`scripts/plot_fp16_vs_int4.py` (PNG and PDF). Memory is the KV cache. FP16 and INT4 use the paper setting with
+adaptive pooling, the better of the two settings. INT4 (FP16 budget) gets the same KV memory budget as FP16 and
+therefore keeps more tokens; it runs without pooling, which the INT path does not support. INT4 memory is computed
+from its INT4 storage size. Table deltas are paired against FP16 with pooling (INT4 (FP16 budget): 3K +1.6,
+p = 0.02; 6K +0.4, p = 0.59). The figure also shows INT2 (FP16 budget), no pooling (3K 53.8, 6K 58.8; see above).
+Second figure: INT4 (FP16 budget) at 3K (230 MB) with the tokens beyond the InfiniPot-V core chosen by InfiniPot-V
+(TaR + VaN) or at random (run in the eviction-int4-int2-quantization worktree), below the FP16 3K baseline. Paired vs FP16 with
+pooling: InfiniPot-V +1.6 (p = 0.02), random +0.8 (p = 0.26).
+
+![FP16 vs INT4: accuracy vs KV cache](figures/fp16_vs_int4_memory.png)
+![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
+![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
+
 ## Conclusion
 At the paper's budgets, storing InfiniPot-V's evicted cache in INT4 instead of FP16 raises Video-MME accuracy at the
 same KV bytes (+1.0 at 6K, +2.0 at 3K, the latter p = 0.001), reaches FP16-6K accuracy with the 3K budget, and beats
