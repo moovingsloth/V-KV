@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from analyze_kl_accuracy import analyze, correlate, correlation_pvalue, pearson, rankdata  # noqa: E402
 from kl_accuracy_corr import (MODES, KLProbe, attention_divergence, build_parser, check_config,  # noqa: E402
-                              check_oscar_args, load_finished, question_ids, run_config)
+                              check_oscar_args, load_finished, question_ids, run_config, topk_retention)
 from quant_kv import KeptKVQuantizer  # noqa: E402
 from test_kl_oscar import oscar_codec_factory  # noqa: E402
 
@@ -79,6 +79,56 @@ class AttentionDivergenceTest(unittest.TestCase):
         self.assertGreater(err.min().item(), 0)
 
 
+class TopkRetentionTest(unittest.TestCase):
+    def test_identical_attention_keeps_everything(self):
+        p = torch.randn(3, 5, 100, generator=torch.Generator().manual_seed(2)).softmax(-1)
+        r = topk_retention(p, p.clone(), 32)
+        self.assertEqual(r.shape, (3, 5))
+        self.assertTrue(torch.equal(r, torch.ones(3, 5)))
+
+    def test_disjoint_top_k_keeps_nothing(self):
+        n, k = 100, 32
+        ref = torch.zeros(2, n)
+        quant = torch.zeros(2, n)
+        ref[:, :k] = torch.arange(k, 0, -1).float()  # ref ranks keys 0..31 first, quant keys 32..63
+        quant[:, k:2 * k] = 1.0 + torch.arange(k).float()
+        self.assertTrue(torch.equal(topk_retention(ref.softmax(-1), quant.softmax(-1), k), torch.zeros(2)))
+
+    def test_partial_overlap(self):
+        n, k = 64, 8
+        ref = torch.linspace(1.0, 0.0, n)  # top 8: keys 0..7
+        quant = ref.clone()
+        quant[[0, 1, 2]] = -1.0  # 0, 1, 2 leave the top 8 and 8, 9, 10 move in: 5 of 8 kept
+        self.assertAlmostEqual(topk_retention(ref, quant, k).item(), 5 / 8)
+        # Per row: one head unchanged, one with the partial swap
+        both = topk_retention(torch.stack([ref, ref]), torch.stack([ref, quant]), k)
+        self.assertTrue(torch.allclose(both, torch.tensor([1.0, 5 / 8])))
+
+    def test_k_capped_at_number_of_keys(self):
+        ref = torch.tensor([0.5, 0.3, 0.2])
+        self.assertEqual(topk_retention(ref, torch.tensor([0.2, 0.3, 0.5]), 32).item(), 1.0)  # k = 3: all keys
+
+    def test_attention_divergence_retention_at_last_query(self):
+        g = torch.Generator().manual_seed(3)
+        Hq, Hk, Q, L, D, k = 4, 2, 3, 50, 16, 8
+        q = torch.randn(Hq, Q, D, generator=g)
+        key, value = torch.randn(Hk, L, D, generator=g), torch.randn(Hk, L, D, generator=g)
+        kq = key + 0.5 * torch.randn(Hk, L, D, generator=g)
+        kl, err, ret = attention_divergence(q, key, value, key, value, D ** -0.5, topk=k)
+        self.assertTrue(torch.equal(ret, torch.ones(Hq)))
+        _, _, ret = attention_divergence(q, key, value, kq, value, D ** -0.5, topk=k)
+        want = []
+        for h in range(Hq):  # last query: all L keys, plain softmax
+            g_ = h // (Hq // Hk)
+            p = torch.softmax(key[g_] @ q[h, -1] * D ** -0.5, dim=0)
+            pq = torch.softmax(kq[g_] @ q[h, -1] * D ** -0.5, dim=0)
+            want.append(len(set(p.topk(k).indices.tolist()) & set(pq.topk(k).indices.tolist())) / k)
+        self.assertTrue(torch.allclose(ret, torch.tensor(want)))
+        self.assertLess(ret.min().item(), 1.0)
+        _, _, ret = attention_divergence(q, key, value, kq, value, D ** -0.5, topk=10 * L)  # k = L: every key
+        self.assertTrue(torch.equal(ret, torch.ones(Hq)))
+
+
 class KLProbeTest(unittest.TestCase):
     """The hook must measure the keys the int-b decoding cache (KeptKVQuantizer.finalize) actually holds"""
 
@@ -91,7 +141,7 @@ class KLProbeTest(unittest.TestCase):
             for _ in range(layers)])
         cache.get_seq_length = lambda: cache.layers[0].keys.shape[2]
         new_codec = oscar_codec_factory(layers, Hk, D)
-        probe = KLProbe(layers, MODES, new_codec=new_codec)
+        probe = KLProbe(layers, MODES, new_codec=new_codec, topk=16)
         probe.start(cache, sys_len)
         scaling = D ** -0.5
         queries, full = [], []
@@ -124,19 +174,29 @@ class KLProbeTest(unittest.TestCase):
             for got, want in zip(qcache.layers, reference[mode].layers):
                 self.assertTrue(torch.equal(got.keys, want.keys))
                 self.assertTrue(torch.equal(got.values, want.values))
-            expected = []
+            expected, expected_ret = [], []
             for layer in range(layers):
                 key, value = full[layer]
                 kq = torch.cat([qcache.layers[layer].keys, key[:, :, sys_len + n_vis:]], dim=2)
                 vq = torch.cat([qcache.layers[layer].values, value[:, :, sys_len + n_vis:]], dim=2)
                 kl, _ = attention_divergence(queries[layer][0], key[0], value[0], kq[0], vq[0], scaling)
                 expected.append(kl[:, -1].mean().item())
+                q_last = queries[layer][0, :, -1]  # [Hq, D]
+                scores = [torch.einsum("hd,hld->hl", q_last, kk[0].repeat_interleave(Hq // Hk, dim=0))
+                          for kk in (key, kq)]
+                expected_ret.append(topk_retention(*scores, 16).mean().item())
             res = probe.result(mode)
             self.assertEqual(len(res["kl_layers"]), layers)
             for got, want in zip(res["kl_layers"], expected):
                 self.assertAlmostEqual(got, want, places=6)
             self.assertAlmostEqual(res["kl"], sum(expected) / layers, places=6)
             self.assertGreater(res["kl"], 0)
+            self.assertEqual(res["topk_k"], 16)
+            self.assertEqual(len(res["topk_retention_layers"]), layers)
+            for got, want in zip(res["topk_retention_layers"], expected_ret):
+                self.assertAlmostEqual(got, want, places=6)
+            self.assertAlmostEqual(res["topk_retention"], sum(expected_ret) / layers, places=6)
+            self.assertLess(res["topk_retention"], 1.0)
         self.assertGreater(probe.result("int2_oscar")["kl"], probe.result("int4")["kl"])
 
     def test_question_ids(self):
@@ -176,6 +236,8 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(self.config["model"], "Qwen2-VL-7B-Instruct")
         self.assertEqual(self.config["modes"], ["int2_oscar", "int4"])
         self.assertEqual(self.config["kv_quantizers"], {"int2_oscar": "oscar", "int4": "minmax"})
+        self.assertEqual(self.config["topk"], 32)
+        self.assertNotEqual(_config("--topk", "16"), self.config)
         self.assertEqual(self.config["oscar"], {"rotation_dir": ROT_DIR, "k_rotation": "k_rotation_qqt_r_h_pbr.pt",
                                                 "v_rotation": "v_rotation_sst_r_h_pbr.pt", "clip_k": 0.96,
                                                 "clip_v": 0.92, "center_keys": True})

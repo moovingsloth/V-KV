@@ -34,8 +34,12 @@ the cache the int-b mode decodes from). Logged per (question, mode):
   kl_layers   per-layer values of kl
   attn_out_err  mean relative L2 error ||o_b - o_ref|| / ||o_ref|| of the attention output at the last prompt token
               (o = p V; captures the value error, which the KL does not see)
+  topk_retention  mean over layers and query heads of |top-k(p_ref) & top-k(p_b)| / k at the last prompt token (the
+              query of kl): the share of the k keys FP16 attends to most that the INT-b attention also ranks in its
+              top k (--topk, default 32; k = min(--topk, number of keys), logged as topk_k)
+  topk_retention_layers  per-layer values of topk_retention
 Queries are FP16 in both terms (teacher forcing per layer), so a layer's KL does not include error propagated from
-earlier layers. fp16 rows carry 0 for the error fields.
+earlier layers. fp16 rows carry 0 for the error fields and 1 for the retention.
 
 Output: <out>/<shard tag>.jsonl, one line per (question, mode), and <out>/<shard tag>.config.json, the settings the
 records were made with. Rerunning into the same --out resumes: a config that differs from the saved one is refused
@@ -66,12 +70,24 @@ MODES = {"int4": (4, "minmax"), "int2_oscar": (2, "oscar")}  # name -> (bits, qu
 PAPER_TOTAL_PIXELS = 24576 * 28 * 28
 
 
-def attention_divergence(q, k_ref, v_ref, k_quant, v_quant, scaling):
+def topk_retention(attn_ref, attn_quant, k):
+    """
+    attn_* [..., n]: attention over the same n keys (probabilities, log probabilities or scores: only the ranking
+    counts). Returns [...] float32, |top-k(attn_ref) & top-k(attn_quant)| / k with k = min(k, n).
+    """
+    k = min(k, attn_ref.shape[-1])
+    top_ref = attn_ref.topk(k, dim=-1).indices
+    top_quant = attn_quant.topk(k, dim=-1).indices
+    return (top_ref.unsqueeze(-1) == top_quant.unsqueeze(-2)).any(-1).float().sum(-1) / k
+
+
+def attention_divergence(q, k_ref, v_ref, k_quant, v_quant, scaling, topk=0):
     """
     q [Hq, Q, D]: the last Q tokens of the sequence; k_*, v_* [Hk, L, D], L >= Q (GQA: query head i uses KV head
     i // (Hq / Hk)); causal with the queries at the last Q key positions.
     Returns (kl, out_err), both [Hq, Q] float32: KL(p_ref || p_quant) in nats over each query's attention
-    distribution, and ||o_quant - o_ref|| / ||o_ref|| of the attention outputs.
+    distribution, and ||o_quant - o_ref|| / ||o_ref|| of the attention outputs. With topk > 0 also a third [Hq]
+    float32: topk_retention of the last query (which sees all L keys) with k = min(topk, L).
     """
     Hq, Q, _ = q.shape
     Hk, L, _ = k_ref.shape
@@ -79,6 +95,7 @@ def attention_divergence(q, k_ref, v_ref, k_quant, v_quant, scaling):
     allowed = torch.ones(Q, L, dtype=torch.bool, device=q.device).tril(L - Q)
     kl = torch.empty(Hq, Q, dtype=torch.float32, device=q.device)
     out_err = torch.empty_like(kl)
+    retention = torch.empty(Hq, dtype=torch.float32, device=q.device)
     for h in range(Hq):  # one query head at a time keeps the [Q, L] scores small (L reaches 46K tokens)
         g = h // n_rep
         qh = q[h].float()
@@ -94,7 +111,9 @@ def attention_divergence(q, k_ref, v_ref, k_quant, v_quant, scaling):
         terms = torch.where(allowed, p_ref * (logp[0] - logp[1]), torch.zeros((), device=q.device))
         kl[h] = terms.sum(dim=-1)
         out_err[h] = (outs[1] - outs[0]).norm(dim=-1) / outs[0].norm(dim=-1).clamp_min(1e-9)
-    return kl, out_err
+        if topk > 0:
+            retention[h] = topk_retention(logp[0][-1], logp[1][-1], topk)
+    return (kl, out_err, retention) if topk > 0 else (kl, out_err)
 
 
 class KeptRoundTrip:
@@ -142,12 +161,13 @@ class KeptRoundTrip:
 class KLProbe:
     """Attention hook: at the first forward after start(), every layer compares FP16 and INT-b vision keys"""
 
-    def __init__(self, num_layers, modes, key_channel_norm=True, new_codec=None):
+    def __init__(self, num_layers, modes, key_channel_norm=True, new_codec=None, topk=32):
         """
         modes: name -> (bits, quantizer) as MODES; new_codec(sys_len, bits) -> a fresh OSCAR QuantizedKVCache
-        (needed by "oscar" modes, e.g. OfflineVideoEval._new_quant_cache)
+        (needed by "oscar" modes, e.g. OfflineVideoEval._new_quant_cache); topk: k of topk_retention
         """
         self.num_layers = num_layers
+        self.topk = topk
         self.modes = modes
         self.key_channel_norm = key_channel_norm
         self.new_codec = new_codec
@@ -167,6 +187,7 @@ class KLProbe:
         self.quant = {m: self.new_roundtrip(m, sys_len) for m in self.modes}
         self.pending = set(range(self.num_layers))
         self.layers = {m: [None] * self.num_layers for m in self.modes}
+        self.topk_k = None  # k used by topk_retention: min(topk, keys the last prompt token sees)
         self.active = True
 
     def hook(self, module, query, key, value, scaling):
@@ -179,13 +200,16 @@ class KLProbe:
         # copy the int-b mode decodes from), so the KL is measured on exactly the keys that mode attends to
         cached = self.cache.layers[layer]
         k, v = cached.keys[:, :, s0:], cached.values[:, :, s0:]
+        self.topk_k = min(self.topk, key.shape[2])
         for mode, quant in self.quant.items():
             k_hat, v_hat = quant.roundtrip(layer, k, v)
             k_q = torch.cat([key[:, :, :s0], k_hat, key[:, :, s1:]], dim=2)
             v_q = torch.cat([value[:, :, :s0], v_hat, value[:, :, s1:]], dim=2)
-            kl, out_err = attention_divergence(query[0], key[0], value[0], k_q[0], v_q[0], scaling)
+            kl, out_err, retention = attention_divergence(query[0], key[0], value[0], k_q[0], v_q[0], scaling,
+                                                          topk=self.topk)
             self.layers[mode][layer] = {"kl": kl[:, -1].mean().item(), "kl_prompt": kl.mean().item(),
-                                        "attn_out_err": out_err[:, -1].mean().item()}
+                                        "attn_out_err": out_err[:, -1].mean().item(),
+                                        "topk_retention": retention.mean().item()}
             del k_hat, v_hat, k_q, v_q
         if not self.pending:
             self.active = False
@@ -194,8 +218,11 @@ class KLProbe:
         rows = self.layers[mode]
         if any(r is None for r in rows):
             raise RuntimeError(f"KL hook saw only {sum(r is not None for r in rows)} of {self.num_layers} layers")
-        out = {key: sum(r[key] for r in rows) / len(rows) for key in ("kl", "kl_prompt", "attn_out_err")}
+        out = {key: sum(r[key] for r in rows) / len(rows)
+               for key in ("kl", "kl_prompt", "attn_out_err", "topk_retention")}
         out["kl_layers"] = [r["kl"] for r in rows]
+        out["topk_retention_layers"] = [r["topk_retention"] for r in rows]
+        out["topk_k"] = self.topk_k
         return out
 
 
@@ -237,7 +264,7 @@ def run_config(args):
               "compress_ratio": args.compress_ratio, "max_frames": args.max_frames_num, "tar_ratio": args.tar_ratio,
               "query_ratio": args.query_ratio, "adaptive_pooling": args.adaptive_pooling,
               "video_max_pixels": args.video_max_pixels, "video_total_pixels": args.video_total_pixels,
-              "num_shards": args.num_shards, "shard_index": args.shard_index,
+              "num_shards": args.num_shards, "shard_index": args.shard_index, "topk": args.topk,
               "kv_quantizers": {m: MODES[m][1] for m in sorted(set(args.modes))}, "oscar": None}
     if uses_oscar(args.modes):
         rot_dir = args.oscar_rotation_dir
@@ -356,6 +383,8 @@ def build_parser():
                     help="OSCAR value clip ratio, in (0, 1) with int2_oscar")
     ap.add_argument("--no_oscar_center_keys", action="store_true",
                     help="OSCAR as published: do not subtract the per-channel key mean (rejected with int2_oscar)")
+    ap.add_argument("--topk", type=int, default=32,
+                    help="k of topk_retention (the top-k FP16 keys of the last prompt token kept by INT-b attention)")
     ap.add_argument("--limit", type=int, default=0, help="Only the first N questions of the shard (smoke test)")
     ap.add_argument("--num_shards", type=int, default=1)
     ap.add_argument("--shard_index", type=int, default=0)
@@ -367,6 +396,8 @@ def main():
     args = ap.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         ap.error(f"--shard_index must be in [0, {args.num_shards})")
+    if args.topk < 1:
+        ap.error(f"--topk must be >= 1, got {args.topk}")
     check_oscar_args(ap, args)
 
     # Resume check before the model loads, so a mismatched rerun fails fast
@@ -395,7 +426,7 @@ def main():
                           oscar_clip_v=args.oscar_clip_v, oscar_center_keys=not args.no_oscar_center_keys)
     num_layers = len(ev.model.model.language_model.layers)
     modes = {m: MODES[m] for m in args.modes}
-    probe = KLProbe(num_layers, modes, ev.key_channel_norm, new_codec=ev._new_quant_cache)
+    probe = KLProbe(num_layers, modes, ev.key_channel_norm, new_codec=ev._new_quant_cache, topk=args.topk)
     install_probe(probe)
 
     data = ev.load_dataset("videomme", args.data_path).data
@@ -456,7 +487,8 @@ def main():
         preds = {m: extract_answer(r, "videomme") for m, r in answers.items()}
         fp16_correct = int(preds["fp16"] == item["answer"])
         rows = [{**base, "mode": "fp16", "kv_bits": 16, "kv_quantizer": None, "kl": 0.0, "kl_prompt": 0.0,
-                 "attn_out_err": 0.0, "kl_layers": [0.0] * num_layers, "correct": fp16_correct,
+                 "attn_out_err": 0.0, "kl_layers": [0.0] * num_layers, "topk_retention": 1.0,
+                 "topk_retention_layers": [1.0] * num_layers, "topk_k": probe.topk_k, "correct": fp16_correct,
                  "fp16_correct": fp16_correct, "predicted_answer": preds["fp16"], "model_response": answers["fp16"]}]
         for mode, (bits, quantizer) in modes.items():
             rows.append({**base, "mode": mode, "kv_bits": bits, "kv_quantizer": quantizer, **probe.result(mode),
@@ -467,7 +499,8 @@ def main():
             f.write("".join(json.dumps(r) + "\n" for r in rows))
             f.flush()
             os.fsync(f.fileno())
-        summary = " ".join(f"{r['mode']}:{r['correct']}/kl={r['kl']:.4f}" for r in rows)
+        summary = " ".join(f"{r['mode']}:{r['correct']}/kl={r['kl']:.4f}/top{r['topk_k']}={r['topk_retention']:.3f}"
+                           for r in rows)
         print(f"[{i + 1}/{len(data)}] {item['question_id']} {time.time() - t0:.1f}s {summary}", flush=True)
         del inputs
 
