@@ -386,6 +386,17 @@ class TestOscarEndToEnd(test_quant_kv.TestEndToEnd):
         self.assertEqual(past.layers[0].keys.shape, past16.layers[0].keys.shape)
         self.assertEqual(ev.experiment_config("videomme")["kv_quantizer"], "oscar")
 
+    def test_fake_quant_stats_in_block_process(self):
+        """block_process records the fake quantization's bytes next to the FP16 ones (EFFICIENCY_KEYS)"""
+        inputs, _, _, _ = tiny_inputs(frames=40)
+        ev = self._evaluator(16, fake_quant_bits=2)
+        ev._generation_stage = lambda *args: "A"
+        ev.block_process(inputs)
+        st = ev.last_stats
+        self.assertEqual(st["fake_quant_bits"], 2)
+        self.assertGreater(st["quant_tokens_per_head"], 0)
+        self.assertLess(st["kv_bytes_if_quantized"], st["kv_bytes"])
+
     def test_fake_quant_needs_fp16(self):
         with self.assertRaises(ValueError):
             self._evaluator(2, fake_quant_bits=2)

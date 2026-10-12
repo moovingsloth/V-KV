@@ -869,6 +869,8 @@ class OfflineVideoEval:
             else:
                 quantizer.finalize(past_key_values, system_size)
                 kv_stats = quantizer.stats(past_key_values, system_size)
+            if self.fake_quant is not None:
+                kv_stats.update(self.fake_quant.stats(past_key_values))
         else:
             past_key_values, position_ids_full = self._block_wise_prefill_quant(
                 inputs, input_ids, system_size, token_per_frame, total_frames
