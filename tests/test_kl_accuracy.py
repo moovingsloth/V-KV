@@ -19,11 +19,13 @@ import torch
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from analyze_kl_accuracy import analyze, correlate, correlation_pvalue, pearson, rankdata  # noqa: E402
-from kl_accuracy_corr import (KLProbe, attention_divergence, build_parser, check_config, load_finished,  # noqa: E402
-                              question_ids, run_config)
+from kl_accuracy_corr import (MODES, KLProbe, attention_divergence, build_parser, check_config,  # noqa: E402
+                              check_oscar_args, load_finished, question_ids, run_config)
 from quant_kv import KeptKVQuantizer  # noqa: E402
+from test_kl_oscar import oscar_codec_factory  # noqa: E402
 
 
 def _brute_force(q, k_ref, v_ref, k_quant, v_quant, scaling):
@@ -88,7 +90,8 @@ class KLProbeTest(unittest.TestCase):
                                   values=torch.randn(1, Hk, sys_len + n_vis, D, generator=g))
             for _ in range(layers)])
         cache.get_seq_length = lambda: cache.layers[0].keys.shape[2]
-        probe = KLProbe(layers, {"int4": 4, "int2": 2})
+        new_codec = oscar_codec_factory(layers, Hk, D)
+        probe = KLProbe(layers, MODES, new_codec=new_codec)
         probe.start(cache, sys_len)
         scaling = D ** -0.5
         queries, full = [], []
@@ -102,10 +105,25 @@ class KLProbeTest(unittest.TestCase):
             full.append((key, value))
         self.assertFalse(probe.active)
 
-        for mode, bits in (("int4", 4), ("int2", 2)):
-            qcache = types.SimpleNamespace(layers=[types.SimpleNamespace(keys=l.keys.clone(), values=l.values.clone())
-                                                   for l in cache.layers])
-            KeptKVQuantizer(layers, bits).finalize(qcache, sys_len)
+        def copy():
+            return types.SimpleNamespace(layers=[types.SimpleNamespace(keys=l.keys.clone(), values=l.values.clone())
+                                                 for l in cache.layers])
+
+        # The decoding caches: int4 = KeptKVQuantizer.finalize, int2_oscar = the --kv_quantizer oscar codec's round
+        # trip of the vision tokens (as FakeQuantEviction applies it)
+        reference = {"int4": copy(), "int2_oscar": copy()}
+        KeptKVQuantizer(layers, 4).finalize(reference["int4"], sys_len)
+        codec = new_codec(sys_len, 2)
+        for i, l in enumerate(reference["int2_oscar"].layers):
+            k_hat, v_hat = codec.layers[i].roundtrip(l.keys[:, :, sys_len:], l.values[:, :, sys_len:])
+            l.keys = torch.cat([l.keys[:, :, :sys_len], k_hat], dim=2)
+            l.values = torch.cat([l.values[:, :, :sys_len], v_hat], dim=2)
+        for mode in MODES:
+            qcache = copy()
+            probe.new_roundtrip(mode, sys_len).finalize(qcache, sys_len)  # what main() decodes from
+            for got, want in zip(qcache.layers, reference[mode].layers):
+                self.assertTrue(torch.equal(got.keys, want.keys))
+                self.assertTrue(torch.equal(got.values, want.values))
             expected = []
             for layer in range(layers):
                 key, value = full[layer]
@@ -119,15 +137,19 @@ class KLProbeTest(unittest.TestCase):
                 self.assertAlmostEqual(got, want, places=6)
             self.assertAlmostEqual(res["kl"], sum(expected) / layers, places=6)
             self.assertGreater(res["kl"], 0)
-        self.assertGreater(probe.result("int2")["kl"], probe.result("int4")["kl"])
+        self.assertGreater(probe.result("int2_oscar")["kl"], probe.result("int4")["kl"])
 
     def test_question_ids(self):
         data = [{"video_name": v} for v in ("a", "a", "b", "a", "b")]
         self.assertEqual(question_ids(data), ["a-1", "a-2", "b-1", "a-3", "b-2"])
 
 
+ROT_DIR = "/r/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096"
+
+
 def _config(*extra):
-    return run_config(build_parser().parse_args(["--model_path", "/m/Qwen2-VL-7B-Instruct/", *extra]))
+    return run_config(build_parser().parse_args(["--model_path", "/m/Qwen2-VL-7B-Instruct/",
+                                                 "--oscar_rotation_dir", ROT_DIR, *extra]))
 
 
 class ResumeTest(unittest.TestCase):
@@ -152,26 +174,50 @@ class ResumeTest(unittest.TestCase):
 
     def test_run_config(self):
         self.assertEqual(self.config["model"], "Qwen2-VL-7B-Instruct")
-        self.assertEqual(self.config["modes"], ["int2", "int4"])
-        self.assertEqual(_config("--modes", "int4", "int2"), self.config)  # order does not matter
+        self.assertEqual(self.config["modes"], ["int2_oscar", "int4"])
+        self.assertEqual(self.config["kv_quantizers"], {"int2_oscar": "oscar", "int4": "minmax"})
+        self.assertEqual(self.config["oscar"], {"rotation_dir": ROT_DIR, "k_rotation": "k_rotation_qqt_r_h_pbr.pt",
+                                                "v_rotation": "v_rotation_sst_r_h_pbr.pt", "clip_k": 0.96,
+                                                "clip_v": 0.92, "center_keys": True})
+        self.assertEqual(_config("--modes", "int4", "int2_oscar"), self.config)  # order does not matter
         self.assertEqual(_config("--limit", "6"), self.config)  # a smoke test may be continued by the full run
         self.assertNotEqual(_config("--kv_budget", "6000"), self.config)
         self.assertNotEqual(_config("--modes", "int4"), self.config)
+        self.assertIsNone(_config("--modes", "int4")["oscar"])
+        for extra in (("--oscar_clip_k", "0.9"), ("--oscar_clip_v", "0"), ("--no_oscar_center_keys",),
+                      ("--oscar_rotation_dir", "/r/other")):
+            self.assertNotEqual(_config(*extra), self.config)
+        with self.assertRaises(SystemExit):  # plain min-max INT2 is not a mode
+            _config("--modes", "int2")
+
+    def test_oscar_args_checked_before_model_load(self):
+        ap = build_parser()
+        with self.assertRaises(SystemExit):  # int2_oscar (default) without rotations
+            check_oscar_args(ap, ap.parse_args(["--model_path", "/m"]))
+        check_oscar_args(ap, ap.parse_args(["--model_path", "/m", "--modes", "int4"]))
+        with self.assertRaises(SystemExit):  # one rotation file missing
+            open(os.path.join(self.tmp.name, "k_rotation_qqt_r_h_pbr.pt"), "w").close()
+            check_oscar_args(ap, ap.parse_args(["--model_path", "/m", "--oscar_rotation_dir", self.tmp.name]))
+        open(os.path.join(self.tmp.name, "v_rotation_sst_r_h_pbr.pt"), "w").close()
+        check_oscar_args(ap, ap.parse_args(["--model_path", "/m", "--oscar_rotation_dir", self.tmp.name]))
 
     def test_sidecar_written_then_mismatch_refused(self):
         check_config(self.sidecar, self.jsonl, self.config)
         with open(self.sidecar) as f:
             self.assertEqual(json.load(f), self.config)
         check_config(self.sidecar, self.jsonl, self.config)  # same settings: resume
-        for extra in (("--kv_budget", "6000"), ("--modes", "int4"), ("--block_size", "32")):
+        for extra, key in ((("--kv_budget", "6000"), "kv_budget"), (("--modes", "int4"), "modes"),
+                           (("--block_size", "32"), "block_size"), (("--oscar_clip_k", "0.9"), "oscar"),
+                           (("--no_oscar_center_keys",), "center_keys")):
             with self.assertRaises(SystemExit) as cm:
                 check_config(self.sidecar, self.jsonl, _config(*extra))
-            self.assertIn(extra[0].lstrip("-"), str(cm.exception))
+            self.assertIn(key, str(cm.exception))
         with self.assertRaises(SystemExit):
-            check_config(self.sidecar, self.jsonl, run_config(build_parser().parse_args(["--model_path", "/m/other"])))
+            check_config(self.sidecar, self.jsonl, run_config(build_parser().parse_args(
+                ["--model_path", "/m/other", "--oscar_rotation_dir", ROT_DIR])))
 
     def test_jsonl_without_sidecar_refused(self):
-        self._write(self._rows("v-1", ["fp16", "int4", "int2"]))
+        self._write(self._rows("v-1", ["fp16", "int4", "int2_oscar"]))
         with self.assertRaises(SystemExit):
             check_config(self.sidecar, self.jsonl, self.config)
         self.assertFalse(os.path.exists(self.sidecar))
@@ -180,16 +226,16 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(load_finished(self.jsonl, self.config, ["int4"]), (set(), set()))
 
     def test_only_complete_groups_are_done(self):
-        self._write(self._rows("v-1", ["fp16", "int4", "int2"]) + self._rows("v-2", ["fp16"])
+        self._write(self._rows("v-1", ["fp16", "int4", "int2_oscar"]) + self._rows("v-2", ["fp16"])
                     + self._rows("v-3", ["fp16", "int4"]))
-        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2"]), ({"v-1"}, {"v-2", "v-3"}))
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2_oscar"]), ({"v-1"}, {"v-2", "v-3"}))
         self.assertEqual(load_finished(self.jsonl, self.config, ["int4"]), ({"v-1", "v-3"}, {"v-2"}))
 
     def test_truncated_final_line_cut_and_recomputed(self):
-        whole = self._rows("v-1", ["fp16", "int4", "int2"])
-        cut = self._rows("v-2", ["fp16", "int4", "int2"])
+        whole = self._rows("v-1", ["fp16", "int4", "int2_oscar"])
+        cut = self._rows("v-2", ["fp16", "int4", "int2_oscar"])
         self._write(whole + cut[:len(cut) // 2])  # killed mid-write: v-2 has a complete fp16 row, then a stub
-        done, partial = load_finished(self.jsonl, self.config, ["int4", "int2"])
+        done, partial = load_finished(self.jsonl, self.config, ["int4", "int2_oscar"])
         self.assertEqual((done, partial), ({"v-1"}, {"v-2"}))
         with open(self.jsonl) as f:
             text = f.read()
@@ -199,12 +245,12 @@ class ResumeTest(unittest.TestCase):
             f.write(cut)
         with open(self.jsonl) as f:
             [json.loads(line) for line in f]
-        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2"]), ({"v-1", "v-2"}, set()))
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2_oscar"]), ({"v-1", "v-2"}, set()))
 
     def test_complete_final_row_without_newline_is_dropped(self):
-        rows = self._rows("v-1", ["fp16", "int4", "int2"])
+        rows = self._rows("v-1", ["fp16", "int4", "int2_oscar"])
         self._write(rows[:-1])
-        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2"]), (set(), {"v-1"}))
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2_oscar"]), (set(), {"v-1"}))
 
     def test_corrupt_middle_line_raises(self):
         self._write(self._rows("v-1", ["fp16"]) + "{not json\n" + self._rows("v-2", ["fp16"]))
@@ -277,16 +323,23 @@ class CorrelationTest(unittest.TestCase):
         for i, (kl, c) in enumerate([(0.1, 1), (0.2, 1), (0.8, 0), (0.9, 0)]):
             base = {"question_id": f"v-{i}", "fp16_correct": 1}
             rows.append({**base, "mode": "fp16", "kl": 0.0, "kl_prompt": 0.0, "attn_out_err": 0.0, "correct": 1})
-            rows.append({**base, "mode": "int2", "kl": kl, "kl_prompt": kl, "attn_out_err": kl, "correct": c})
-        rows.append({"question_id": "v-0", "fp16_correct": 1, "mode": "int2", "kl": 0.1, "kl_prompt": 0.1,
-                     "attn_out_err": 0.1, "correct": 1})  # a resumed duplicate
+            rows.append({**base, "mode": "int2_oscar", "kv_quantizer": "oscar", "kl": kl, "kl_prompt": kl,
+                         "attn_out_err": kl, "correct": c})
+        rows.append({"question_id": "v-0", "fp16_correct": 1, "mode": "int2_oscar", "kv_quantizer": "oscar",
+                     "kl": 0.1, "kl_prompt": 0.1, "attn_out_err": 0.1, "correct": 1})  # a resumed duplicate
         out = analyze(rows)
-        self.assertEqual(list(out), ["int2"])
-        self.assertEqual(out["int2"]["n"], 4)
-        self.assertEqual(out["int2"]["accuracy"], 0.5)
-        self.assertEqual(out["int2"]["fp16_accuracy"], 1.0)
-        self.assertLess(out["int2"]["kl"]["point_biserial"]["r"], 0)
-        self.assertEqual(set(out["int2"]), {"n", "accuracy", "fp16_accuracy", "kl", "kl_prompt", "attn_out_err"})
+        self.assertEqual(list(out), ["int2_oscar"])
+        res = out["int2_oscar"]
+        self.assertEqual(res["n"], 4)
+        self.assertEqual(res["accuracy"], 0.5)
+        self.assertEqual(res["fp16_accuracy"], 1.0)
+        self.assertEqual(res["kv_quantizer"], "oscar")
+        self.assertLess(res["kl"]["point_biserial"]["r"], 0)
+        self.assertEqual(set(res), {"n", "accuracy", "fp16_accuracy", "kv_quantizer", "kl", "kl_prompt",
+                                    "attn_out_err"})
+        rows[-1] = {**rows[-1], "question_id": "v-9", "kv_quantizer": "minmax"}
+        with self.assertRaises(ValueError):  # one mode name, two quantizers
+            analyze(rows)
 
 
 if __name__ == "__main__":
