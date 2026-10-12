@@ -8,6 +8,9 @@ Layout of each layer's cache (tokens kept in temporal order):
 - Older tokens are ranked with the InfiniPot-V TaR + VaN scores and kept, per KV head, until the byte budget is
   full. They are quantized once (asymmetric, groups of 64 values along head_dim, fp16 scale/zero) and never
   re-quantized; later compressions only keep or drop them.
+- infinipot-v-coverage keeps the InfiniPot-V core (the tokens FP16 eviction keeps in the same bytes) and spends the
+  rest of the byte budget on spatiotemporal cells (time bin x square of tokens) the core leaves empty, least covered
+  cells first.
 - Budgets are bytes. The packed codes, scales, zero points, int32 token positions and the key channel statistics are
   all counted (`nbytes()` sums the real tensor sizes).
 - Attention runs over the FP16 part with FlashAttention (causal) and over the quantized part tile by tile: each tile
@@ -31,6 +34,8 @@ GROUP_SIZE = 64
 FP16_BYTES = 2  # bytes per value of the "FP16" (model dtype: fp16 or bf16) part
 POS_DTYPE = torch.int32
 STAT_DTYPE = torch.float16  # scales, zero points, key channel statistics
+# Selection methods that start from the InfiniPot-V core (what FP16 eviction keeps in the same bytes)
+CORE_METHODS = ("infinipot-v-randextra", "infinipot-v-coverage", "infinipot-v-coverage-rand")
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +158,10 @@ class QuantKVLayer:
         self.pos = None  # [1, H, N] int32 global token positions
         # Per-channel key statistics fixed at the first compression; keys are quantized as (k - mean) / std
         self.k_mean = self.k_std = None
+        # [1, H, N] bool, with cache.track_core: stored tokens in the InfiniPot-V core (what FP16 eviction keeps in
+        # the same bytes) at the last compression
+        self.core_mask = None
+        self.last_core = None  # set by _select for the methods built on that core
 
     # -- sizes --------------------------------------------------------------
     def num_fp(self) -> int:
@@ -281,13 +290,24 @@ class QuantKVLayer:
         n_prev = self.num_quant()
         n_cand = n_prev + n_old
         all_pos = old_pos if n_prev == 0 else torch.cat([self.pos, old_pos], dim=2)
+        core = None
         if n_cand <= keep:
             sel = torch.arange(n_cand, device=device).view(1, 1, -1).expand(1, H, -1)
         else:
             sel = self._select(keep, method, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T)
+            core = self.last_core
             # Restore temporal order within each head
             order = all_pos.gather(2, sel).argsort(dim=2)
             sel = sel.gather(2, order)
+        if cache.track_core:
+            if n_cand <= self.core_keep:
+                self.core_mask = torch.ones(sel.shape, dtype=torch.bool, device=device)
+            else:
+                if core is None:
+                    core = self._select(min(self.core_keep, keep), "infinipot-v", tar_share, old_k, old_v, all_pos,
+                                        recent_k, recent_frames, T)
+                mark = torch.zeros(1, H, n_cand, dtype=torch.bool, device=device).scatter_(2, core, True)
+                self.core_mask = mark.gather(2, sel)
 
         # Quantize the FP16 candidates once; stored tokens are only gathered, never re-quantized
         new = self._quantize(old_k, old_v)
@@ -315,16 +335,27 @@ class QuantKVLayer:
             yield old_k[:, :, t0:t0 + chunk].float(), old_v[:, :, t0:t0 + chunk].float()
 
     def _select(self, keep, method, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T):
-        """Indices [1, H, keep] into [stored tokens, FP16 candidates] (unsorted)"""
-        H = all_pos.shape[1]
-        if method == "infinipot-v-randextra":
-            # Control: the tokens FP16 eviction would keep (InfiniPot-V top core_keep), plus random others for the
-            # rest of the byte budget. Separates "more tokens" from "the extra tokens chosen by score".
-            core = self._select(min(self.core_keep, keep), "infinipot-v", tar_share, old_k, old_v, all_pos,
-                                recent_k, recent_frames, T)
-            score = torch.rand(all_pos.shape, generator=self.cache.rng).to(all_pos.device)
-            score.scatter_(2, core, float("inf"))
-            return score.topk(keep, dim=2).indices
+        """
+        Indices [1, H, keep] into [stored tokens, FP16 candidates] (unsorted). The methods built on the InfiniPot-V
+        core (the tokens FP16 eviction would keep in the same bytes) leave it in self.last_core.
+        """
+        self.last_core = None
+        if method in CORE_METHODS:
+            n_core = min(self.core_keep, keep)
+            score = self._infinipot_score(n_core, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T)
+            core = score.topk(n_core, dim=2).indices
+            self.last_core = core
+            if method == "infinipot-v-randextra":
+                # Control: the core plus random others for the rest of the byte budget. Separates "more tokens"
+                # from "the extra tokens chosen by score".
+                rand = torch.rand(all_pos.shape, generator=self.cache.rng).to(all_pos.device)
+                rand.scatter_(2, core, float("inf"))
+                return rand.topk(keep, dim=2).indices
+            # The core plus extras that fill the least covered spatiotemporal cells first; within a cell by the
+            # InfiniPot-V score (coverage) or at random (coverage-rand, the randextra control with coverage)
+            if method == "infinipot-v-coverage-rand":
+                score = torch.rand(all_pos.shape, generator=self.cache.rng).to(all_pos.device)
+            return self._coverage_fill(core, score, keep, all_pos, T)
         if method == "swa":
             return all_pos.float().topk(keep, dim=2).indices
         if method == "uniform":
@@ -335,7 +366,15 @@ class QuantKVLayer:
             return order[:, :, picks]
         if method != "infinipot-v":
             raise ValueError(f"Unknown compression method: {method}")
+        return self._infinipot_score(keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T).topk(
+            keep, dim=2).indices
 
+    def _infinipot_score(self, keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T):
+        """
+        InfiniPot-V ranking of the candidates [1, H, N] for a budget of `keep` tokens: the top round(keep *
+        tar_share) by TaR get +inf, everything else its VaN
+        """
+        H = all_pos.shape[1]
         # VaN: value norm. TaR: negative cosine similarity to the same patch of the recent (query) frames.
         van, tar = [], []
         q_mean = None
@@ -358,7 +397,57 @@ class QuantKVLayer:
         if n_tar > 0:
             tar_idx = torch.cat(tar, dim=2).topk(n_tar, dim=2).indices
             van.scatter_(2, tar_idx, float("inf"))
-        return van.topk(keep, dim=2).indices
+        return van
+
+    def _cells(self, all_pos, T):
+        """
+        Spatiotemporal cell of each candidate [1, H, N] and the number of cells: time bins of
+        cache.coverage_time_bin frames x squares of cache.coverage_space_block x coverage_space_block tokens
+        """
+        cache = self.cache
+        if cache.frame_grid is None:
+            raise ValueError("coverage selection needs cache.frame_grid = (rows, cols) of a frame's tokens")
+        rows, cols = cache.frame_grid
+        assert rows * cols == T, f"frame grid {rows} x {cols} does not match {T} tokens per frame"
+        tb, sb = cache.coverage_time_bin, cache.coverage_space_block
+        rel = all_pos.long() - cache.sys_len
+        frame, patch = rel // T, rel % T
+        cell_rows, cell_cols = -(-rows // sb), -(-cols // sb)
+        cell = ((frame // tb) * cell_rows + patch // cols // sb) * cell_cols + patch % cols // sb
+        return cell, int(cell.max()) + 1
+
+    def _coverage_fill(self, core, order, keep, all_pos, T):
+        """
+        `core` [1, H, C] plus keep - C extras that fill the least covered cells first (water filling). An extra's
+        priority is the number of core tokens in its cell plus its rank among the cell's other candidates by
+        `order` (higher first): every cell gets one more token before any cell gets two more. Ties go to the higher
+        `order`.
+        """
+        _, H, N = all_pos.shape
+        device = all_pos.device
+        if core.shape[2] >= keep:
+            return core
+        cell, n_cells = self._cells(all_pos, T)
+        is_core = torch.zeros(1, H, N, dtype=torch.bool, device=device).scatter_(2, core, True)
+        core_count = torch.zeros(1, H, n_cells, dtype=torch.long, device=device).scatter_add_(
+            2, cell.gather(2, core), torch.ones_like(core))
+        # Core tokens go to their own group n_cells, so they never take a rank in a real cell
+        group = cell.masked_fill(is_core, n_cells)
+        # Group the candidates by cell, best `order` first within a cell
+        by_order = order.argsort(dim=2, descending=True, stable=True)
+        perm = by_order.gather(2, group.gather(2, by_order).argsort(dim=2, stable=True))
+        group_sorted = group.gather(2, perm)
+        size = torch.zeros(1, H, n_cells + 1, dtype=torch.long, device=device).scatter_add_(
+            2, group, torch.ones_like(group))
+        first = size.cumsum(dim=2) - size
+        arange = torch.arange(N, device=device).view(1, 1, -1).expand(1, H, -1)
+        rank = torch.empty(1, H, N, dtype=torch.long, device=device).scatter_(
+            2, perm, arange - first.gather(2, group_sorted))
+        order_rank = torch.empty(1, H, N, dtype=torch.long, device=device).scatter_(2, by_order, arange)
+        level = core_count.gather(2, cell) + rank
+        priority = level.double() + order_rank.double() / N
+        priority.masked_fill_(is_core, -1.0)
+        return priority.topk(keep, dim=2, largest=False).indices
 
 
 class QuantizedKVCache:
@@ -372,7 +461,7 @@ class QuantizedKVCache:
     def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, bits: int, sys_len: int,
                  group_size: int = GROUP_SIZE, key_channel_norm: bool = True, q_chunk: int = 1024,
                  k_tile: int = 4096, use_flash: Optional[bool] = None, fp_elem_bytes: int = FP16_BYTES,
-                 seed: int = 0):
+                 seed: int = 0, coverage_time_bin: int = 1, coverage_space_block: int = 2, track_core: bool = False):
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
         assert head_dim % group_size == 0, f"head_dim {head_dim} must be a multiple of {group_size}"
         self.bits, self.group_size = bits, group_size
@@ -383,7 +472,11 @@ class QuantizedKVCache:
         self.use_flash = use_flash
         self.fp_elem_bytes = fp_elem_bytes
         self.quant_token_bytes = quant_token_bytes(head_dim, bits, group_size)
-        self.rng = torch.Generator().manual_seed(seed)  # infinipot-v-randextra only
+        self.rng = torch.Generator().manual_seed(seed)  # infinipot-v-randextra / -coverage-rand only
+        # Cells of the coverage methods: (rows, cols) of a frame's tokens, set by the caller per video
+        self.frame_grid = None
+        self.coverage_time_bin, self.coverage_space_block = coverage_time_bin, coverage_space_block
+        self.track_core = track_core  # record QuantKVLayer.core_mask (for positions())
         self.layers = [QuantKVLayer(self) for _ in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
@@ -413,6 +506,18 @@ class QuantizedKVCache:
         done = [layer.compress(per_layer, token_per_frame, recent_frames, method, tar_share)
                 for layer in self.layers]
         return any(done)
+
+    def positions(self) -> dict:
+        """Global positions of the kept tokens per layer, on the CPU (for scripts/kv_coverage.py)"""
+        return {
+            "kv_bits": self.bits,
+            "sys_len": self.sys_len,
+            "seen": self.layers[0].seen,
+            "fp_len": self.layers[0].num_fp(),  # system tokens + the most recent tokens, contiguous in time
+            "frame_grid": self.frame_grid,
+            "pos": [None if l.pos is None else l.pos[0].cpu() for l in self.layers],  # [H, N] int32
+            "core_mask": [None if l.core_mask is None else l.core_mask[0].cpu() for l in self.layers],
+        }
 
     def num_fp_vision_frames(self, token_per_frame: int) -> int:
         return (self.layers[0].num_fp() - self.sys_len) // token_per_frame
