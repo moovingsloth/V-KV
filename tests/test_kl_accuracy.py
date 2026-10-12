@@ -209,10 +209,14 @@ class ResumeTest(unittest.TestCase):
         for modes in (["int2_oscar"], ["int4", "int2_oscar"]):
             for extra in (["--no_oscar_center_keys"], ["--oscar_clip_k", "0"], ["--oscar_clip_v", "0"],
                           ["--oscar_clip_k", "-0.5"], ["--oscar_clip_v", "-1"], ["--oscar_clip_k", "1"],
-                          ["--oscar_clip_v", "1.5"], ["--oscar_clip_k", "nan"]):
+                          ["--oscar_clip_v", "1.5"], ["--oscar_clip_k", "nan"],
+                          # in (0, 1) but clip index 127 = head_dim - 1, the row max (no-op)
+                          ["--oscar_clip_k", "0.999"], ["--oscar_clip_v", "0.999"], ["--oscar_clip_k", "0.9921875"]):
                 with self.subTest(modes=modes, extra=extra), self.assertRaises(SystemExit):
                     check_oscar_args(ap, ap.parse_args([*base, "--modes", *modes, *extra]))
         check_oscar_args(ap, ap.parse_args([*base, "--oscar_clip_k", "0.9", "--oscar_clip_v", "0.5"]))
+        # largest ratios below 127/128 still clip (index 126)
+        check_oscar_args(ap, ap.parse_args([*base, "--oscar_clip_k", "0.99", "--oscar_clip_v", "0.992"]))
         # int4 alone does not use the OSCAR options
         check_oscar_args(ap, ap.parse_args(["--model_path", "/m", "--modes", "int4", "--no_oscar_center_keys",
                                             "--oscar_clip_k", "0"]))

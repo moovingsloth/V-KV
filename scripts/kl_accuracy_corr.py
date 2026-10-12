@@ -14,7 +14,8 @@ same cache. Then, per question and mode:
     the cache qwen_inference_ovu.py builds for --kv_bits 2 --kv_quantizer oscar, i.e. per-channel key mean
     subtracted, per-layer rotation from --oscar_rotation_dir, per-row clip (--oscar_clip_k / --oscar_clip_v, in
     (0, 1)), one min-max group per row with fp32 scale / zero point. int2_oscar is always centered and clipped
-    (--no_oscar_center_keys and clip ratios outside (0, 1) are rejected). INT2 is only run with OSCAR: plain
+    (--no_oscar_center_keys, clip ratios outside (0, 1) and ratios that clip at the row max at head_dim 128, i.e.
+    >= 127/128, are rejected). INT2 is only run with OSCAR: plain
     min-max INT2 is not a mode.
 System and question tokens stay FP16. Same tokens as FP16, only their precision differs, so the attention
 distributions are over the same keys and their KL is defined. Key statistics come from all vision tokens of the
@@ -57,7 +58,9 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from quant_kv import (KeptKVQuantizer, OSCAR_CLIP_K, OSCAR_CLIP_V, OSCAR_K_ROTATION,  # noqa: E402
-                      OSCAR_V_ROTATION)
+                      OSCAR_V_ROTATION, oscar_clip_index)
+
+HEAD_DIM = 128  # Qwen2-VL-7B; the OSCAR clip ratios are checked against it before the model loads
 
 MODES = {"int4": (4, "minmax"), "int2_oscar": (2, "oscar")}  # name -> (bits, quantizer)
 PAPER_TOTAL_PIXELS = 24576 * 28 * 28
@@ -261,6 +264,9 @@ def check_oscar_args(ap, args):
     for flag, ratio in (("--oscar_clip_k", args.oscar_clip_k), ("--oscar_clip_v", args.oscar_clip_v)):
         if not 0.0 < ratio < 1.0:  # <= 0 turns clipping off, >= 1 clips at the row max (no-op); NaN fails too
             ap.error(f"int2_oscar always clips; {flag} must be in (0, 1), got {ratio}")
+        if oscar_clip_index(ratio, HEAD_DIM) >= HEAD_DIM - 1:  # e.g. 0.999: the threshold is the row max (no-op)
+            ap.error(f"int2_oscar always clips; {flag} {ratio} clips at the row max for head_dim {HEAD_DIM}, "
+                     f"use a ratio < {(HEAD_DIM - 1) / HEAD_DIM}")
     if not args.oscar_rotation_dir:
         ap.error("int2_oscar needs --oscar_rotation_dir")
     missing = [name for name in (OSCAR_K_ROTATION, OSCAR_V_ROTATION)
