@@ -101,11 +101,12 @@ def dequantize_groups(packed, scale, zero, bits: int, dtype, group_size: int = G
     return x.reshape(*codes.shape).to(dtype)
 
 
-def quant_token_bytes(head_dim: int, bits: int, group_size: int = GROUP_SIZE, with_position: bool = True) -> int:
+def quant_token_bytes(head_dim: int, bits: int, group_size: int = GROUP_SIZE, stat_dtype=STAT_DTYPE,
+                      with_position: bool = True) -> int:
     """Bytes one quantized token takes in one KV head: K and V codes, scales and zero points, and its position"""
     num_groups = head_dim // group_size
     codes = head_dim * bits // 8
-    stats = num_groups * 2 * torch.finfo(STAT_DTYPE).bits // 8
+    stats = num_groups * 2 * torch.finfo(stat_dtype).bits // 8
     return 2 * (codes + stats) + (torch.iinfo(POS_DTYPE).bits // 8 if with_position else 0)
 
 
@@ -311,15 +312,10 @@ class QuantKVLayer:
         Per-channel key mean (and std, "minmax" with key_channel_norm), fixed from the first tokens this layer
         quantizes
         """
-        kf = k.float()
-        mean = kf.mean(dim=2, keepdim=True)
         if not self.cache.key_channel_norm:  # "oscar" key centering
-            self.k_mean = mean.to(STAT_DTYPE)
+            self.k_mean = k.float().mean(dim=2, keepdim=True).to(STAT_DTYPE)
             return
-        std = kf.std(dim=2, keepdim=True)
-        # A channel that barely varied so far must not blow up later tokens
-        std = torch.maximum(std, 0.1 * std.median(dim=-1, keepdim=True).values).clamp_min(1e-4)
-        self.k_mean, self.k_std = mean.to(STAT_DTYPE), std.to(STAT_DTYPE)
+        self.k_mean, self.k_std = key_channel_stats(k)
 
     def roundtrip(self, k, v):
         """quantize -> dequantize without storing (FakeQuantEviction); k, v [1, H, n, D] -> same shape and dtype"""
@@ -380,8 +376,8 @@ class QuantKVLayer:
         old_pos = torch.arange(self.seen - n_vis, self.seen - n_vis + n_old, device=device, dtype=POS_DTYPE)
         old_pos = old_pos.view(1, 1, -1).expand(1, H, -1)
 
-        if cache.key_channel_norm and self.k_mean is None:
-            self.k_mean, self.k_std = key_channel_stats(old_k)
+        if cache.needs_key_stats and self.k_mean is None:
+            self._fix_key_stats(old_k)
 
         # Tokens per head that fit next to the FP16 part and the key statistics
         stat_bytes = sum(t.numel() * t.element_size() for t in (self.k_mean, self.k_std) if t is not None)
