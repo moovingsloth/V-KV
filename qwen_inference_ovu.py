@@ -20,7 +20,7 @@ import argparse
 from kvcache_utils import process_kv_cache
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
-                      OSCAR_K_ROTATION, OSCAR_V_ROTATION)
+                      OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -156,6 +156,7 @@ class OfflineVideoEval:
                  load_dumped=False, per_frame=False, verbose=False, kv_bits=16, recent_fp16_frames=None,
                  low_mem_prefill="auto", key_channel_norm=True, attn_q_chunk=1024, attn_k_tile=4096,
                  video_max_pixels=DEFAULT_MAX_PIXELS, video_total_pixels=0, kv_budget=0, compress_ratio=0.75,
+                 coverage_time_bin=1, coverage_space_block=2, dump_positions=0,
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, model=None, processor=None):
         """
@@ -187,6 +188,10 @@ class OfflineVideoEval:
             kv_budget: KV cache budget M in vision tokens; if > 0, block_size = M // tokens per frame
                 per video and compress_frame_num = compress_ratio * block_size (overrides both)
             compress_ratio: |C| / |M| used with kv_budget
+            coverage_time_bin, coverage_space_block: Cells of infinipot-v-coverage(-rand): time bins of this many
+                frames x squares of this many tokens per side
+            dump_positions: Save the kept token positions after prefill for this many videos (kv_bits < 16) to
+                <output>/positions/<video>.pt, for scripts/kv_coverage.py
             kept_kv_bits: 16 = FP16 (original); 4 / 2 = FP16 eviction unchanged (same tokens kept), but every kept
                 vision token is stored in INT4 / INT2, the last block too before the question (kv_bits must be 16)
             kv_quantizer: "minmax" (groups of 64, key channel normalization) or "oscar" (OSCAR rotation + clipping,
@@ -208,6 +213,13 @@ class OfflineVideoEval:
             raise NotImplementedError("kv_budget sets block_size per video; it is not supported with kv_bits < 16")
         if kv_bits < 16 and adaptive_pooling:
             raise NotImplementedError("adaptive_pooling needs whole frames; it is not supported with kv_bits < 16")
+        if kv_bits == 16 and (compression_method in CORE_METHODS or dump_positions):
+            raise NotImplementedError(f"{compression_method} and dump_positions need kv_bits 4 or 2")
+        if coverage_time_bin < 1 or coverage_space_block < 1:
+            raise ValueError("coverage_time_bin and coverage_space_block must be >= 1")
+        self.coverage_time_bin, self.coverage_space_block = coverage_time_bin, coverage_space_block
+        self.dump_positions = dump_positions
+        self.last_positions = None
         if kept_kv_bits not in (16, 4, 2):
             raise ValueError(f"kept_kv_bits must be 16, 4 or 2, got {kept_kv_bits}")
         if kept_kv_bits < 16 and kv_bits < 16:
@@ -662,6 +674,9 @@ class OfflineVideoEval:
             q_chunk=self.attn_q_chunk,
             k_tile=self.attn_k_tile,
             fp_elem_bytes=torch.finfo(self.model.dtype).bits // 8,
+            coverage_time_bin=self.coverage_time_bin,
+            coverage_space_block=self.coverage_space_block,
+            track_core=self.dump_positions > 0,
             quantizer=self.kv_quantizer,
             oscar_rot_k=self.oscar_rot_k,
             oscar_rot_v=self.oscar_rot_v,
@@ -692,6 +707,12 @@ class OfflineVideoEval:
             raise ValueError(f"recent_fp16_frames ({R}) must be in [0, compress_frame_num={self.compress_frame_num})")
 
         cache = self._new_quant_cache(system_size)
+        vision_config = getattr(self.model.config, "vision_config", None)
+        merge = getattr(vision_config, "spatial_merge_size", 2)
+        rows, cols = (inputs["video_grid_thw"][0, 1:] // merge).tolist()
+        if rows * cols != T:
+            raise ValueError(f"frame grid {rows} x {cols} does not match {T} tokens per frame")
+        cache.frame_grid = (rows, cols)
         token_bytes = cache.fp16_token_bytes
         frame_bytes = T * token_bytes
         budget_pre = (system_size + self.block_size * T) * token_bytes
@@ -876,6 +897,9 @@ class OfflineVideoEval:
                 inputs, input_ids, system_size, token_per_frame, total_frames
             )
             kv_stats = past_key_values.stats()
+            if self.dump_positions:
+                self.last_positions = dict(past_key_values.positions(), total_frames=total_frames,
+                                           token_per_frame=token_per_frame)
         self._sync()
         decode_start = time.time()
 
@@ -951,6 +975,18 @@ class OfflineVideoEval:
                 print(f"  {key}: {eff[key]:.4f}")
         print(f"\nResults saved to: {output_path}")
 
+    def _dump_positions(self, output_path, video_name, result):
+        """Kept token positions of this video's cache (the same for all of its questions), once per video"""
+        pos_dir = os.path.join(output_path, "positions")
+        os.makedirs(pos_dir, exist_ok=True)
+        path = os.path.join(pos_dir, f"{str(video_name).replace(os.sep, '_')}.pt")
+        if os.path.exists(path) or len(os.listdir(pos_dir)) >= self.dump_positions:
+            return
+        meta = {k: result.get(k) for k in ("video_name", "duration", "frame_count")}
+        tmp_path = f"{path}.tmp{os.getpid()}"
+        torch.save(dict(self.last_positions, **meta), tmp_path)
+        os.replace(tmp_path, path)
+
     def experiment_config(self, dataset_name):
         quantized = min(self.kv_bits, self.kept_kv_bits) < 16 or bool(self.fake_quant_bits)
         return {
@@ -980,6 +1016,8 @@ class OfflineVideoEval:
             "video_total_pixels": self.video_total_pixels,
             "kv_budget": self.kv_budget,
             "compress_ratio": self.compress_ratio,
+            "coverage_time_bin": self.coverage_time_bin if self.compression_method in CORE_METHODS else None,
+            "coverage_space_block": self.coverage_space_block if self.compression_method in CORE_METHODS else None,
         }
 
     def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
@@ -1039,6 +1077,7 @@ class OfflineVideoEval:
                 print(f"Using {'Block Processing' if use_block_processing else 'Standard Generation'}")
 
             self.last_stats = {}
+            self.last_positions = None
             response = self.block_process(inputs) if use_block_processing else self.generate(inputs)
             self._sync()
             inference_time = time.time() - start_time
@@ -1075,6 +1114,8 @@ class OfflineVideoEval:
             if dataset_name == "videomme":
                 result["duration"] = data_item.get("duration")
                 result["choices"] = data_item.get("choices")
+            if self.last_positions is not None:
+                self._dump_positions(output_path, data_item["video_name"], result)
             results.append(result)
             with open(partial_path, "a") as f:
                 f.write(json.dumps(result) + "\n")
@@ -1166,6 +1207,13 @@ def main():
                         help="Query chunk of the quantized-KV attention")
     parser.add_argument("--attn_k_tile", type=int, default=4096,
                         help="Tokens per dequantized KV tile in the quantized-KV attention")
+    parser.add_argument("--coverage_time_bin", type=int, default=1,
+                        help="infinipot-v-coverage(-rand): frames per cell")
+    parser.add_argument("--coverage_space_block", type=int, default=2,
+                        help="infinipot-v-coverage(-rand): tokens per cell side (cells are squares of a frame's grid)")
+    parser.add_argument("--dump_positions", type=int, default=0,
+                        help="With --kv_bits 4/2: save the kept token positions of this many videos to "
+                             "<output>/positions for scripts/kv_coverage.py")
 
     # Paper-matched sampling and memory budget
     parser.add_argument("--video_max_pixels", type=int, default=OfflineVideoEval.DEFAULT_MAX_PIXELS,
@@ -1210,6 +1258,9 @@ def main():
         video_total_pixels=args.video_total_pixels,
         kv_budget=args.kv_budget,
         compress_ratio=args.compress_ratio,
+        coverage_time_bin=args.coverage_time_bin,
+        coverage_space_block=args.coverage_space_block,
+        dump_positions=args.dump_positions,
         kept_kv_bits=args.kept_kv_bits,
         kv_quantizer=args.kv_quantizer,
         oscar_rotation_dir=args.oscar_rotation_dir,
