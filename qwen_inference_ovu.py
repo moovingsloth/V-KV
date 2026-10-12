@@ -18,14 +18,16 @@ import argparse
 
 # Import utilities
 from kvcache_utils import process_kv_cache
-from quant_kv import (QuantizedKVCache, install_quant_attention, tar_share_of_past, dynamic_cache_stats,
-                      CORE_METHODS)
+from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
+                      tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
+                      OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
 GIB = 2 ** 30
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
-                   "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes"]
+                   "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
+                   "kv_bytes_if_fp16", "kv_bytes_if_quantized"]
 
 
 def _compute_accuracy(stats_dict):
@@ -154,7 +156,9 @@ class OfflineVideoEval:
                  load_dumped=False, per_frame=False, verbose=False, kv_bits=16, recent_fp16_frames=None,
                  low_mem_prefill="auto", key_channel_norm=True, attn_q_chunk=1024, attn_k_tile=4096,
                  video_max_pixels=DEFAULT_MAX_PIXELS, video_total_pixels=0, kv_budget=0, compress_ratio=0.75,
-                 coverage_time_bin=1, coverage_space_block=2, dump_positions=0, model=None, processor=None):
+                 coverage_time_bin=1, coverage_space_block=2, dump_positions=0,
+                 kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
+                 oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, model=None, processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -188,6 +192,18 @@ class OfflineVideoEval:
                 frames x squares of this many tokens per side
             dump_positions: Save the kept token positions after prefill for this many videos (kv_bits < 16) to
                 <output>/positions/<video>.pt, for scripts/kv_coverage.py
+            kept_kv_bits: 16 = FP16 (original); 4 / 2 = FP16 eviction unchanged (same tokens kept), but every kept
+                vision token is stored in INT4 / INT2, the last block too before the question (kv_bits must be 16)
+            kv_quantizer: "minmax" (groups of 64, key channel normalization) or "oscar" (OSCAR rotation + clipping,
+                quant_kv.oscar_quantize) for the INT storage (kv_bits < 16) or the fake quantization
+                (kept_kv_bits supports "minmax" only)
+            oscar_rotation_dir: Directory with the OSCAR rotations (k_rotation_qqt_r_h_pbr.pt,
+                v_rotation_sst_r_h_pbr.pt from scripts/oscar_calibrate.py)
+            oscar_clip_k, oscar_clip_v: OSCAR per-row clip ratios (quantile of |x|) for keys / values
+            oscar_center_keys: Subtract the per-channel key mean (fixed at the first compression) before the OSCAR
+                rotation; False = OSCAR as published
+            fake_quant_bits: 2 / 4 with kv_bits 16: keep FP16 eviction unchanged but pass every kept token older than
+                the recent_fp16_frames through quantize -> dequantize once (equal-token control, quant_kv.FakeQuantEviction)
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -204,7 +220,29 @@ class OfflineVideoEval:
         self.coverage_time_bin, self.coverage_space_block = coverage_time_bin, coverage_space_block
         self.dump_positions = dump_positions
         self.last_positions = None
+        if kept_kv_bits not in (16, 4, 2):
+            raise ValueError(f"kept_kv_bits must be 16, 4 or 2, got {kept_kv_bits}")
+        if kept_kv_bits < 16 and kv_bits < 16:
+            raise ValueError("kept_kv_bits quantizes the FP16 eviction path; use it with kv_bits 16")
+        if fake_quant_bits not in (0, 2, 4):
+            raise ValueError(f"fake_quant_bits must be 0, 2 or 4, got {fake_quant_bits}")
+        if fake_quant_bits and kv_bits < 16:
+            raise ValueError("fake_quant_bits simulates quantization in the FP16 path; use it with kv_bits 16")
+        if fake_quant_bits and kept_kv_bits < 16:
+            raise ValueError("fake_quant_bits and kept_kv_bits both quantize the FP16 eviction path; use one")
+        if kv_quantizer not in ("minmax", "oscar"):
+            raise ValueError(f"kv_quantizer must be minmax or oscar, got {kv_quantizer}")
+        if kv_quantizer == "oscar" and not oscar_rotation_dir:
+            raise ValueError("kv_quantizer oscar needs oscar_rotation_dir")
+        if kv_quantizer == "oscar" and kept_kv_bits < 16:
+            raise NotImplementedError("kept_kv_bits (KeptKVQuantizer) supports kv_quantizer minmax only")
+        self.kept_kv_bits = kept_kv_bits
         self.kv_bits = kv_bits
+        self.fake_quant_bits = fake_quant_bits
+        self.kv_quantizer = kv_quantizer
+        self.oscar_rotation_dir = oscar_rotation_dir
+        self.oscar_clip_k, self.oscar_clip_v = oscar_clip_k, oscar_clip_v
+        self.oscar_center_keys = oscar_center_keys
         self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
                                    else recent_fp16_frames)
         self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and kv_bits < 16)
@@ -236,6 +274,13 @@ class OfflineVideoEval:
             self._initialize_model()
         if self.kv_bits < 16:
             install_quant_attention()
+        self.oscar_rot_k = self.oscar_rot_v = None
+        if self.kv_quantizer == "oscar":
+            num_layers, _, head_dim = self._kv_shape()
+            self.oscar_rot_k = load_oscar_rotations(os.path.join(oscar_rotation_dir, OSCAR_K_ROTATION),
+                                                    num_layers, head_dim)
+            self.oscar_rot_v = load_oscar_rotations(os.path.join(oscar_rotation_dir, OSCAR_V_ROTATION),
+                                                    num_layers, head_dim)
         self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
     def _print(self, message):
@@ -468,7 +513,7 @@ class OfflineVideoEval:
         return video_embeds
     
     def _block_wise_prefill(self, inputs, input_ids, past_key_values, system_size, inst_size, 
-                             token_per_frame, vision_length, total_frames):
+                             token_per_frame, vision_length, total_frames, quantizer=None):
         """
         Perform block-wise prefill with integrated vision encoding
         
@@ -485,6 +530,7 @@ class OfflineVideoEval:
             token_per_frame: Number of tokens per frame (after patch merger)
             vision_length: Total vision token length
             total_frames: Total number of frames in the video
+            quantizer: KeptKVQuantizer storing the kept vision tokens in INT (None: FP16)
             
         Returns:
             tuple: (past_key_values, position_ids_full) - Updated KV cache and position IDs for generation
@@ -508,6 +554,9 @@ class OfflineVideoEval:
             position_ids_full[1, :, system_size:system_size + token_per_frame].min() + 1
         )
         
+        self.fake_quant = (FakeQuantEviction(self._new_quant_cache(system_size, self.fake_quant_bits),
+                                             self.recent_fp16_frames) if self.fake_quant_bits else None)
+
         # Calculate how many frames to process per block
         # Considering compression: actual new frames = block_size - compress_frame_num (except first block)
         
@@ -581,7 +630,8 @@ class OfflineVideoEval:
                     compress_frame_num = self.block_size - res_frame_num
                 
                 # Apply KV cache compression
-                past_key_values, _ = process_kv_cache(
+                n_vis_before = past_key_values.get_seq_length() - system_size
+                past_key_values, kept_indices = process_kv_cache(
                     past_key_values=past_key_values,
                     model=self.model,
                     system_size=system_size,
@@ -594,8 +644,11 @@ class OfflineVideoEval:
                     adaptive_pooling=self.adaptive_pooling,
                     is_first_block=is_first_block,
                     is_last_block=is_last_block,
-                    per_frame=self.per_frame
+                    per_frame=self.per_frame,
+                    quantizer=quantizer
                 )
+                if self.fake_quant is not None and kept_indices is not None:
+                    self.fake_quant.apply(past_key_values, kept_indices, n_vis_before, token_per_frame)
             
             # Move to next block
             cur_frame = frame_end
@@ -603,13 +656,19 @@ class OfflineVideoEval:
         # Return the last position for generation stage
         return past_key_values, position_ids_full
 
-    def _new_quant_cache(self, system_size):
+    def _kv_shape(self):
+        """(layers, KV heads, head_dim) of the language model"""
         text_config = getattr(self.model.config, "text_config", self.model.config)
+        return (len(self.model.model.language_model.layers), text_config.num_key_value_heads,
+                text_config.hidden_size // text_config.num_attention_heads)
+
+    def _new_quant_cache(self, system_size, bits=None):
+        num_layers, num_kv_heads, head_dim = self._kv_shape()
         return QuantizedKVCache(
-            num_layers=len(self.model.model.language_model.layers),
-            num_kv_heads=text_config.num_key_value_heads,
-            head_dim=text_config.hidden_size // text_config.num_attention_heads,
-            bits=self.kv_bits,
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            bits=self.kv_bits if bits is None else bits,
             sys_len=system_size,
             key_channel_norm=self.key_channel_norm,
             q_chunk=self.attn_q_chunk,
@@ -618,6 +677,12 @@ class OfflineVideoEval:
             coverage_time_bin=self.coverage_time_bin,
             coverage_space_block=self.coverage_space_block,
             track_core=self.dump_positions > 0,
+            quantizer=self.kv_quantizer,
+            oscar_rot_k=self.oscar_rot_k,
+            oscar_rot_v=self.oscar_rot_v,
+            oscar_clip_k=self.oscar_clip_k,
+            oscar_clip_v=self.oscar_clip_v,
+            oscar_center_keys=self.oscar_center_keys,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -802,7 +867,8 @@ class OfflineVideoEval:
         vision_length = token_length - system_size - inst_size
         
         self._print(f"Block Processing: {total_frames} frames, {token_per_frame} tokens/frame")
-        self._print(f"Block size: {self.block_size}, Compress frames: {self.compress_frame_num}, KV bits: {self.kv_bits}")
+        self._print(f"Block size: {self.block_size}, Compress frames: {self.compress_frame_num}, KV bits: {self.kv_bits}, "
+                    f"kept KV bits: {self.kept_kv_bits}")
 
         # Step 1: Block-wise Prefill with integrated vision encoding
         self._sync()
@@ -810,12 +876,22 @@ class OfflineVideoEval:
         if self.kv_bits == 16:
             # Initialize past_key_values for caching
             past_key_values = DynamicCache()
+            quantizer = None
+            if self.kept_kv_bits < 16:
+                quantizer = KeptKVQuantizer(len(self.model.model.language_model.layers), self.kept_kv_bits,
+                                            key_channel_norm=self.key_channel_norm)
             past_key_values, position_ids_full = self._block_wise_prefill(
                 inputs, input_ids, past_key_values,
                 system_size, inst_size, token_per_frame, vision_length,
-                total_frames
+                total_frames, quantizer=quantizer
             )
-            kv_stats = dynamic_cache_stats(past_key_values, system_size)
+            if quantizer is None:
+                kv_stats = dynamic_cache_stats(past_key_values, system_size)
+            else:
+                quantizer.finalize(past_key_values, system_size)
+                kv_stats = quantizer.stats(past_key_values, system_size)
+            if self.fake_quant is not None:
+                kv_stats.update(self.fake_quant.stats(past_key_values))
         else:
             past_key_values, position_ids_full = self._block_wise_prefill_quant(
                 inputs, input_ids, system_size, token_per_frame, total_frames
@@ -893,7 +969,7 @@ class OfflineVideoEval:
                 print(f"  {duration}: {acc:.4f} ({details['correct']}/{details['total']})")
 
         eff = final_results["efficiency"]["overall"]
-        print(f"\nEfficiency (kv_bits={self.kv_bits}):")
+        print(f"\nEfficiency (kv_bits={self.kv_bits}, kept_kv_bits={self.kept_kv_bits}):")
         for key in EFFICIENCY_KEYS:
             if key in eff:
                 print(f"  {key}: {eff[key]:.4f}")
@@ -912,6 +988,7 @@ class OfflineVideoEval:
         os.replace(tmp_path, path)
 
     def experiment_config(self, dataset_name):
+        quantized = min(self.kv_bits, self.kept_kv_bits) < 16 or bool(self.fake_quant_bits)
         return {
             "dataset": dataset_name,
             "model_path": self.model_path,
@@ -922,9 +999,16 @@ class OfflineVideoEval:
             "load_dumped": self.load_dumped,
             "per_frame": self.per_frame,
             "kv_bits": self.kv_bits,
-            "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 else None,
+            "fake_quant_bits": self.fake_quant_bits,
+            "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 or self.fake_quant_bits else None,
             "low_mem_prefill": self.low_mem,
-            "key_channel_norm": self.key_channel_norm if self.kv_bits < 16 else None,
+            "kv_quantizer": self.kv_quantizer if quantized else None,
+            "key_channel_norm": self.key_channel_norm and self.kv_quantizer == "minmax" if quantized else None,
+            "oscar_rotation_dir": self.oscar_rotation_dir if self.kv_quantizer == "oscar" else None,
+            "oscar_clip_k": self.oscar_clip_k if self.kv_quantizer == "oscar" else None,
+            "oscar_clip_v": self.oscar_clip_v if self.kv_quantizer == "oscar" else None,
+            "oscar_center_keys": self.oscar_center_keys if self.kv_quantizer == "oscar" else None,
+            "kept_kv_bits": self.kept_kv_bits,
             "tar_ratio": self.tar_ratio,
             "query_ratio": self.query_ratio,
             "adaptive_pooling": self.adaptive_pooling,
@@ -1097,6 +1181,21 @@ def main():
                         help="16: FP16 eviction (original). 4 / 2: keep the selected past tokens in INT4 / INT2 and "
                              "the recent frames in FP16; block_size / compress_frame_num become FP16-equivalent "
                              "byte budgets before / after compression")
+    parser.add_argument("--kept_kv_bits", type=int, default=16, choices=[16, 4, 2],
+                        help="16: FP16 (original). 4 / 2: InfiniPot-V's FP16 eviction keeps the same tokens, but "
+                             "they are stored in INT4 / INT2 (the last block too, before the question); "
+                             "use with --kv_bits 16")
+    parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=["minmax", "oscar"],
+                        help="INT format: minmax (groups of 64, key channel norm) or oscar (OSCAR rotation + clip)")
+    parser.add_argument("--oscar_rotation_dir", type=str, default=None,
+                        help=f"Directory with {OSCAR_K_ROTATION} / {OSCAR_V_ROTATION} (scripts/oscar_calibrate.py)")
+    parser.add_argument("--oscar_clip_k", type=float, default=OSCAR_CLIP_K, help="OSCAR key clip ratio (0: off)")
+    parser.add_argument("--oscar_clip_v", type=float, default=OSCAR_CLIP_V, help="OSCAR value clip ratio (0: off)")
+    parser.add_argument("--no_oscar_center_keys", action="store_true",
+                        help="OSCAR as published: no per-channel key mean subtraction before the rotation")
+    parser.add_argument("--fake_quant_bits", type=int, default=0, choices=[0, 2, 4],
+                        help="With --kv_bits 16: same tokens as FP16 eviction, older ones quantized -> dequantized "
+                             "once with --kv_quantizer (equal-token control)")
     parser.add_argument("--recent_fp16_frames", type=int, default=None,
                         help="Recent frames kept in FP16 with --kv_bits 4/2 (default: int(query_ratio * block_size))")
     parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
@@ -1162,6 +1261,13 @@ def main():
         coverage_time_bin=args.coverage_time_bin,
         coverage_space_block=args.coverage_space_block,
         dump_positions=args.dump_positions,
+        kept_kv_bits=args.kept_kv_bits,
+        kv_quantizer=args.kv_quantizer,
+        oscar_rotation_dir=args.oscar_rotation_dir,
+        oscar_clip_k=args.oscar_clip_k,
+        oscar_clip_v=args.oscar_clip_v,
+        oscar_center_keys=not args.no_oscar_center_keys,
+        fake_quant_bits=args.fake_quant_bits,
     )
 
     # Load dataset

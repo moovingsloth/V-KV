@@ -16,6 +16,21 @@ Layout of each layer's cache (tokens kept in temporal order):
 - Attention runs over the FP16 part with FlashAttention (causal) and over the quantized part tile by tile: each tile
   is dequantized, attended without a mask (every stored past token precedes the queries) and merged with the
   log-sum-exp of the other parts. The whole quantized past is never dequantized at once.
+
+Two quantizers:
+- "minmax" (default): the format above, keys normalized per channel first.
+- "oscar": OSCAR (arXiv 2605.17757, third_party/OSCAR). Each token row is rotated by a per-layer orthogonal matrix
+  calibrated offline (keys: eigenbasis of the query covariance, values: of the attention-weighted value covariance,
+  then Hadamard and bit-reversal permutation), clipped at a per-row quantile of |x| and quantized min-max over the
+  whole head_dim (one group) with fp32 scale / zero point, as in OSCAR's SGLang kernels. Dequantization rotates back.
+  The rotations are fixed model constants (like weights) and are not counted in the KV bytes.
+  Key centering (default on, oscar_center_keys): the per-channel key mean of each layer and head, fixed at the first
+  compression and counted in the KV bytes, is subtracted before the rotation. Qwen2's k_proj bias gives every key
+  the same large offset (94-100 % of the key energy in Qwen2-VL-7B); a per-row 2-bit grid spent on that offset
+  leaves almost nothing for the token-specific part (key SQNR 8 dB vs 20 dB centered, docs/oscar_int2.md).
+
+FakeQuantEviction applies either quantizer to the FP16 eviction path without changing what it keeps (equal-token
+control: the same tokens as FP16 InfiniPot-V, but the older ones go through quantize -> dequantize once).
 """
 
 import math
@@ -60,23 +75,23 @@ def unpack_codes(packed: torch.Tensor, bits: int) -> torch.Tensor:
     return codes.reshape(*packed.shape[:-1], packed.shape[-1] * per_byte)
 
 
-def quantize_groups(x: torch.Tensor, bits: int, group_size: int = GROUP_SIZE):
+def quantize_groups(x: torch.Tensor, bits: int, group_size: int = GROUP_SIZE, stat_dtype=STAT_DTYPE):
     """
     Asymmetric min-max quantization in groups of `group_size` consecutive values along the last dim
 
     Returns:
-        packed [..., D * bits / 8] uint8, scale [..., D / group_size] fp16, zero [..., D / group_size] fp16
+        packed [..., D * bits / 8] uint8, scale [..., D / group_size], zero [..., D / group_size] (stat_dtype)
     """
     head_dim = x.shape[-1]
     assert head_dim % group_size == 0, f"head_dim {head_dim} must be a multiple of the group size {group_size}"
     qmax = (1 << bits) - 1
     groups = x.float().reshape(*x.shape[:-1], head_dim // group_size, group_size)
-    fp16_max = torch.finfo(STAT_DTYPE).max
-    lo = groups.amin(dim=-1, keepdim=True).clamp(-fp16_max, fp16_max)
-    hi = groups.amax(dim=-1, keepdim=True).clamp(-fp16_max, fp16_max)
+    stat_max = torch.finfo(stat_dtype).max
+    lo = groups.amin(dim=-1, keepdim=True).clamp(-stat_max, stat_max)
+    hi = groups.amax(dim=-1, keepdim=True).clamp(-stat_max, stat_max)
     # Round the stored statistics first so that quantization and dequantization use the same numbers.
-    zero = lo.to(STAT_DTYPE)
-    scale = ((hi - zero.float()) / qmax).clamp(max=fp16_max).to(STAT_DTYPE)
+    zero = lo.to(stat_dtype)
+    scale = ((hi - zero.float()) / qmax).clamp(max=stat_max).to(stat_dtype)
     safe_scale = scale.float().clamp_min(1e-12)
     codes = ((groups - zero.float()) / safe_scale).round_().clamp_(0, qmax)
     codes = codes.to(torch.uint8).reshape(*x.shape)
@@ -91,12 +106,78 @@ def dequantize_groups(packed, scale, zero, bits: int, dtype, group_size: int = G
     return x.reshape(*codes.shape).to(dtype)
 
 
-def quant_token_bytes(head_dim: int, bits: int, group_size: int = GROUP_SIZE) -> int:
+def quant_token_bytes(head_dim: int, bits: int, group_size: int = GROUP_SIZE, stat_dtype=STAT_DTYPE,
+                      with_position: bool = True) -> int:
     """Bytes one quantized token takes in one KV head: K and V codes, scales and zero points, and its position"""
     num_groups = head_dim // group_size
     codes = head_dim * bits // 8
-    stats = num_groups * 2 * torch.finfo(STAT_DTYPE).bits // 8
-    return 2 * (codes + stats) + torch.iinfo(POS_DTYPE).bits // 8
+    stats = num_groups * 2 * torch.finfo(stat_dtype).bits // 8
+    return 2 * (codes + stats) + (torch.iinfo(POS_DTYPE).bits // 8 if with_position else 0)
+
+
+def key_channel_stats(k: torch.Tensor):
+    """Per-channel mean / std over the tokens of k [1, H, N, D] -> two [1, H, 1, D] tensors in STAT_DTYPE"""
+    kf = k.float()
+    mean = kf.mean(dim=2, keepdim=True)
+    std = kf.std(dim=2, keepdim=True)
+    # A channel that barely varied so far must not blow up later tokens
+    std = torch.maximum(std, 0.1 * std.median(dim=-1, keepdim=True).values).clamp_min(1e-4)
+    return mean.to(STAT_DTYPE), std.to(STAT_DTYPE)
+
+
+# ---------------------------------------------------------------------------
+# OSCAR: offline rotation + per-row clipping (arXiv 2605.17757, third_party/OSCAR)
+# ---------------------------------------------------------------------------
+
+OSCAR_STAT_DTYPE = torch.float32  # SGLANG_MIXED_KV_SCALE_DTYPE=float32 in OSCAR's serving setup
+OSCAR_CLIP_K, OSCAR_CLIP_V = 0.96, 0.92  # SGLANG_OSCAR_{K,V}_CLIP_RATIO defaults
+OSCAR_K_ROTATION = "k_rotation_qqt_r_h_pbr.pt"  # compute_kv_rotation.py --method qqt_sst --composition r_h_pbr
+OSCAR_V_ROTATION = "v_rotation_sst_r_h_pbr.pt"
+
+
+def load_oscar_rotations(path, num_layers: int, head_dim: int) -> torch.Tensor:
+    """Per-layer rotations [num_layers, D, D] fp32 from a compute_kv_rotation.py checkpoint"""
+    layers = torch.load(path, map_location="cpu")["layers"]
+    out = torch.empty(num_layers, head_dim, head_dim)
+    for i in range(num_layers):
+        entry = layers.get(i, layers.get(str(i)))
+        if entry is None:
+            raise ValueError(f"OSCAR rotation checkpoint {path} has no layer {i}")
+        rot = entry["rotation"].float()
+        if rot.shape != (head_dim, head_dim):
+            raise ValueError(f"OSCAR rotation layer {i} in {path} has shape {tuple(rot.shape)}, expected {head_dim}")
+        out[i] = rot
+    err = (out @ out.transpose(1, 2) - torch.eye(head_dim)).abs().max().item()
+    if err > 1e-3:
+        raise ValueError(f"OSCAR rotations in {path} are not orthogonal (max |R R^T - I| = {err:.1e})")
+    return out
+
+
+def oscar_clip_index(clip_ratio: float, head_dim: int) -> int:
+    """Sorted-|x| index of the per-row clip threshold, -1 = no clipping (OSCAR's _clip_index)"""
+    if clip_ratio <= 0.0:
+        return -1
+    return min(head_dim - 1, max(0, int(clip_ratio * head_dim)))
+
+
+def oscar_quantize(x: torch.Tensor, rotation: torch.Tensor, clip_ratio: float, bits: int):
+    """
+    x [..., D] -> rotate by `rotation` [D, D], clamp each row to +-(its clip_ratio quantile of |x|), quantize min-max
+    over the row (one group of D values). Returns packed codes, scale and zero point like quantize_groups.
+    """
+    head_dim = x.shape[-1]
+    rows = x.float() @ rotation.float()
+    idx = oscar_clip_index(clip_ratio, head_dim)
+    if idx >= 0:
+        thr = rows.abs().sort(dim=-1).values[..., idx:idx + 1]
+        rows = torch.minimum(torch.maximum(rows, -thr), thr)
+    return quantize_groups(rows, bits, head_dim, OSCAR_STAT_DTYPE)
+
+
+def oscar_dequantize(packed, scale, zero, rotation: torch.Tensor, bits: int, dtype):
+    """Inverse of oscar_quantize (up to the clipping and rounding) -> [..., D] in `dtype`"""
+    rows = dequantize_groups(packed, scale, zero, bits, torch.float32, packed.shape[-1] * 8 // bits)
+    return (rows @ rotation.float().T).to(dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -145,10 +226,12 @@ def _merge(out_a, lse_a, out_b, lse_b):
 class QuantKVLayer:
     """One decoder layer of QuantizedKVCache. Batch size 1."""
 
-    def __init__(self, cache: "QuantizedKVCache"):
+    def __init__(self, cache: "QuantizedKVCache", layer_idx: int = 0):
         # Weak reference: a cache <-> layer cycle would keep every finished question's KV on the GPU until the
         # garbage collector happens to run
         self.cache = weakref.proxy(cache)
+        self.layer_idx = layer_idx
+        self._rot = None  # (R_k, R_v) of this layer on the cache's device ("oscar" only)
         self.fp_k = None  # [1, H, L_fp, D]: system tokens, then the most recent tokens (contiguous in time)
         self.fp_v = None
         self.seen = 0  # number of tokens ever appended = global position of the next token
@@ -196,27 +279,58 @@ class QuantKVLayer:
                           torch.arange(self.seen - n_recent, self.seen, device=device)])
 
     # -- quantized storage --------------------------------------------------
-    def _dequant_keys(self, codes, scale, zero, dtype):
-        k = dequantize_groups(codes, scale, zero, self.cache.bits, torch.float32, self.cache.group_size)
+    def _rotations(self, device):
+        if self._rot is None or self._rot[0].device != device:
+            cache = self.cache
+            self._rot = (cache.oscar_rot_k[self.layer_idx].to(device), cache.oscar_rot_v[self.layer_idx].to(device))
+        return self._rot
+
+    def _dequant(self, k_codes, k_scale, k_zero, v_codes, v_scale, v_zero, dtype):
+        cache = self.cache
+        bits, gs = cache.bits, cache.group_size
+        if cache.quantizer == "oscar":
+            rot_k, rot_v = self._rotations(k_codes.device)
+            k = oscar_dequantize(k_codes, k_scale, k_zero, rot_k, bits, torch.float32)
+            if self.k_mean is not None:
+                k = k + self.k_mean.float()
+            return k.to(dtype), oscar_dequantize(v_codes, v_scale, v_zero, rot_v, bits, dtype)
+        k = dequantize_groups(k_codes, k_scale, k_zero, bits, torch.float32, gs)
         if self.k_mean is not None:
             k = k * self.k_std.float() + self.k_mean.float()
-        return k.to(dtype)
+        return k.to(dtype), dequantize_groups(v_codes, v_scale, v_zero, bits, dtype, gs)
 
     def dequant_range(self, start: int, end: int, dtype):
         """Dequantize stored tokens [start, end) of every head -> k, v [1, H, end - start, D]"""
-        bits, gs = self.cache.bits, self.cache.group_size
-        k = self._dequant_keys(self.k_codes[:, :, start:end], self.k_scale[:, :, start:end],
-                               self.k_zero[:, :, start:end], dtype)
-        v = dequantize_groups(self.v_codes[:, :, start:end], self.v_scale[:, :, start:end],
-                              self.v_zero[:, :, start:end], bits, dtype, gs)
-        return k, v
+        stored = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
+        return self._dequant(*(t[:, :, start:end] for t in stored), dtype)
 
     def _quantize(self, k, v):
-        bits, gs = self.cache.bits, self.cache.group_size
+        cache = self.cache
+        bits, gs = cache.bits, cache.group_size
+        if cache.quantizer == "oscar":
+            rot_k, rot_v = self._rotations(k.device)
+            kf = k.float() if self.k_mean is None else k.float() - self.k_mean.float()
+            return oscar_quantize(kf, rot_k, cache.oscar_clip_k, bits) + oscar_quantize(v, rot_v, cache.oscar_clip_v, bits)
         kf = k.float()
         if self.k_mean is not None:
             kf = (kf - self.k_mean.float()) / self.k_std.float()
         return quantize_groups(kf, bits, gs) + quantize_groups(v, bits, gs)
+
+    def _fix_key_stats(self, k):
+        """
+        Per-channel key mean (and std, "minmax" with key_channel_norm), fixed from the first tokens this layer
+        quantizes
+        """
+        if not self.cache.key_channel_norm:  # "oscar" key centering
+            self.k_mean = k.float().mean(dim=2, keepdim=True).to(STAT_DTYPE)
+            return
+        self.k_mean, self.k_std = key_channel_stats(k)
+
+    def roundtrip(self, k, v):
+        """quantize -> dequantize without storing (FakeQuantEviction); k, v [1, H, n, D] -> same shape and dtype"""
+        if self.cache.needs_key_stats and self.k_mean is None:
+            self._fix_key_stats(k)
+        return self._dequant(*self._quantize(k, v), k.dtype)
 
     # -- attention ----------------------------------------------------------
     def attend(self, query, scaling: float):
@@ -271,13 +385,8 @@ class QuantKVLayer:
         old_pos = torch.arange(self.seen - n_vis, self.seen - n_vis + n_old, device=device, dtype=POS_DTYPE)
         old_pos = old_pos.view(1, 1, -1).expand(1, H, -1)
 
-        if cache.key_channel_norm and self.k_mean is None:
-            kf = old_k.float()
-            mean = kf.mean(dim=2, keepdim=True)
-            std = kf.std(dim=2, keepdim=True)
-            # A channel that barely varied so far must not blow up later tokens
-            std = torch.maximum(std, 0.1 * std.median(dim=-1, keepdim=True).values).clamp_min(1e-4)
-            self.k_mean, self.k_std = mean.to(STAT_DTYPE), std.to(STAT_DTYPE)
+        if cache.needs_key_stats and self.k_mean is None:
+            self._fix_key_stats(old_k)
 
         # Tokens per head that fit next to the FP16 part and the key statistics
         stat_bytes = sum(t.numel() * t.element_size() for t in (self.k_mean, self.k_std) if t is not None)
@@ -461,23 +570,48 @@ class QuantizedKVCache:
     def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, bits: int, sys_len: int,
                  group_size: int = GROUP_SIZE, key_channel_norm: bool = True, q_chunk: int = 1024,
                  k_tile: int = 4096, use_flash: Optional[bool] = None, fp_elem_bytes: int = FP16_BYTES,
-                 seed: int = 0, coverage_time_bin: int = 1, coverage_space_block: int = 2, track_core: bool = False):
+                 seed: int = 0, coverage_time_bin: int = 1, coverage_space_block: int = 2, track_core: bool = False,
+                 quantizer: str = "minmax", oscar_rot_k: Optional[torch.Tensor] = None,
+                 oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
+                 oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True):
+        """
+        quantizer: "minmax" (groups of `group_size`, optional key channel normalization) or "oscar" (rotations
+            oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
+            per channel if oscar_center_keys; group_size and key_channel_norm are ignored)
+        """
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
+        if quantizer == "oscar":
+            if oscar_rot_k is None or oscar_rot_v is None:
+                raise ValueError("quantizer 'oscar' needs oscar_rot_k and oscar_rot_v")
+            for rot in (oscar_rot_k, oscar_rot_v):
+                if tuple(rot.shape) != (num_layers, head_dim, head_dim):
+                    raise ValueError(f"OSCAR rotations must be [{num_layers}, {head_dim}, {head_dim}], "
+                                     f"got {tuple(rot.shape)}")
+            group_size, key_channel_norm, stat_dtype = head_dim, False, OSCAR_STAT_DTYPE
+        elif quantizer == "minmax":
+            stat_dtype = STAT_DTYPE
+        else:
+            raise ValueError(f"Unknown quantizer: {quantizer}")
         assert head_dim % group_size == 0, f"head_dim {head_dim} must be a multiple of {group_size}"
         self.bits, self.group_size = bits, group_size
+        self.quantizer = quantizer
+        self.oscar_rot_k, self.oscar_rot_v = oscar_rot_k, oscar_rot_v
+        self.oscar_clip_k, self.oscar_clip_v = oscar_clip_k, oscar_clip_v
+        self.oscar_center_keys = quantizer == "oscar" and oscar_center_keys
+        self.needs_key_stats = key_channel_norm or self.oscar_center_keys
         self.num_kv_heads, self.head_dim = num_kv_heads, head_dim
         self.sys_len = sys_len
         self.key_channel_norm = key_channel_norm
         self.q_chunk, self.k_tile = q_chunk, k_tile
         self.use_flash = use_flash
         self.fp_elem_bytes = fp_elem_bytes
-        self.quant_token_bytes = quant_token_bytes(head_dim, bits, group_size)
+        self.quant_token_bytes = quant_token_bytes(head_dim, bits, group_size, stat_dtype)
         self.rng = torch.Generator().manual_seed(seed)  # infinipot-v-randextra / -coverage-rand only
         # Cells of the coverage methods: (rows, cols) of a frame's tokens, set by the caller per video
         self.frame_grid = None
         self.coverage_time_bin, self.coverage_space_block = coverage_time_bin, coverage_space_block
         self.track_core = track_core  # record QuantKVLayer.core_mask (for positions())
-        self.layers = [QuantKVLayer(self) for _ in range(num_layers)]
+        self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
     @property
@@ -527,6 +661,8 @@ class QuantizedKVCache:
         n_fp, n_q = layer.num_fp(), layer.num_quant()
         return {
             "kv_bits": self.bits,
+            "kv_quantizer": self.quantizer,
+            "oscar_center_keys": self.oscar_center_keys,
             "system_tokens": min(self.sys_len, n_fp),
             "fp16_tokens": n_fp,
             "quant_tokens_per_head": n_q,
@@ -534,6 +670,154 @@ class QuantizedKVCache:
             "retained_vision_tokens_per_head": n_fp - min(self.sys_len, n_fp) + n_q,
             "kv_bytes": self.nbytes(),
         }
+
+
+class FakeQuantEviction:
+    """
+    Equal-token control for the FP16 eviction path (kv_bits 16, kvcache_utils.process_kv_cache unchanged).
+
+    After every compression, each kept vision token older than the last `recent_frames` frames is replaced by its
+    quantize -> dequantize image (with `codec`'s quantizer), once: tokens already replaced are only kept or dropped
+    by later compressions. System tokens, the recent frames and everything appended after the last compression
+    (the last block, question, generated tokens) stay FP16, as in the INT path. Storage stays FP16 (a simulation);
+    stats() also reports the bytes the same tokens would take in the quantized format.
+    """
+
+    def __init__(self, codec: QuantizedKVCache, recent_frames: int):
+        self.codec = codec
+        self.recent_frames = recent_frames
+        self.done = [None] * len(codec.layers)  # bool [H, n_vis]: vision token already quantized
+
+    def apply(self, past_key_values, kept_indices, n_vis_before: int, token_per_frame: int):
+        """
+        kept_indices: per layer [H, keep] sorted indices into the n_vis_before vision tokens that were in the cache
+        before the compression (what process_kv_cache returns)
+        """
+        sys_len = self.codec.sys_len
+        old_end = n_vis_before - self.recent_frames * token_per_frame
+        for l, (layer, idx) in enumerate(zip(past_key_values.layers, kept_indices)):
+            H = idx.shape[0]
+            prev = torch.zeros(H, n_vis_before, dtype=torch.bool, device=idx.device)
+            if self.done[l] is not None:
+                prev[:, :self.done[l].shape[1]] = self.done[l]
+            done = prev.gather(1, idx)
+            todo = (idx < old_end) & ~done
+            if todo.any():
+                k, v = layer.keys[:, :, sys_len:], layer.values[:, :, sys_len:]
+                kq, vq = self.codec.layers[l].roundtrip(k, v)
+                sel = todo.view(1, H, -1, 1)
+                layer.keys = torch.cat([layer.keys[:, :, :sys_len], torch.where(sel, kq, k)], dim=2)
+                layer.values = torch.cat([layer.values[:, :, :sys_len], torch.where(sel, vq, v)], dim=2)
+                del k, v, kq, vq
+            self.done[l] = done | todo
+
+    def stats(self, past_key_values) -> dict:
+        codec = self.codec
+        n_quant = [0 if d is None else int(d.sum()) for d in self.done]  # summed over heads
+        quant_bytes = sum(n_quant) * codec.quant_token_bytes
+        fp_bytes = sum((l.keys.shape[1] * l.keys.shape[2] - n) * 2 * l.keys.shape[3] * l.keys.element_size()
+                       for l, n in zip(past_key_values.layers, n_quant))
+        stat_bytes = sum(t.numel() * t.element_size() for layer in codec.layers
+                         for t in (layer.k_mean, layer.k_std) if t is not None)
+        H = past_key_values.layers[0].keys.shape[1]
+        return {
+            "fake_quant_bits": codec.bits,
+            "kv_quantizer": codec.quantizer,
+            "quant_tokens_per_head": n_quant[0] / H,
+            "kv_bytes_if_quantized": quant_bytes + fp_bytes + stat_bytes,
+        }
+
+
+class KeptKVQuantizer:
+    """
+    INT4 / INT2 storage of the tokens that FP16 eviction keeps (--kept_kv_bits): which tokens are kept does not
+    change (same blocks, budget, TaR + VaN and adaptive pooling of kvcache_utils.process_kv_cache), only their
+    precision.
+
+    Simulated on the DynamicCache: kept tokens are replaced by their dequantized values in the model dtype, which is
+    what the attention over a real INT cache computes on (QuantKVLayer.attend dequantizes to the query dtype). The
+    quantizer is QuantizedKVCache's: groups of 64 values, fp16 scale / zero point, keys normalized per channel with
+    statistics fixed at the first quantization. A token is quantized once, at the first compression that keeps it;
+    later compressions score its dequantized values and only keep or drop it. `finalize` quantizes the vision tokens
+    of the last block, which no compression sees, so the whole video is INT at decode. System and text tokens
+    stay FP16.
+
+    After every compression all kept vision tokens are quantized and new blocks are appended behind them, so the
+    quantized tokens are always the first `n_quant[layer]` vision tokens of every head.
+    """
+
+    def __init__(self, num_layers: int, bits: int, group_size: int = GROUP_SIZE, key_channel_norm: bool = True):
+        assert bits in (2, 4), f"kept kv bits must be 2 or 4, got {bits}"
+        self.bits, self.group_size, self.key_channel_norm = bits, group_size, key_channel_norm
+        self.n_quant = [0] * num_layers
+        self.k_mean = [None] * num_layers
+        self.k_std = [None] * num_layers
+
+    def _roundtrip(self, layer_idx: int, k: torch.Tensor, v: torch.Tensor):
+        """Quantize and dequantize k, v [1, H, N, D] exactly like QuantKVLayer._quantize / dequant_range"""
+        bits, gs = self.bits, self.group_size
+        mean, std = self.k_mean[layer_idx], self.k_std[layer_idx]
+        kf = k.float()
+        if mean is not None:
+            kf = (kf - mean.float()) / std.float()
+        k_hat = dequantize_groups(*quantize_groups(kf, bits, gs), bits, torch.float32, gs)
+        if mean is not None:
+            k_hat = k_hat * std.float() + mean.float()
+        v_hat = dequantize_groups(*quantize_groups(v, bits, gs), bits, v.dtype, gs)
+        return k_hat.to(k.dtype), v_hat
+
+    def _new_tokens(self, layer_idx: int, new_k: torch.Tensor):
+        """Fix the key statistics from the first tokens this layer quantizes"""
+        if self.key_channel_norm and self.k_mean[layer_idx] is None and new_k.shape[2] > 1:
+            self.k_mean[layer_idx], self.k_std[layer_idx] = key_channel_stats(new_k)
+
+    def apply(self, layer_idx: int, cand_k: torch.Tensor, sel_k: torch.Tensor, sel_v: torch.Tensor,
+              indices: torch.Tensor):
+        """
+        cand_k [1, H, N, D]: vision keys before the compression (the first n_quant already quantized);
+        sel_k, sel_v [1, H, n, D]: the tokens kept, at `indices` [H, n] of the candidates.
+        Returns sel_k, sel_v with every token that was not yet quantized replaced by its INT round trip.
+        """
+        n_prev = self.n_quant[layer_idx]
+        self._new_tokens(layer_idx, cand_k[:, :, n_prev:])
+        k_hat, v_hat = self._roundtrip(layer_idx, sel_k, sel_v)
+        already = (indices < n_prev).view(1, *indices.shape, 1)
+        self.n_quant[layer_idx] = sel_k.shape[2]
+        return torch.where(already, sel_k, k_hat), torch.where(already, sel_v, v_hat)
+
+    def finalize(self, past_key_values, sys_len: int):
+        """Quantize the vision tokens not quantized yet (the last block) in place"""
+        for layer_idx, layer in enumerate(past_key_values.layers):
+            start = sys_len + self.n_quant[layer_idx]
+            k, v = layer.keys[:, :, start:], layer.values[:, :, start:]
+            if k.shape[2] == 0:
+                continue
+            self._new_tokens(layer_idx, k)
+            k_hat, v_hat = self._roundtrip(layer_idx, k, v)
+            layer.keys = torch.cat([layer.keys[:, :, :start], k_hat], dim=2)
+            layer.values = torch.cat([layer.values[:, :, :start], v_hat], dim=2)
+            self.n_quant[layer_idx] += k.shape[2]
+
+    def stats(self, past_key_values, sys_len: int) -> dict:
+        """dynamic_cache_stats with kv_bytes counted as INT storage of the quantized tokens"""
+        stats = dynamic_cache_stats(past_key_values, sys_len)
+        layers = past_key_values.layers
+        _, H, n, D = layers[0].keys.shape
+        n_quant = self.n_quant[0]
+        fp_bytes = sum(2 * H * (l.keys.shape[2] - q) * D * l.keys.element_size()
+                       for l, q in zip(layers, self.n_quant))
+        # A head keeps its tokens in temporal order like the FP16 cache, so no positions are stored
+        q_bytes = sum(H * q * quant_token_bytes(D, self.bits, self.group_size, with_position=False)
+                      for q in self.n_quant)
+        stat_bytes = sum(t.numel() * t.element_size() for t in self.k_mean + self.k_std if t is not None)
+        stats.update(
+            kept_kv_bits=self.bits,
+            fp16_tokens=n - n_quant,
+            quant_tokens_per_head=n_quant,
+            kv_bytes=fp_bytes + q_bytes + stat_bytes,
+            kv_bytes_if_fp16=stats["kv_bytes"],
+        )
+        return stats
 
 
 def tar_share_of_past(tar_ratio: float, compress_frames: float, recent_frames: int) -> float:
