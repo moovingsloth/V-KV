@@ -19,7 +19,7 @@
 #   MODEL_PATH / BLOCK_SIZE / COMPRESS_FRAMES / MAX_FRAMES / KV_BUDGET / RUN_DIR override the defaults.
 #   OSCAR_ROTATION_DIR: the OSCAR rotations of Qwen2-VL-7B (scripts/oscar_calibrate.py on MLVU, docs/oscar_int2.md);
 #   the job stops before srun if either rotation file or the third_party/OSCAR submodule is missing
-#   (git submodule update --init third_party/OSCAR).
+#   (git submodule update --init third_party/OSCAR), or if scripts/oscar_smoke.py rejects the rotations.
 #   The default RUN_DIR names the budget: .../videomme_b46_c34_f768_oscar (frames) or .../videomme_kv6000_f768_oscar
 #   (tokens); the _oscar suffix keeps it apart from runs made before INT2 used OSCAR.
 # Resubmitting with the same settings resumes: each shard skips the questions whose rows are all in its JSONL.
@@ -81,6 +81,8 @@ mkdir -p "$RUN_DIR/logs"
 
 echo "Job $SLURM_JOB_ID on $(hostname): $MODEL_PATH block=$BLOCK_SIZE compress=$COMPRESS_FRAMES kv_budget=$KV_BUDGET -> $RUN_DIR"
 echo "OSCAR rotations: $OSCAR_ROTATION_DIR"
+# 28 layers x 128 x 128, orthogonal, OSCAR INT2 round trip + KL hook on random tensors (CPU, seconds)
+"$PYTHON_BIN" scripts/oscar_smoke.py "$OSCAR_ROTATION_DIR"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
 
 srun --ntasks="$NUM_SHARDS" --gpus-per-task=1 --kill-on-bad-exit=1 \
