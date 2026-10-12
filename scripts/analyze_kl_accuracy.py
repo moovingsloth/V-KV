@@ -1,6 +1,7 @@
 """
 Does the attention KL of an INT4 / INT2 KV cache predict wrong answers? Correlation between the per-question error
-fields of scripts/kl_accuracy_corr.py and correctness (0/1), per mode:
+fields of scripts/kl_accuracy_corr.py and correctness (0/1), per mode (int4: min-max INT4, int2_oscar: OSCAR INT2;
+each mode's kv_quantizer is copied from its records):
   - point-biserial r: Pearson correlation between correct and the error (negative = larger error, more errors)
   - Spearman rho: Pearson correlation of the ranks (average ranks for ties)
 each with n and a two-sided p-value from Student's t with n - 2 degrees of freedom (as scipy.stats.pointbiserialr /
@@ -118,6 +119,11 @@ def analyze(rows, modes=None, fields=ERROR_FIELDS):
         mrows = sorted(by_mode.get(mode, []), key=lambda r: r["question_id"])
         correct = [int(r["correct"]) for r in mrows]
         res = {"n": len(mrows), "accuracy": sum(correct) / len(correct) if correct else None}
+        quantizers = {r["kv_quantizer"] for r in mrows if "kv_quantizer" in r}
+        if len(quantizers) > 1:
+            raise ValueError(f"mode {mode} mixes records of quantizers {sorted(quantizers)}")
+        if quantizers:
+            res["kv_quantizer"] = quantizers.pop()
         if mrows and "fp16_correct" in mrows[0]:
             res["fp16_accuracy"] = sum(int(r["fp16_correct"]) for r in mrows) / len(mrows)
         for field in fields:
@@ -142,6 +148,9 @@ def main():
         "inputs": args.jsonl,
         "primary": "kl",
         "definitions": {
+            "int4": "vision tokens min-max INT4 (groups of 64, per-channel key normalization), KeptKVQuantizer",
+            "int2_oscar": "vision tokens OSCAR INT2 (key centering, per-layer rotation, per-row clip) as "
+                          "--kv_quantizer oscar",
             "kl": "mean over layers and query heads of KL(attn_fp16 || attn_quant) (nats) at the last prompt token",
             "kl_prompt": "same, averaged over all prompt tokens after the video",
             "attn_out_err": "mean relative L2 error of the attention output at the last prompt token",
