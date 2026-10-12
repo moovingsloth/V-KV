@@ -26,7 +26,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 INK = "#222222"
-BUDGETS = ("3K", "6K")
+BUDGETS = ("3K", "6K")  # the pooled table
+MEMORY_BUDGETS = ("3K", "6K", "12K")  # the no-pooling figures and duration table (12K: FP16 and INT4 only)
 # method: (color, marker, {budget: (KV MB, accuracy %, paired Δ vs FP16, McNemar p)})
 METHODS = {
     "FP16": ("#4C72B0", "o", {"3K": (246, 61.0, None, None), "6K": (474, 62.8, None, None)}),
@@ -40,12 +41,12 @@ METHODS = {
 # 110266 / 110265; INT2 + OSCAR (same tokens, fake quantization, KV = INT2 storage size; key-centered OSCAR) and
 # INT2 + OSCAR (FP16 budget): cmp_oscar_fq2_* / cmp_oscar_int2_* in the 2bit-quantization-submodule worktree
 MEMORY_SERIES = {
-    "FP16": ("#4C72B0", "o", {"3K": (246, 60.5), "6K": (474, 62.2)}),
-    "INT4": ("#DD8452", "s", {"3K": (70, 60.6), "6K": (134, 62.0)}),
+    "FP16": ("#4C72B0", "o", {"3K": (246, 60.5), "6K": (474, 62.2), "12K": (828, 62.7)}),
+    "INT4": ("#DD8452", "s", {"3K": (70, 60.6), "6K": (134, 62.0), "12K": (234, 62.4)}),
     # Memory estimated with every vision token in INT2 (see TOKEN_MATCHED); accuracy from the run that kept the
     # recent and last-block frames in FP16
     "INT2 + OSCAR": ("#8172B3", "s", {"3K": (39, 60.0), "6K": (75, 60.7)}),
-    "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5), "6K": (421, 63.2)}),
+    "INT4 (FP16 budget)": ("#DD8452", "^", {"3K": (230, 62.5), "6K": (421, 63.2), "12K": (755, 63.0)}),
     "INT2 (FP16 budget)": ("#C44E52", "^", {"3K": (216, 53.8), "6K": (394, 58.8)}),
     "INT2 + OSCAR (FP16 budget)": ("#8172B3", "^", {"3K": (216, 61.3), "6K": (394, 62.4)}),
 }
@@ -80,6 +81,11 @@ DURATION = {
         "INT2 (FP16 budget)": (394, 72.8, 55.9, 47.7, 58.8),
         "INT2 + OSCAR (FP16 budget)": (394, 73.6, 60.6, 53.0, 62.4),
     },
+    "12K": {
+        "FP16": (828, 74.7, 61.3, 52.1, 62.7),
+        "INT4": (234, 74.4, 60.8, 52.1, 62.4),
+        "INT4 (FP16 budget)": (755, 74.4, 62.0, 52.6, 63.0),
+    },
 }
 
 # (b) INT4 (FP16 budget) at 3K, the same 230 MB: the tokens beyond the InfiniPot-V core chosen by TaR + VaN over the
@@ -112,15 +118,15 @@ def figure_lines(out):
     methods given FP16's memory budget"""
     fig, ax = plt.subplots(figsize=(3.4, 2.8))
     for method, (color, marker, dashed, pts) in LINE_SERIES.items():
-        xs = [pts[b][0] for b in BUDGETS]
-        ys = [pts[b][1] for b in BUDGETS]
+        xs = [pts[b][0] for b in MEMORY_BUDGETS if b in pts]
+        ys = [pts[b][1] for b in MEMORY_BUDGETS if b in pts]
         linestyle = (0, (4, 2)) if dashed else "-"
         ax.plot(xs, ys, color=color, linewidth=1.4, linestyle=linestyle, zorder=2)
         ax.scatter(xs, ys, s=34 if marker == "D" else 40, color=color, marker=marker, edgecolors="white",
                    linewidths=1.0, zorder=3)
         ax.plot([], [], color=color, marker=marker, markersize=6, markeredgecolor="white", linestyle=linestyle,
                 linewidth=1.4, label=method)
-    ax.set_xlim(0, 500)
+    ax.set_xlim(0, 880)
     ax.set_ylim(53, 64)
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
@@ -134,10 +140,12 @@ def figure_budget(out, budget):
     """Accuracy vs KV memory at one budget, one point per method (no lines: only 3K and 6K were measured)"""
     fig, ax = plt.subplots(figsize=(3.4, 2.6))
     for method, (color, marker, pts) in MEMORY_SERIES.items():
+        if budget not in pts:
+            continue
         x, y = pts[budget]
         ax.scatter(x, y, s=62 if marker == "^" else 48, color=color, marker=marker, edgecolors="white", linewidths=1.0, zorder=3,
                    label=method)
-    ax.set_xlim(0, 270 if budget == "3K" else 520)
+    ax.set_xlim(0, {"3K": 270, "6K": 520, "12K": 880}[budget])
     ax.set_ylim(53, 64)
     ax.set_yticks(range(54, 65, 2))
     ax.set_xlabel("Memory (MB)")
@@ -281,7 +289,9 @@ def duration_table(out):
         # Best of each accuracy column (short, medium, long, avg) within the budget; ties are all bold
         best = [max(v[c] for v in rows.values()) for c in range(1, 5)]
         cell(0, y - row_h / 2, budget)
-        for g, (setting, methods) in enumerate(DURATION_GROUPS):
+        groups = [(setting, [(key, name) for key, name in methods if key in rows])
+                  for setting, methods in DURATION_GROUPS]
+        for g, (setting, methods) in enumerate([grp for grp in groups if grp[1]]):  # 12K: FP16 and INT4 only
             if g > 0:
                 rule(y, 0.4, x0=x_edges[1], color="#BBBBBB")  # light rule between the settings of a budget
             for k, (key, name) in enumerate(methods):
@@ -369,7 +379,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     out = os.path.join(args.out, "fp16_vs_int4")
     figure_lines(f"{out}_memory")
-    for budget in BUDGETS:
+    for budget in MEMORY_BUDGETS:
         figure_budget(f"{out}_memory_{budget.lower()}", budget)
     figure_extra(f"{out}_extra")
     table(out)
