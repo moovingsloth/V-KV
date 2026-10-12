@@ -37,7 +37,8 @@ def process_kv_cache(
         quantizer: quant_kv.KeptKVQuantizer storing the kept vision tokens in INT4 / INT2 (None: FP16)
         
     Returns:
-        tuple: (compressed_past_key_values, cap_list)
+        tuple: (compressed_past_key_values, kept_indices): kept_indices is a per-layer list of [heads, kept] sorted
+            indices into the vision tokens before compression, or None if nothing was compressed
     """
     
     pooling_func_list = [3, 2, 1, -1]
@@ -62,6 +63,7 @@ def process_kv_cache(
     # Get key and value states for processing
     num_layers = len(model.model.language_model.layers)
     
+    kept_indices = []
     # Process each layer
     for layer_idx in range(num_layers):
 
@@ -238,5 +240,6 @@ def process_kv_cache(
 
         past_key_values.layers[layer_idx].keys = new_k
         past_key_values.layers[layer_idx].values = new_v
+        kept_indices.append(all_indices)
 
-    return past_key_values, None
+    return past_key_values, kept_indices
