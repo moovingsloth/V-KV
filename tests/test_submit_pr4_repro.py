@@ -1,5 +1,6 @@
 """
-Tests for scripts/submit_pr4_repro.sh: sbatch is only called with BLOCK_SIZE=46 COMPRESS_FRAMES=34, and then with the
+Tests for scripts/submit_pr4_repro.sh: sbatch is only called with BLOCK_SIZE=46 COMPRESS_FRAMES=34 and without
+--block_size / --compress_frame_num arguments, and then as `sbatch [sbatch opts] <sbatch file> [eval args]` with the
 arguments forwarded verbatim.
 
     python -m pytest tests/test_submit_pr4_repro.py -v
@@ -79,14 +80,17 @@ def test_reject_reports_unset(stub, tmp_path):
 
 
 def test_passes_and_forwards_args_verbatim(stub, tmp_path):
-    args = ["--array=0", "-J", "ipv pr4 repro", "--kv_quantizer", "oscar", "--note", "two  spaces\tand tab", "", "*"]
-    proc = run(stub, tmp_path, args, BLOCK_SIZE="46", COMPRESS_FRAMES="34", MODEL="Qwen/Qwen2-VL-7B-Instruct",
-               DATASET="videomme", EXP_TAG="pr4 repro", MAX_FRAMES="768")
+    sbatch_opts = ["--array=0", "-J", "ipv pr4 repro", "--comment", "two  spaces\tand tab"]
+    eval_args = ["--kv_quantizer", "oscar", "--note", "two  spaces\tand tab", "", "*", "--"]
+    proc = run(stub, tmp_path, [*sbatch_opts, "--", *eval_args], BLOCK_SIZE="46", COMPRESS_FRAMES="34",
+               MODEL="Qwen/Qwen2-VL-7B-Instruct", DATASET="videomme", EXP_TAG="pr4 repro", MAX_FRAMES="768")
     assert proc.returncode == 0, proc.stderr
     cwd, argv = recorded(stub)
     assert Path(cwd).resolve() == ROOT
-    assert Path(argv[0]).resolve() == SBATCH_FILE
-    assert argv[1:] == args
+    n = len(sbatch_opts)
+    assert argv[:n] == sbatch_opts
+    assert Path(argv[n]).resolve() == SBATCH_FILE
+    assert argv[n + 1:] == eval_args
 
     logged = {
         "MODEL": "Qwen/Qwen2-VL-7B-Instruct", "DATASET": "videomme", "EXP_TAG": "pr4 repro", "BLOCK_SIZE": "46",
@@ -97,6 +101,38 @@ def test_passes_and_forwards_args_verbatim(stub, tmp_path):
     assert proc.stdout == ""
 
 
+def test_without_separator_all_args_are_sbatch_opts(stub, tmp_path):
+    sbatch_opts = ["--array=0", "-J", "ipv pr4 repro", "--kv_quantizer", "oscar"]
+    proc = run(stub, tmp_path, sbatch_opts, BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode == 0, proc.stderr
+    _, argv = recorded(stub)
+    assert argv[:-1] == sbatch_opts
+    assert Path(argv[-1]).resolve() == SBATCH_FILE
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["--", "--block_size", "46"], id="eval-block-size"),
+        pytest.param(["--", "--block_size=46"], id="eval-block-size-eq"),
+        pytest.param(["--", "--compress_frame_num", "34"], id="eval-compress-frame-num"),
+        pytest.param(["--", "--compress_frame_num=34"], id="eval-compress-frame-num-eq"),
+        pytest.param(["--array=0", "--", "--note", "x", "--block_size=32"], id="eval-after-other-args"),
+        pytest.param(["--block_size", "46"], id="sbatch-block-size"),
+        pytest.param(["--block_size=46"], id="sbatch-block-size-eq"),
+        pytest.param(["--compress_frame_num", "34"], id="sbatch-compress-frame-num"),
+        pytest.param(["--compress_frame_num=34", "--"], id="sbatch-compress-frame-num-eq"),
+    ],
+)
+def test_rejects_size_override_args(stub, tmp_path, args):
+    proc = run(stub, tmp_path, args, BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode != 0
+    assert recorded(stub) is None, "sbatch must not be called"
+    assert "refusing" in proc.stderr
+    assert next(a for a in args if a.startswith(("--block_size", "--compress_frame_num"))) in proc.stderr
+    assert proc.stdout == ""
+
+
 def test_passes_with_no_args(stub, tmp_path):
     proc = run(stub, tmp_path, BLOCK_SIZE="46", COMPRESS_FRAMES="34")
     assert proc.returncode == 0, proc.stderr
@@ -104,3 +140,10 @@ def test_passes_with_no_args(stub, tmp_path):
     assert [Path(a).resolve() for a in argv] == [SBATCH_FILE]
     for var in ("MODEL", "DATASET", "EXP_TAG", "MAX_FRAMES", "METHOD"):
         assert f"{var}=<unset>" in proc.stderr
+
+
+def test_passes_with_only_separator(stub, tmp_path):
+    proc = run(stub, tmp_path, ["--"], BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode == 0, proc.stderr
+    _, argv = recorded(stub)
+    assert [Path(a).resolve() for a in argv] == [SBATCH_FILE]
