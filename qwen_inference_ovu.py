@@ -19,7 +19,8 @@ import argparse
 # Import utilities
 from kvcache_utils import process_kv_cache
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, install_quant_attention, tar_share_of_past,
-                      dynamic_cache_stats)
+                      dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V, OSCAR_K_ROTATION,
+                      OSCAR_V_ROTATION)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -155,7 +156,8 @@ class OfflineVideoEval:
                  load_dumped=False, per_frame=False, verbose=False, kv_bits=16, recent_fp16_frames=None,
                  low_mem_prefill="auto", key_channel_norm=True, attn_q_chunk=1024, attn_k_tile=4096,
                  video_max_pixels=DEFAULT_MAX_PIXELS, video_total_pixels=0, kv_budget=0, compress_ratio=0.75,
-                 kept_kv_bits=16, model=None, processor=None):
+                 kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
+                 oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, model=None, processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -187,6 +189,10 @@ class OfflineVideoEval:
             compress_ratio: |C| / |M| used with kv_budget
             kept_kv_bits: 16 = FP16 (original); 4 / 2 = FP16 eviction unchanged (same tokens kept), but every kept
                 vision token is stored in INT4 / INT2, the last block too before the question (kv_bits must be 16)
+            kv_quantizer, oscar_rotation_dir, oscar_clip_k, oscar_clip_v, oscar_center_keys, fake_quant_bits: OSCAR
+                and equal-token fake quantization options of PR #7. The merge of #7 dropped them from this signature
+                (and FakeQuantEviction from quant_kv) while the body still reads them; restored here with their
+                defaults (minmax, no fake quantization) so the class can be constructed.
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
