@@ -1,7 +1,8 @@
 """
-Tests for scripts/submit_pr4_repro.sh: sbatch is only called with BLOCK_SIZE=46 COMPRESS_FRAMES=34 and without
---block_size / --compress_frame_num arguments, and then as `sbatch [sbatch opts] <sbatch file> [eval args]` with the
-arguments forwarded verbatim.
+Tests for scripts/submit_pr4_repro.sh: sbatch is only called with BLOCK_SIZE=46 COMPRESS_FRAMES=34, without
+--block_size / --compress_frame_num / --kv_budget arguments (or their argparse abbreviations among the eval args), and
+without an --export that loses or changes those variables, and then as `sbatch [sbatch opts] <sbatch file> [eval args]`
+with the arguments forwarded verbatim.
 
     python -m pytest tests/test_submit_pr4_repro.py -v
 
@@ -147,3 +148,103 @@ def test_passes_with_only_separator(stub, tmp_path):
     assert proc.returncode == 0, proc.stderr
     _, argv = recorded(stub)
     assert [Path(a).resolve() for a in argv] == [SBATCH_FILE]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["--", "--block=32"], id="eval-block-abbrev-eq"),
+        pytest.param(["--", "--block_s", "32"], id="eval-block-abbrev"),
+        pytest.param(["--", "--b", "32"], id="eval-block-shortest-abbrev"),
+        pytest.param(["--", "--compress=24"], id="eval-compress-abbrev-eq"),
+        pytest.param(["--", "--compress_frame", "24"], id="eval-compress-abbrev"),
+        pytest.param(["--", "--note", "x", "--c=24"], id="eval-compress-shortest-abbrev"),
+    ],
+)
+def test_rejects_size_override_abbreviations(stub, tmp_path, args):
+    proc = run(stub, tmp_path, args, BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode != 0
+    assert recorded(stub) is None, "sbatch must not be called"
+    assert "refusing" in proc.stderr
+    assert next(a for a in args[1:] if a.startswith(("--b", "--c"))) in proc.stderr
+    assert proc.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["--", "--kv_budget", "6000"], id="eval-exact"),
+        pytest.param(["--", "--kv_budget=6000"], id="eval-eq"),
+        pytest.param(["--", "--kv_b", "6000"], id="eval-abbrev"),
+        pytest.param(["--", "--kv=6000"], id="eval-abbrev-eq"),
+        pytest.param(["--kv_budget", "6000"], id="sbatch-exact"),
+        pytest.param(["--kv_budget=6000", "--"], id="sbatch-eq"),
+        pytest.param(["--array=0", "--kv_bud=6000"], id="sbatch-abbrev-eq"),
+        pytest.param(["--kv", "6000"], id="sbatch-abbrev"),
+    ],
+)
+def test_rejects_kv_budget(stub, tmp_path, args):
+    proc = run(stub, tmp_path, args, BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode != 0
+    assert recorded(stub) is None, "sbatch must not be called"
+    assert "refusing" in proc.stderr
+    assert next(a for a in args if a.startswith("--kv")) in proc.stderr
+    assert proc.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["--export=NONE"], id="none"),
+        pytest.param(["--export", "NONE"], id="none-separate"),
+        pytest.param(["--export=none"], id="none-lowercase"),
+        pytest.param(["--export=ALL,NONE"], id="all-and-none"),
+        pytest.param(["--export=NIL"], id="nil"),
+        pytest.param(["--export="], id="empty"),
+        pytest.param(["--export=BLOCK_SIZE=46,COMPRESS_FRAMES=34"], id="no-all"),
+        pytest.param(["--export", "MODEL,BLOCK_SIZE,COMPRESS_FRAMES"], id="no-all-separate"),
+        pytest.param(["--export=ALL,BLOCK_SIZE=32"], id="block-size-changed"),
+        pytest.param(["--export", "ALL,COMPRESS_FRAMES=24"], id="compress-frames-changed-separate"),
+        pytest.param(["--export=ALL,BLOCK_SIZE=46,COMPRESS_FRAMES="], id="compress-frames-emptied"),
+        pytest.param(["--export=ALL", "--export=ALL,BLOCK_SIZE=32"], id="second-export"),
+        pytest.param(["--array=0", "--export"], id="missing-value"),
+    ],
+)
+def test_rejects_bad_export(stub, tmp_path, args):
+    proc = run(stub, tmp_path, [*args, "--", "--note", "x"], BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode != 0
+    assert recorded(stub) is None, "sbatch must not be called"
+    assert "refusing" in proc.stderr and "--export" in proc.stderr
+    assert proc.stdout == ""
+
+
+@pytest.mark.parametrize(
+    "sbatch_opts",
+    [
+        pytest.param(["--export=ALL"], id="all"),
+        pytest.param(["--export", "ALL"], id="all-separate"),
+        pytest.param(["--export=ALL,BLOCK_SIZE=46,COMPRESS_FRAMES=34,EXTRA=1"], id="all-with-matching-values"),
+        pytest.param(["--export", "MODEL=x,ALL,BLOCK_SIZE"], id="all-not-first"),
+    ],
+)
+def test_passes_with_good_export(stub, tmp_path, sbatch_opts):
+    proc = run(stub, tmp_path, [*sbatch_opts, "--", "--note", "x"], BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode == 0, proc.stderr
+    _, argv = recorded(stub)
+    n = len(sbatch_opts)
+    assert argv[:n] == sbatch_opts
+    assert Path(argv[n]).resolve() == SBATCH_FILE
+    assert argv[n + 1:] == ["--note", "x"]
+
+
+def test_passes_with_unrelated_flags_and_separators(stub, tmp_path):
+    # Not abbreviations of --block_size / --compress_frame_num / --kv_budget, and a bare '--' among the eval args.
+    sbatch_opts = ["--begin=now", "--comment", "x", "--bell", "--b", "--c=1"]
+    eval_args = ["--", "--blocks=8", "--compression", "--kv_quantizer", "oscar", "--budget=1", "--=x", "-b", "--"]
+    proc = run(stub, tmp_path, [*sbatch_opts, "--", *eval_args], BLOCK_SIZE="46", COMPRESS_FRAMES="34")
+    assert proc.returncode == 0, proc.stderr
+    _, argv = recorded(stub)
+    n = len(sbatch_opts)
+    assert argv[:n] == sbatch_opts
+    assert Path(argv[n]).resolve() == SBATCH_FILE
+    assert argv[n + 1:] == eval_args
