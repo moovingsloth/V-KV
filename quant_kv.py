@@ -101,11 +101,12 @@ def dequantize_groups(packed, scale, zero, bits: int, dtype, group_size: int = G
     return x.reshape(*codes.shape).to(dtype)
 
 
-def quant_token_bytes(head_dim: int, bits: int, group_size: int = GROUP_SIZE, with_position: bool = True) -> int:
+def quant_token_bytes(head_dim: int, bits: int, group_size: int = GROUP_SIZE, stat_dtype=STAT_DTYPE,
+                      with_position: bool = True) -> int:
     """Bytes one quantized token takes in one KV head: K and V codes, scales and zero points, and its position"""
     num_groups = head_dim // group_size
     codes = head_dim * bits // 8
-    stats = num_groups * 2 * torch.finfo(STAT_DTYPE).bits // 8
+    stats = num_groups * 2 * torch.finfo(stat_dtype).bits // 8
     return 2 * (codes + stats) + (torch.iinfo(POS_DTYPE).bits // 8 if with_position else 0)
 
 
@@ -311,15 +312,10 @@ class QuantKVLayer:
         Per-channel key mean (and std, "minmax" with key_channel_norm), fixed from the first tokens this layer
         quantizes
         """
-        kf = k.float()
-        mean = kf.mean(dim=2, keepdim=True)
         if not self.cache.key_channel_norm:  # "oscar" key centering
-            self.k_mean = mean.to(STAT_DTYPE)
+            self.k_mean = k.float().mean(dim=2, keepdim=True).to(STAT_DTYPE)
             return
-        std = kf.std(dim=2, keepdim=True)
-        # A channel that barely varied so far must not blow up later tokens
-        std = torch.maximum(std, 0.1 * std.median(dim=-1, keepdim=True).values).clamp_min(1e-4)
-        self.k_mean, self.k_std = mean.to(STAT_DTYPE), std.to(STAT_DTYPE)
+        self.k_mean, self.k_std = key_channel_stats(k)
 
     def roundtrip(self, k, v):
         """quantize -> dequantize without storing (FakeQuantEviction); k, v [1, H, n, D] -> same shape and dtype"""
@@ -380,8 +376,8 @@ class QuantKVLayer:
         old_pos = torch.arange(self.seen - n_vis, self.seen - n_vis + n_old, device=device, dtype=POS_DTYPE)
         old_pos = old_pos.view(1, 1, -1).expand(1, H, -1)
 
-        if cache.key_channel_norm and self.k_mean is None:
-            self.k_mean, self.k_std = key_channel_stats(old_k)
+        if cache.needs_key_stats and self.k_mean is None:
+            self._fix_key_stats(old_k)
 
         # Tokens per head that fit next to the FP16 part and the key statistics
         stat_bytes = sum(t.numel() * t.element_size() for t in (self.k_mean, self.k_std) if t is not None)
@@ -660,6 +656,62 @@ class KeptKVQuantizer:
             kv_bytes_if_fp16=stats["kv_bytes"],
         )
         return stats
+
+
+class FakeQuantEviction:
+    """
+    Equal-token control for the FP16 eviction path (kv_bits 16, kvcache_utils.process_kv_cache unchanged).
+
+    After every compression, each kept vision token older than the last `recent_frames` frames is replaced by its
+    quantize -> dequantize image (with `codec`'s quantizer), once: tokens already replaced are only kept or dropped
+    by later compressions. System tokens, the recent frames and everything appended after the last compression
+    (the last block, question, generated tokens) stay FP16, as in the INT path. Storage stays FP16 (a simulation);
+    stats() also reports the bytes the same tokens would take in the quantized format.
+    """
+
+    def __init__(self, codec: QuantizedKVCache, recent_frames: int):
+        self.codec = codec
+        self.recent_frames = recent_frames
+        self.done = [None] * len(codec.layers)  # bool [H, n_vis]: vision token already quantized
+
+    def apply(self, past_key_values, kept_indices, n_vis_before: int, token_per_frame: int):
+        """
+        kept_indices: per layer [H, keep] sorted indices into the n_vis_before vision tokens that were in the cache
+        before the compression (what process_kv_cache returns)
+        """
+        sys_len = self.codec.sys_len
+        old_end = n_vis_before - self.recent_frames * token_per_frame
+        for l, (layer, idx) in enumerate(zip(past_key_values.layers, kept_indices)):
+            H = idx.shape[0]
+            prev = torch.zeros(H, n_vis_before, dtype=torch.bool, device=idx.device)
+            if self.done[l] is not None:
+                prev[:, :self.done[l].shape[1]] = self.done[l]
+            done = prev.gather(1, idx)
+            todo = (idx < old_end) & ~done
+            if todo.any():
+                k, v = layer.keys[:, :, sys_len:], layer.values[:, :, sys_len:]
+                kq, vq = self.codec.layers[l].roundtrip(k, v)
+                sel = todo.view(1, H, -1, 1)
+                layer.keys = torch.cat([layer.keys[:, :, :sys_len], torch.where(sel, kq, k)], dim=2)
+                layer.values = torch.cat([layer.values[:, :, :sys_len], torch.where(sel, vq, v)], dim=2)
+                del k, v, kq, vq
+            self.done[l] = done | todo
+
+    def stats(self, past_key_values) -> dict:
+        codec = self.codec
+        n_quant = [0 if d is None else int(d.sum()) for d in self.done]  # summed over heads
+        quant_bytes = sum(n_quant) * codec.quant_token_bytes
+        fp_bytes = sum((l.keys.shape[1] * l.keys.shape[2] - n) * 2 * l.keys.shape[3] * l.keys.element_size()
+                       for l, n in zip(past_key_values.layers, n_quant))
+        stat_bytes = sum(t.numel() * t.element_size() for layer in codec.layers
+                         for t in (layer.k_mean, layer.k_std) if t is not None)
+        H = past_key_values.layers[0].keys.shape[1]
+        return {
+            "fake_quant_bits": codec.bits,
+            "kv_quantizer": codec.quantizer,
+            "quant_tokens_per_head": n_quant[0] / H,
+            "kv_bytes_if_quantized": quant_bytes + fp_bytes + stat_bytes,
+        }
 
 
 def tar_share_of_past(tar_ratio: float, compress_frames: float, recent_frames: int) -> float:

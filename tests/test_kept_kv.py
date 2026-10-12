@@ -176,6 +176,10 @@ class TestKeptKVEndToEnd(unittest.TestCase):
             self._evaluator(kept_kv_bits=3)
         with self.assertRaises(ValueError):
             self._evaluator(kept_kv_bits=4, kv_bits=4)
+        with self.assertRaises(ValueError):
+            self._evaluator(kept_kv_bits=4, fake_quant_bits=4)
+        with self.assertRaises(NotImplementedError):
+            self._evaluator(kept_kv_bits=4, kv_quantizer="oscar", oscar_rotation_dir="unused")
         self._evaluator(kept_kv_bits=4, adaptive_pooling=True)  # pooling works: the FP16 selection is unchanged
 
 
