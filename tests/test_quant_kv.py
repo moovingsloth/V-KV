@@ -246,6 +246,119 @@ class TestSelection(unittest.TestCase):
             self.assertTrue(torch.equal(layer.pos[0, h], expected))
 
 
+class TestCoverage(unittest.TestCase):
+    """infinipot-v-coverage(-rand): the InfiniPot-V core plus extras that fill the least covered cells first"""
+    T, sys_len, H, D, R = 6, 3, 2, 64, 2
+    grid = (2, 3)
+
+    def _setup(self, n_frames=12, time_bin=2, space_block=1, seed=11):
+        T, sys_len, H, D, R = self.T, self.sys_len, self.H, self.D, self.R
+        g = torch.Generator().manual_seed(seed)
+        n = sys_len + n_frames * T
+        keys = torch.randn(1, H, n, D, generator=g)
+        values = torch.randn(1, H, n, D, generator=g) * torch.rand(1, H, n, 1, generator=g)
+        cache = QuantizedKVCache(1, H, D, 4, sys_len=sys_len, use_flash=False, fp_elem_bytes=4, seed=3,
+                                 coverage_time_bin=time_bin, coverage_space_block=space_block)
+        cache.frame_grid = self.grid
+        cache.update(keys, values, 0)
+        n_old = (n_frames - R) * T
+        args = (keys[:, :, sys_len:sys_len + n_old], values[:, :, sys_len:sys_len + n_old],
+                torch.arange(sys_len, sys_len + n_old, dtype=torch.int32).view(1, 1, -1).expand(1, H, -1),
+                keys[:, :, sys_len + n_old:], R, T)
+        return cache, cache.layers[0], args
+
+    def _cells(self, layer, args):
+        return layer._cells(args[2], self.T)
+
+    def test_cells(self):
+        cache, layer, args = self._setup(time_bin=2, space_block=2)
+        cell, n_cells = self._cells(layer, args)
+        # 10 past frames -> 5 time bins; 2 x 3 grid in 2 x 2 squares -> 1 x 2 cells per bin
+        self.assertEqual(n_cells, 5 * 2)
+        pos = args[2][0, 0].long() - self.sys_len
+        frame, patch = pos // self.T, pos % self.T
+        expected = (frame // 2) * 2 + (patch % 3) // 2
+        self.assertTrue(torch.equal(cell[0, 0], expected))
+
+    def test_empty_cells_first_best_score_within_cell(self):
+        cache, layer, args = self._setup()
+        layer.core_keep = 12
+        cell, n_cells = self._cells(layer, args)
+        score = layer._infinipot_score(12, 0.25, *args)
+        core = layer._select(12, "infinipot-v", 0.25, *args)
+        for h in range(self.H):
+            core_cells = set(cell[0, h, core[0, h]].tolist())
+            empty = [c for c in range(n_cells) if c not in core_cells]
+            keep = 12 + len(empty)
+            sel = layer._select(keep, "infinipot-v-coverage", 0.25, *args)[0, h]
+            self.assertEqual(len(set(sel.tolist())), keep)
+            self.assertTrue(set(core[0, h].tolist()) <= set(sel.tolist()))
+            self.assertEqual(set(cell[0, h, sel].tolist()), set(range(n_cells)))
+            # The extra in each empty cell is that cell's best-scoring candidate
+            for c in empty:
+                in_cell = (cell[0, h] == c).nonzero().flatten()
+                best = in_cell[score[0, h, in_cell].argmax()].item()
+                self.assertIn(best, sel.tolist())
+
+    def test_water_filling(self):
+        """A cell holds at most one token more than any cell that still has unkept candidates (beyond its core)"""
+        for method in ("infinipot-v-coverage", "infinipot-v-coverage-rand"):
+            cache, layer, args = self._setup(n_frames=20)
+            layer.core_keep = 20
+            cell, n_cells = self._cells(layer, args)
+            core = layer._select(20, "infinipot-v", 0.25, *args)
+            for keep in (30, 47, 80):
+                sel = layer._select(keep, method, 0.25, *args)
+                for h in range(self.H):
+                    self.assertTrue(set(core[0, h].tolist()) <= set(sel[0, h].tolist()))
+                    n = torch.bincount(cell[0, h], minlength=n_cells)
+                    k = torch.bincount(cell[0, h, sel[0, h]], minlength=n_cells)
+                    c = torch.bincount(cell[0, h, core[0, h]], minlength=n_cells)
+                    open_cells = k < n
+                    if open_cells.any():
+                        floor = k[open_cells].min()
+                        filled = k > c  # cells that received extras
+                        self.assertTrue((k[filled] <= floor + 1).all(), f"{method} keep {keep} head {h}")
+
+    def test_coverage_rand_reproducible_and_differs_from_scored(self):
+        picks = []
+        for _ in range(2):
+            cache, layer, args = self._setup()
+            layer.core_keep = 12
+            picks.append(layer._select(30, "infinipot-v-coverage-rand", 0.25, *args))
+        self.assertTrue(torch.equal(picks[0], picks[1]))
+        scored = layer._select(30, "infinipot-v-coverage", 0.25, *args)
+        self.assertFalse(torch.equal(picks[0].sort(dim=2).values, scored.sort(dim=2).values))
+
+    def test_needs_frame_grid(self):
+        cache, layer, args = self._setup()
+        cache.frame_grid = None
+        layer.core_keep = 12
+        with self.assertRaisesRegex(ValueError, "frame_grid"):
+            layer._select(30, "infinipot-v-coverage", 0.25, *args)
+
+    def test_core_mask_and_positions(self):
+        for method in ("infinipot-v", "infinipot-v-coverage"):
+            cache = QuantizedKVCache(2, 2, 64, 4, sys_len=2, use_flash=False, fp_elem_bytes=4, track_core=True)
+            cache.frame_grid = (2, 2)
+            _fill(cache, 2 + 40 * 4)
+            cache.compress((2 + 10 * 4) * cache.fp16_token_bytes, 4, 2, method, 0.25)
+            dump = cache.positions()
+            layer = cache.layers[0]
+            self.assertEqual(dump["fp_len"], 2 + 2 * 4)
+            self.assertEqual(dump["seen"], 2 + 40 * 4)
+            self.assertEqual(tuple(dump["pos"][0].shape), (2, layer.num_quant()))
+            self.assertGreater(layer.num_quant(), layer.core_keep)
+            # The core is what FP16 eviction keeps in the same bytes: 8 past frames, less the key channel
+            # statistics (half an FP16 token)
+            self.assertEqual(layer.core_keep, 8 * 4 - 1)
+            counts = dump["core_mask"][0].sum(dim=1)
+            if method == "infinipot-v-coverage":
+                self.assertTrue((counts == layer.core_keep).all())
+            else:  # infinipot-v at the larger INT4 budget keeps most of its own core
+                self.assertTrue((counts > layer.core_keep // 2).all())
+
+
 class TestCacheLifecycle(unittest.TestCase):
     def test_order_budget_and_no_requantization(self):
         T, R, sys_len = 4, 2, 3
@@ -458,6 +571,42 @@ class TestEndToEnd(unittest.TestCase):
                 ev._block_wise_prefill_quant(inputs, inputs["input_ids"], sys_len, T, frames)
         finally:
             QuantizedKVCache.compress = original
+
+    def test_coverage_prefill_dump_and_analysis(self):
+        import tempfile
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        import kv_coverage
+        inputs, sys_len, T, frames = tiny_inputs(frames=64)
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as out:
+            stats = {}
+            for method in ("infinipot-v", "infinipot-v-coverage"):
+                ev = self._evaluator(4, compression_method=method, dump_positions=1, coverage_time_bin=4,
+                                     coverage_space_block=1)
+                ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
+                    eos_token_id=0, decode=lambda ids, **kw: "A"))
+                ev.MAX_GEN_TOKENS = 2
+                ev.block_process(inputs)
+                self.assertTrue(ev.last_stats["kv_budget_ok"])
+                result = {"video_name": "vid", "duration": "long", "frame_count": frames}
+                ev._dump_positions(os.path.join(out, method), "vid", result)
+                ev._dump_positions(os.path.join(out, method), "other", result)  # limit: 1 video
+                files = os.listdir(os.path.join(out, method, "positions"))
+                self.assertEqual(files, ["vid.pt"])
+                dump = torch.load(os.path.join(out, method, "positions", "vid.pt"), weights_only=False)
+                self.assertEqual(dump["frame_grid"], (2, 3))
+                stats[method] = kv_coverage.video_stats(dump, [(1, 1), (4, 1)])
+                for k, v in stats[method].items():
+                    if k.startswith(("cov", "core", "union", "frames")):
+                        self.assertTrue(0 <= v <= 1, k)
+                self.assertLessEqual(stats[method]["core 1x1"], stats[method]["cov 1x1"])
+            # 1x1 cells are single tokens: coverage there is just the token count, the same for both
+            self.assertAlmostEqual(stats["infinipot-v-coverage"]["cov 1x1"], stats["infinipot-v"]["cov 1x1"])
+            # Spending the extras on empty cells covers more of the past than ranking them by score
+            self.assertGreater(stats["infinipot-v-coverage"]["cov 4x1"], stats["infinipot-v"]["cov 4x1"])
+
+    def test_coverage_needs_quantized_cache(self):
+        with self.assertRaises(NotImplementedError):
+            self._evaluator(16, compression_method="infinipot-v-coverage")
 
     def test_attention_wrapper_passes_through(self):
         install_quant_attention()
