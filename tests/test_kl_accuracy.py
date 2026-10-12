@@ -184,8 +184,7 @@ class ResumeTest(unittest.TestCase):
         self.assertNotEqual(_config("--kv_budget", "6000"), self.config)
         self.assertNotEqual(_config("--modes", "int4"), self.config)
         self.assertIsNone(_config("--modes", "int4")["oscar"])
-        for extra in (("--oscar_clip_k", "0.9"), ("--oscar_clip_v", "0"), ("--no_oscar_center_keys",),
-                      ("--oscar_rotation_dir", "/r/other")):
+        for extra in (("--oscar_clip_k", "0.9"), ("--oscar_clip_v", "0.9"), ("--oscar_rotation_dir", "/r/other")):
             self.assertNotEqual(_config(*extra), self.config)
         with self.assertRaises(SystemExit):  # plain min-max INT2 is not a mode
             _config("--modes", "int2")
@@ -201,14 +200,30 @@ class ResumeTest(unittest.TestCase):
         open(os.path.join(self.tmp.name, "v_rotation_sst_r_h_pbr.pt"), "w").close()
         check_oscar_args(ap, ap.parse_args(["--model_path", "/m", "--oscar_rotation_dir", self.tmp.name]))
 
+    def test_int2_oscar_is_centered_and_clipped(self):
+        """int2_oscar refuses uncentered keys and clip ratios outside (0, 1) before the model loads"""
+        for name in ("k_rotation_qqt_r_h_pbr.pt", "v_rotation_sst_r_h_pbr.pt"):
+            open(os.path.join(self.tmp.name, name), "w").close()
+        ap = build_parser()
+        base = ["--model_path", "/m", "--oscar_rotation_dir", self.tmp.name]
+        for modes in (["int2_oscar"], ["int4", "int2_oscar"]):
+            for extra in (["--no_oscar_center_keys"], ["--oscar_clip_k", "0"], ["--oscar_clip_v", "0"],
+                          ["--oscar_clip_k", "-0.5"], ["--oscar_clip_v", "-1"], ["--oscar_clip_k", "1"],
+                          ["--oscar_clip_v", "1.5"], ["--oscar_clip_k", "nan"]):
+                with self.subTest(modes=modes, extra=extra), self.assertRaises(SystemExit):
+                    check_oscar_args(ap, ap.parse_args([*base, "--modes", *modes, *extra]))
+        check_oscar_args(ap, ap.parse_args([*base, "--oscar_clip_k", "0.9", "--oscar_clip_v", "0.5"]))
+        # int4 alone does not use the OSCAR options
+        check_oscar_args(ap, ap.parse_args(["--model_path", "/m", "--modes", "int4", "--no_oscar_center_keys",
+                                            "--oscar_clip_k", "0"]))
+
     def test_sidecar_written_then_mismatch_refused(self):
         check_config(self.sidecar, self.jsonl, self.config)
         with open(self.sidecar) as f:
             self.assertEqual(json.load(f), self.config)
         check_config(self.sidecar, self.jsonl, self.config)  # same settings: resume
         for extra, key in ((("--kv_budget", "6000"), "kv_budget"), (("--modes", "int4"), "modes"),
-                           (("--block_size", "32"), "block_size"), (("--oscar_clip_k", "0.9"), "oscar"),
-                           (("--no_oscar_center_keys",), "center_keys")):
+                           (("--block_size", "32"), "block_size"), (("--oscar_clip_k", "0.9"), "oscar")):
             with self.assertRaises(SystemExit) as cm:
                 check_config(self.sidecar, self.jsonl, _config(*extra))
             self.assertIn(key, str(cm.exception))

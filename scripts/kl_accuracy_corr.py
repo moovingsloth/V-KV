@@ -12,9 +12,10 @@ same cache. Then, per question and mode:
     final cache,
   - int2_oscar: the same vision tokens through OSCAR INT2 instead (docs/oscar_int2.md): QuantKVLayer.roundtrip of
     the cache qwen_inference_ovu.py builds for --kv_bits 2 --kv_quantizer oscar, i.e. per-channel key mean
-    subtracted (--no_oscar_center_keys: off), per-layer rotation from --oscar_rotation_dir, per-row clip
-    (--oscar_clip_k / --oscar_clip_v), one min-max group per row with fp32 scale / zero point. INT2 is only run
-    with OSCAR: plain min-max INT2 is not a mode.
+    subtracted, per-layer rotation from --oscar_rotation_dir, per-row clip (--oscar_clip_k / --oscar_clip_v, in
+    (0, 1)), one min-max group per row with fp32 scale / zero point. int2_oscar is always centered and clipped
+    (--no_oscar_center_keys and clip ratios outside (0, 1) are rejected). INT2 is only run with OSCAR: plain
+    min-max INT2 is not a mode.
 System and question tokens stay FP16. Same tokens as FP16, only their precision differs, so the attention
 distributions are over the same keys and their KL is defined. Key statistics come from all vision tokens of the
 cache (a fresh quantizer per question, as KeptKVQuantizer.finalize).
@@ -249,9 +250,17 @@ def uses_oscar(modes):
 
 
 def check_oscar_args(ap, args):
-    """An OSCAR mode needs both rotation files; checked before the model loads"""
+    """
+    An OSCAR mode is centered + clipped OSCAR (docs/oscar_int2.md) and needs both rotation files; checked before the
+    model loads
+    """
     if not uses_oscar(args.modes):
         return
+    if args.no_oscar_center_keys:
+        ap.error("int2_oscar always centers the keys; drop --no_oscar_center_keys")
+    for flag, ratio in (("--oscar_clip_k", args.oscar_clip_k), ("--oscar_clip_v", args.oscar_clip_v)):
+        if not 0.0 < ratio < 1.0:  # <= 0 turns clipping off, >= 1 clips at the row max (no-op); NaN fails too
+            ap.error(f"int2_oscar always clips; {flag} must be in (0, 1), got {ratio}")
     if not args.oscar_rotation_dir:
         ap.error("int2_oscar needs --oscar_rotation_dir")
     missing = [name for name in (OSCAR_K_ROTATION, OSCAR_V_ROTATION)
@@ -335,10 +344,12 @@ def build_parser():
     ap.add_argument("--oscar_rotation_dir", default=None,
                     help=f"Directory with {OSCAR_K_ROTATION} / {OSCAR_V_ROTATION} (scripts/oscar_calibrate.py); "
                          "required by int2_oscar")
-    ap.add_argument("--oscar_clip_k", type=float, default=OSCAR_CLIP_K, help="OSCAR key clip ratio (0: off)")
-    ap.add_argument("--oscar_clip_v", type=float, default=OSCAR_CLIP_V, help="OSCAR value clip ratio (0: off)")
+    ap.add_argument("--oscar_clip_k", type=float, default=OSCAR_CLIP_K,
+                    help="OSCAR key clip ratio, in (0, 1) with int2_oscar")
+    ap.add_argument("--oscar_clip_v", type=float, default=OSCAR_CLIP_V,
+                    help="OSCAR value clip ratio, in (0, 1) with int2_oscar")
     ap.add_argument("--no_oscar_center_keys", action="store_true",
-                    help="OSCAR as published: do not subtract the per-channel key mean")
+                    help="OSCAR as published: do not subtract the per-channel key mean (rejected with int2_oscar)")
     ap.add_argument("--limit", type=int, default=0, help="Only the first N questions of the shard (smoke test)")
     ap.add_argument("--num_shards", type=int, default=1)
     ap.add_argument("--shard_index", type=int, default=0)
