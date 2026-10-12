@@ -43,8 +43,8 @@ DURATIONS = ("short", "medium", "long", None)  # None: all questions
 DURATION_NAMES = {"short": "Short", "medium": "Medium", "long": "Long", None: "Avg."}
 FULL_KV = f"{ENV}/paper_fullkv"
 FULL_KV_LABEL = "Full KV (50K)"
-# Row names in the table: InfiniPot-V spelled out as its two scores
-TABLE_NAMES = {"FP16, InfiniPot-V": "FP16, InfiniPot-V (TaR + VaN)", "INT4, InfiniPot-V": "INT4, InfiniPot-V (TaR + VaN)"}  # up to 384 frames x 130 tokens = 49,920 vision tokens
+# Row names in the table, if they differ from the figure labels
+TABLE_NAMES = {}
 # (label, group, color, marker, filled, {budget: run dir, a list of run dirs of which the most accurate is shown, or
 #  a Prefer of run dirs of which the first finished one is shown})
 class Prefer(tuple):
@@ -54,10 +54,10 @@ class Prefer(tuple):
 COVERAGE_RUNS = (f"{HERE}/cmp_int4_coverage_3kf", f"{HERE}/cmp_int4_covrand_3kf")
 ROWS = [
     # With and without adaptive pooling; pooling (the paper setting) is the more accurate at both budgets
-    ("FP16, InfiniPot-V", "FP16", FP16_COLOR, "o", True,
+    ("FP16, CTR + OQM", "FP16", FP16_COLOR, "o", True,
      {"3K": [f"{ENV}/paper_ipv_3k_frames", f"{REPRO}/cmp_fp16_nopool_3kf"],
       "6K": [f"{ENV}/paper_ipv_6k_frames", f"{REPRO}/cmp_fp16_nopool_6kf"]}),
-    ("INT4, InfiniPot-V", "INT4", INT4_COLOR, "^", True,
+    ("INT4, CTR + OQM", "INT4", INT4_COLOR, "^", True,
      {"3K": Prefer([f"{HERE}/cmp_int4_coverage_3kf", f"{REPRO}/cmp_int4_3kf"]),
       "6K": Prefer([f"{HERE}/cmp_int4_coverage_6kf", f"{REPRO}/cmp_int4_6kf"])}),
     ("INT4, random", "INT4", INT4_COLOR, "^", False,
@@ -171,14 +171,14 @@ def figure(out, data, full):
                 ax.set_ylabel(f"{b}-token budget\nAccuracy (%)" if len(BUDGETS) > 1 else "Accuracy (%)",
                               fontsize=8.5)
             style(ax)
-    handles = [Patch(facecolor=FP16_COLOR, edgecolor=FP16_COLOR, label="FP16, InfiniPot-V"),
-               Patch(facecolor=INT4_COLOR, edgecolor=INT4_COLOR, label="INT4, InfiniPot-V"),
+    handles = [Patch(facecolor=FP16_COLOR, edgecolor=FP16_COLOR, label="FP16, CTR + OQM"),
+               Patch(facecolor=INT4_COLOR, edgecolor=INT4_COLOR, label="INT4, CTR + OQM"),
                Patch(facecolor="white", edgecolor=INT4_COLOR, hatch="////", label="INT4, random"),
                Line2D([], [], color=MUTED, linewidth=0.8, linestyle=(0, (3, 2)), label=FULL_KV_LABEL)]
     fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False,
                bbox_to_anchor=(0.5, -0.05 if len(BUDGETS) > 1 else -0.13),
                handletextpad=0.4, columnspacing=1.4)
-    fig.suptitle("INT4 KV extra-token selection (Video-MME, Qwen2-VL-7B)", fontsize=10, color=INK,
+    fig.suptitle("Selection of additional INT4 tokens: CTR + OQM vs. random (Video-MME, Qwen2-VL-7B)", fontsize=10, color=INK,
                  y=1.04 if len(BUDGETS) > 1 else 1.06)
     for ext in ("png", "pdf"):
         fig.savefig(f"{out}.{ext}", dpi=300, bbox_inches="tight")

@@ -47,15 +47,15 @@ def main():
     fig, axes = plt.subplots(1, 4, figsize=(19, 4.1))
     summary = {}
     for ax, (title, ylabel, keys) in zip(axes, PANELS):
-        for mode, label, color in modes:
-            for key, ls in zip(keys, ("-", "--")):
+        # (a) has keys (solid, circles) and values (dashed, squares): one legend entry per line, keys in the left
+        # column and values in the right, so every entry names both the method and K / V
+        for key, ls in zip(keys, ("-", "--")):
+            for mode, label, color in modes:
                 layers, m = per_layer(rows, f"{key}_{mode}")
+                kv = {"relmse_k": ", keys", "relmse_v": ", values"}.get(key, "")
                 ax.plot(layers, m, color=color, lw=1.5, ls=ls, marker="o" if ls == "-" else "s", ms=MS,
-                        label=label if ls == "-" else None)
+                        label=label + kv)
                 summary[f"{key}_{mode}"] = float(m.mean())
-        if len(keys) == 2:  # (a): line style tells keys from values
-            ax.plot([], [], color="0.3", lw=1.5, ls="-", marker="o", ms=MS, label="keys")
-            ax.plot([], [], color="0.3", lw=1.5, ls="--", marker="s", ms=MS, label="values")
         ax.set_yscale("log")
         ax.yaxis.set_major_locator(matplotlib.ticker.LogLocator(subs=(1.0, 2.0, 5.0)))  # 1-2-5 ticks: panels can span < 1 decade
         ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda y, _: f"{y:g}"))
