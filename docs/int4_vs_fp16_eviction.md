@@ -141,6 +141,44 @@ pooling: INT4 3K +0.1 / 6K −0.2; INT2 + OSCAR 3K −0.5 (p = 0.44) / 6K −1.4
 ![Accuracy vs KV memory, 3K](figures/fp16_vs_int4_memory_3k.png)
 ![Accuracy vs KV memory, 6K](figures/fp16_vs_int4_memory_6k.png)
 ![Accuracy vs KV memory, 12K](figures/fp16_vs_int4_memory_12k.png)
+
+Efficiency figure (`fp16_vs_int4_efficiency`): the same runs in one chart, quantized methods on the x axis, FP16 = 1 as the red dashed baseline, one bar per
+metric relative to FP16 (the mean
+of the 3K and 6K ratios; ↓ / ↑ = lower / higher is better); every INT run here has FP16's memory budget. Per budget
+the ratios agree within 0.06 except decode (INT4 2.31 / 2.79, INT2 4.01 / 3.44, INT2 + OSCAR 2.89 / 3.53 at 3K / 6K).
+Compression ratio = FP16 size of the cached tokens (57344 B per token over all layers, K and V) / actual KV bytes,
+with the recent FP16 frames, the system tokens and the quantization metadata counted: INT4 2.63 / 2.33, INT2 and
+INT2 + OSCAR 4.16 / 3.46 (3K / 6K; nominal 3.5× and 6.1× per quantized token).
+Mean prefill time (vision encoder, block prefill and compressions) or decode time (the whole
+answer) per question. INT4 and INT2 + OSCAR with FP16's tokens are left out: their quantization is simulated on an FP16 cache, so their
+latency is FP16 latency, not that of INT storage. The FP16-budget runs store INT4 / INT2 and dequantize tile by tile in PyTorch without a fused kernel,
+which makes decode 2.2–4× slower than FP16 (3K: FP16 74 ms, INT4 171, INT2 + OSCAR 214, INT2 297; 6K: 78, 218, 275,
+268) and prefill 3–6 s longer. Throughput is questions per minute on one RTX 3090
+(total inference time, video loading excluded; answers are one option letter, so tokens per second would say nothing):
+FP16 3.85 / 4.11 (3K / 6K), INT4 3.13 / 3.28, INT2 2.92 / 2.98, INT2 + OSCAR 2.86 / 2.92. Peak GPU memory
+(max over questions) is nearly the same for all (3K 18.9 vs 18.7 GiB, 6K 20.4 vs 20.1):
+15.45 GiB are weights, and the peak comes while the first block is prefilled, before any compression, at the same
+FP16 block budget for every method. The INT runs also upload the video pixels block by block (low-memory prefill)
+while FP16 holds them on the GPU, which accounts for part of the 0.2 GiB.
+
+![Efficiency: prefill, decode, throughput, peak GPU memory](figures/fp16_vs_int4_efficiency.png)
+
+Projected efficiency with a fused dequantize-attention kernel (`fp16_vs_int4_efficiency_projected`, table
+`fp16_vs_int4_efficiency_projected_table`; an estimate from a naive model in `project_fused`, not a measurement):
+- Decode is memory bound. Per step it reads the weights (16.6 GB) and the KV cache; a fused kernel reads the INT KV
+  directly, so only the KV share (2–3 % of the bytes) changes, by the INT / FP16 KV bytes with +25 % for in-kernel
+  dequantization. Decode returns to 1.00× FP16 (measured 2.6–3.7×, which is the unfused tile-by-tile dequantization).
+- Prefill keeps the cost of attending to 2.5–3.7× more tokens: the LLM share of FP16 prefill is scaled by its FLOPs
+  (14 GFLOP per token for the linear layers, 4 · 3584 · 28 FLOP per token and attended token; the vision encoder,
+  5.4 GFLOP per token, is unchanged), plus the quantization cost measured by the simulated same-token runs
+  (+0.5–2.1 s). Prefill stays at 1.20–1.38× and throughput at 0.73–0.83×: at the FP16 memory budget the slowdown
+  comes from the extra tokens, not from dequantization.
+- Compression ratio and peak GPU memory are set by the format and the budget and stay as measured.
+With FP16's tokens instead (INT4 at 0.28× the KV), the same model gives decode 0.98–0.99× and prefill 1.03–1.09×
+(the simulated runs' quantization cost).
+
+![Projected efficiency with a fused INT kernel](figures/fp16_vs_int4_efficiency_projected.png)
+![Measured vs projected efficiency](figures/fp16_vs_int4_efficiency_projected_table.png)
 ![INT4 (FP16 budget) at 3K: InfiniPot-V vs random extra tokens](figures/fp16_vs_int4_extra.png)
 ![FP16 vs INT4: table](figures/fp16_vs_int4_table.png)
 
