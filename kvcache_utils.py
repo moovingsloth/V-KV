@@ -14,7 +14,8 @@ def process_kv_cache(
     adaptive_pooling: bool = False,
     is_first_block: bool = False,
     is_last_block: bool = False,
-    per_frame: bool = False
+    per_frame: bool = False,
+    quantizer=None
 ) -> Tuple:
     """
     Compress KV cache by keeping only specified number of frames in vision tokens
@@ -33,9 +34,11 @@ def process_kv_cache(
         is_first_block: Whether this is the first block
         is_last_block: Whether this is the last block
         per_frame: Whether to select complete frames (for val_norm method)
+        quantizer: quant_kv.KeptKVQuantizer storing the kept vision tokens in INT4 / INT2 (None: FP16)
         
     Returns:
-        tuple: (compressed_past_key_values, cap_list)
+        tuple: (compressed_past_key_values, kept_indices): kept_indices is a per-layer list of [heads, kept] sorted
+            indices into the vision tokens before compression, or None if nothing was compressed
     """
     
     pooling_func_list = [3, 2, 1, -1]
@@ -60,6 +63,7 @@ def process_kv_cache(
     # Get key and value states for processing
     num_layers = len(model.model.language_model.layers)
     
+    kept_indices = []
     # Process each layer
     for layer_idx in range(num_layers):
 
@@ -225,6 +229,10 @@ def process_kv_cache(
         # Gather selected tokens
         new_key_states_to_compress = key_states_to_compress[batch_indices, head_indices, all_indices].unsqueeze(0)
         new_value_states_to_compress = value_states_to_compress[batch_indices, head_indices, all_indices].unsqueeze(0)
+        if quantizer is not None:
+            new_key_states_to_compress, new_value_states_to_compress = quantizer.apply(
+                layer_idx, key_states_to_compress, new_key_states_to_compress, new_value_states_to_compress,
+                all_indices)
         
         # Concatenate with system tokens
         new_k = torch.cat([key_states[:, :, :system_size, :], new_key_states_to_compress], dim=2)
@@ -232,5 +240,6 @@ def process_kv_cache(
 
         past_key_values.layers[layer_idx].keys = new_k
         past_key_values.layers[layer_idx].values = new_v
+        kept_indices.append(all_indices)
 
-    return past_key_values, None
+    return past_key_values, kept_indices

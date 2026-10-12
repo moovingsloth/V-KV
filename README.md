@@ -98,6 +98,76 @@ Please download videos from each benchmark's official website and organize them 
 
 ---
 
+## Mixed-Precision KV Storage (INT4 / INT2)
+
+`--kv_bits 4` or `--kv_bits 2` keeps the most recent frames in FP16 and stores the past tokens chosen by TaR + VaN
+in INT4 / INT2 instead of evicting everything outside the FP16 budget (`--kv_bits 16`, the default, is the original
+eviction and is unchanged).
+
+```bash
+python3 qwen_inference_ovu.py --dataset videomme --data_path <videomme dir> --load_dumped \
+    --model_path Qwen/Qwen2.5-VL-7B-Instruct --use_block_processing --block_size 32 --compress_frame_num 24 \
+    --compression_method infinipot-v --max_frames_num 768 --kv_bits 2
+```
+
+- **Budgets are bytes.** `block_size` / `compress_frame_num` are the FP16-equivalent KV sizes (system tokens +
+  that many frames) right before / after a compression. Before each block the code computes how many frames still
+  fit in the actual cache size, compresses first if needed, and raises if not even one frame fits.
+- **What stays FP16:** system tokens, question / generated tokens, and the last `--recent_fp16_frames` frames
+  (default `int(query_ratio * block_size)`, the query frames the original always keeps; they are also the TaR queries).
+- **Selection:** older tokens (already stored ones and FP16 frames that are no longer recent) are ranked per KV head
+  with the original TaR / VaN split (`tar_ratio`) and kept until the byte budget is full. Stored tokens are never
+  re-quantized, only kept or dropped, and stay in temporal order.
+- **Format:** asymmetric min-max quantization in groups of 64 values along `head_dim`, fp16 scale and zero point per
+  group, an int32 position per token and head. Keys are normalized per channel (mean / std fixed at the first
+  compression) before quantization; `--no_key_channel_norm` turns this off. All of it counts toward the budget:
+  one token of one KV head (head_dim 128) takes 512 B in FP16, 148 B in INT4, 84 B in INT2. The overheads and the
+  FP16 recent frames make the total gain smaller than 4x / 8x (about 2.6x / 4.4x more vision tokens at 32 / 24).
+- **Attention:** `DynamicCache` and FlashAttention cannot read packed INT KV, so these modes use `QuantizedKVCache`
+  (`quant_kv.py`): FlashAttention (causal) over the FP16 part plus tiles of `--attn_k_tile` stored tokens that are
+  dequantized one at a time, attended and merged by log-sum-exp. The full past is never dequantized at once.
+- **Low-memory prefill** (`--low_mem_prefill`, on by default with INT KV): video pixels stay on CPU and are uploaded
+  block by block, and prefill computes only the last logit. `--kv_bits 16 --low_mem_prefill on` gives the FP16
+  baseline the same non-KV savings, to separate them from the KV savings.
+- Each result records the peak `torch.cuda.max_memory_allocated` / `max_memory_reserved` of that question (weights,
+  inputs, KV and metadata, temporaries), retained tokens, KV bytes and prefill / decode / compression times;
+  `efficiency.json` summarizes them (per duration for Video-MME). `adaptive_pooling` is not supported with INT KV.
+
+Tests (CPU; the FlashAttention check runs when a GPU is present): `python -m unittest discover -s tests -v`
+
+On the aurora cluster (submit from the repository root; see `scripts/aurora_env.sh` for paths):
+
+```bash
+sbatch scripts/kv_modes_smoke.sbatch      # 1 GPU: tests + fp16 / fp16_lowmem / int4 / int2 on the sample and 9 Video-MME questions
+sbatch scripts/kv_modes_videomme.sbatch   # 3 array tasks (kv_bits 16 / 4 / 2) x 4 GPUs: full Video-MME, merged per mode
+python scripts/summarize_kv_modes.py results/kv_modes/Qwen2.5-VL-7B-Instruct/videomme_b32_c24_f768_kv{16,4,2}
+```
+
+### OSCAR INT2 (`--kv_quantizer oscar`)
+
+[OSCAR](https://arxiv.org/abs/2605.17757) is vendored as a git submodule in `third_party/OSCAR`
+(`git submodule update --init third_party/OSCAR`; the nested `simple_evals` submodule is not needed). Its
+`rotation/compute_kv_rotation.py` fits the rotations; the quantizer itself is re-implemented in PyTorch in `quant_kv.py`
+(OSCAR's kernels are SGLang/Triton):
+
+- Per layer, keys are rotated by `R_K = U_Q H P_br` (eigenbasis of the GQA-grouped query covariance, Hadamard,
+  bit-reversal permutation) and values by `R_V = U_S H P_br` (attention-weighted value covariance), each row is clipped
+  at its 96 % (K) / 92 % (V) quantile of |x|, then quantized min-max over the whole head_dim with fp32 scale / zero
+  point. 84 B per token and KV head, the same as the default INT2, so token counts at a byte budget are identical.
+  Rotations are fixed model constants and are not counted in the KV bytes.
+- Calibration: `scripts/oscar_calibrate.py` records post-M-RoPE Q / K / V of 8 MLVU videos (not Video-MME) through
+  the FP16 block path and runs `compute_kv_rotation.py --method qqt_sst --composition r_h_pbr`.
+- `--fake_quant_bits 2` (with `--kv_bits 16`): equal-token control. FP16 InfiniPot-V eviction runs unchanged, and every
+  kept token older than the recent frames is replaced by its quantize -> dequantize image once (simulation;
+  `kv_bytes_if_quantized` reports what the INT format would take).
+
+```bash
+sbatch scripts/oscar_calibrate.sbatch                      # 1 GPU: rotations + OSCAR attention-error analysis + smoke
+bash scripts/submit_oscar_videomme.sh oscar_fq2_6kf oscar_fq2_3kf oscar_int2_6kf oscar_int2_3kf   # 4 GPUs each
+```
+
+---
+
 ## Citation
 
 If you find this work useful, please cite:
