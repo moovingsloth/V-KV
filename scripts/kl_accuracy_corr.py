@@ -28,8 +28,11 @@ the cache the int-b mode decodes from). Logged per (question, mode):
 Queries are FP16 in both terms (teacher forcing per layer), so a layer's KL does not include error propagated from
 earlier layers. fp16 rows carry 0 for the error fields.
 
-Output: <out>/<shard tag>.jsonl, one line per (question, mode); a question's lines are written together, so an
-interrupted run resumes after its last finished question. Correlations: scripts/analyze_kl_accuracy.py.
+Output: <out>/<shard tag>.jsonl, one line per (question, mode), and <out>/<shard tag>.config.json, the settings the
+records were made with. Rerunning into the same --out resumes: a config that differs from the saved one is refused
+(start a new --out), and a question is skipped only if its fp16 row and a row of every requested mode are on disk.
+A truncated final line (interrupted write) is cut off and its question recomputed; analyze_kl_accuracy.py keeps the
+last record of a (question, mode). Correlations: scripts/analyze_kl_accuracy.py.
 
     python scripts/kl_accuracy_corr.py --model_path <Qwen2-VL-7B> --data_path <videomme> --out results/kl_accuracy
 """
@@ -161,7 +164,73 @@ def question_ids(data):
     return ids
 
 
-def main():
+def run_config(args):
+    """Every setting that changes the records (not --limit or the paths): a resumed file must have been made with it"""
+    config = {"model": os.path.basename(args.model_path.rstrip("/")), "dataset": "videomme",
+              "modes": sorted(set(args.modes)), "block_size": args.block_size,
+              "compress_frame_num": args.compress_frame_num, "kv_budget": args.kv_budget,
+              "compress_ratio": args.compress_ratio, "max_frames": args.max_frames_num, "tar_ratio": args.tar_ratio,
+              "query_ratio": args.query_ratio, "adaptive_pooling": args.adaptive_pooling,
+              "video_max_pixels": args.video_max_pixels, "video_total_pixels": args.video_total_pixels,
+              "num_shards": args.num_shards, "shard_index": args.shard_index}
+    return json.loads(json.dumps(config))  # as read back from disk
+
+
+def check_config(config_path, jsonl_path, config):
+    """Save config next to the JSONL, or exit if the saved one differs (resuming would mix two experiments)"""
+    if os.path.exists(config_path):
+        with open(config_path) as f:
+            saved = json.load(f)
+        if saved != config:
+            diff = {k: {"saved": saved.get(k), "requested": config.get(k)}
+                    for k in sorted(set(saved) | set(config)) if saved.get(k) != config.get(k)}
+            sys.exit(f"{config_path} was written with other settings: {json.dumps(diff)}\n"
+                     "Refusing to resume into it; use another --out (or RUN_DIR).")
+        return
+    if os.path.exists(jsonl_path) and os.path.getsize(jsonl_path) > 0:
+        sys.exit(f"{jsonl_path} has no {os.path.basename(config_path)}, so its settings cannot be checked; "
+                 "refusing to resume into it, use another --out (or RUN_DIR).")
+    tmp = config_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(config, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, config_path)
+
+
+def load_finished(path, config, modes):
+    """
+    Returns (done, partial) question ids of the JSONL at path: done has the fp16 row and a row of every mode in modes,
+    partial has some rows but not all (to recompute). A final line without its newline is the rest of an interrupted
+    write: it is cut off the file, so the next append starts on a new line. Exits on a row made with another config.
+    """
+    if not os.path.exists(path):
+        return set(), set()
+    with open(path, "rb") as f:
+        data = f.read()
+    end = data.rfind(b"\n") + 1
+    if end < len(data):
+        print(f"Cutting a truncated final line ({len(data) - end} bytes) off {path}", flush=True)
+        with open(path, "r+b") as f:
+            f.truncate(end)
+    have = {}
+    for n, line in enumerate(data[:end].decode().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"{path}:{n} is not valid JSON ({e}); only the final line may be truncated") from None
+        if row.get("config") != config:
+            sys.exit(f"{path}:{n} ({row.get('question_id')}) was written with config {row.get('config')}, "
+                     f"not {config}; refusing to resume into it, use another --out (or RUN_DIR).")
+        have.setdefault(row["question_id"], set()).add(row["mode"])
+    need = {"fp16", *modes}
+    done = {q for q, m in have.items() if need <= m}
+    return done, set(have) - done
+
+
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model_path", required=True)
     ap.add_argument("--data_path", default=None)
@@ -182,9 +251,24 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="Only the first N questions of the shard (smoke test)")
     ap.add_argument("--num_shards", type=int, default=1)
     ap.add_argument("--shard_index", type=int, default=0)
+    return ap
+
+
+def main():
+    ap = build_parser()
     args = ap.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         ap.error(f"--shard_index must be in [0, {args.num_shards})")
+
+    # Resume check before the model loads, so a mismatched rerun fails fast
+    os.makedirs(args.out, exist_ok=True)
+    tag = f"shard_{args.shard_index:02d}_of_{args.num_shards:02d}"
+    out_path = os.path.join(args.out, f"{tag}.jsonl")
+    config = run_config(args)
+    check_config(os.path.join(args.out, f"{tag}.config.json"), out_path, config)
+    done, partial = load_finished(out_path, config, args.modes)
+    if done or partial:
+        print(f"Resuming {out_path}: {len(done)} questions done, {len(partial)} incomplete (recomputed)", flush=True)
 
     from transformers import DynamicCache
     from qwen_inference_ovu import OfflineVideoEval, shard_by_video
@@ -208,18 +292,8 @@ def main():
     if args.limit:
         data = data[:args.limit]
 
-    os.makedirs(args.out, exist_ok=True)
-    out_path = os.path.join(args.out, f"shard_{args.shard_index:02d}_of_{args.num_shards:02d}.jsonl")
-    done = set()
-    if os.path.exists(out_path):
-        with open(out_path) as f:
-            done = {json.loads(line)["question_id"] for line in f if line.strip()}
-        print(f"Resuming: {len(done)} questions already done in {out_path}", flush=True)
-    config = {"block_size": args.block_size, "compress_frame_num": args.compress_frame_num,
-              "kv_budget": args.kv_budget, "max_frames": args.max_frames_num, "query_ratio": args.query_ratio,
-              "tar_ratio": args.tar_ratio, "adaptive_pooling": args.adaptive_pooling,
-              "model": os.path.basename(args.model_path.rstrip("/"))}
-    print(f"{len(data)} questions ({len(done)} done), modes {list(modes)}, config {config} -> {out_path}", flush=True)
+    print(f"{len(data)} questions ({sum(item['question_id'] in done for item in data)} done), modes {list(modes)}, "
+          f"config {config} -> {out_path}", flush=True)
 
     vid_token = ev.model.config.video_token_id
     cur_video, cache = None, None
@@ -275,8 +349,11 @@ def main():
             rows.append({**base, "mode": mode, "kv_bits": bits, **probe.result(mode),
                          "correct": int(preds[mode] == item["answer"]), "fp16_correct": fp16_correct,
                          "predicted_answer": preds[mode], "model_response": answers[mode]})
+        # A crash mid-write leaves a prefix of these rows: load_finished recomputes the question on the next run
         with open(out_path, "a") as f:
             f.write("".join(json.dumps(r) + "\n" for r in rows))
+            f.flush()
+            os.fsync(f.fileno())
         summary = " ".join(f"{r['mode']}:{r['correct']}/kl={r['kl']:.4f}" for r in rows)
         print(f"[{i + 1}/{len(data)}] {item['question_id']} {time.time() - t0:.1f}s {summary}", flush=True)
         del inputs

@@ -5,10 +5,12 @@ Tests for the error -> accuracy hook: attention KL (scripts/kl_accuracy_corr.py)
     python -m unittest discover -s tests -v
 """
 
+import json
 import math
 import os
 import random
 import sys
+import tempfile
 import types
 import unittest
 
@@ -19,7 +21,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from analyze_kl_accuracy import analyze, correlate, correlation_pvalue, pearson, rankdata  # noqa: E402
-from kl_accuracy_corr import KLProbe, attention_divergence, question_ids  # noqa: E402
+from kl_accuracy_corr import (KLProbe, attention_divergence, build_parser, check_config, load_finished,  # noqa: E402
+                              question_ids, run_config)
 from quant_kv import KeptKVQuantizer  # noqa: E402
 
 
@@ -121,6 +124,97 @@ class KLProbeTest(unittest.TestCase):
     def test_question_ids(self):
         data = [{"video_name": v} for v in ("a", "a", "b", "a", "b")]
         self.assertEqual(question_ids(data), ["a-1", "a-2", "b-1", "a-3", "b-2"])
+
+
+def _config(*extra):
+    return run_config(build_parser().parse_args(["--model_path", "/m/Qwen2-VL-7B-Instruct/", *extra]))
+
+
+class ResumeTest(unittest.TestCase):
+    """Resuming must not mix settings, skip questions with missing modes, or choke on an interrupted write"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.jsonl = os.path.join(self.tmp.name, "shard_00_of_01.jsonl")
+        self.sidecar = os.path.join(self.tmp.name, "shard_00_of_01.config.json")
+        self.config = _config()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _rows(self, qid, modes, config=None):
+        return "".join(json.dumps({"question_id": qid, "mode": m, "config": config or self.config}) + "\n"
+                       for m in modes)
+
+    def _write(self, text):
+        with open(self.jsonl, "w") as f:
+            f.write(text)
+
+    def test_run_config(self):
+        self.assertEqual(self.config["model"], "Qwen2-VL-7B-Instruct")
+        self.assertEqual(self.config["modes"], ["int2", "int4"])
+        self.assertEqual(_config("--modes", "int4", "int2"), self.config)  # order does not matter
+        self.assertEqual(_config("--limit", "6"), self.config)  # a smoke test may be continued by the full run
+        self.assertNotEqual(_config("--kv_budget", "6000"), self.config)
+        self.assertNotEqual(_config("--modes", "int4"), self.config)
+
+    def test_sidecar_written_then_mismatch_refused(self):
+        check_config(self.sidecar, self.jsonl, self.config)
+        with open(self.sidecar) as f:
+            self.assertEqual(json.load(f), self.config)
+        check_config(self.sidecar, self.jsonl, self.config)  # same settings: resume
+        for extra in (("--kv_budget", "6000"), ("--modes", "int4"), ("--block_size", "32")):
+            with self.assertRaises(SystemExit) as cm:
+                check_config(self.sidecar, self.jsonl, _config(*extra))
+            self.assertIn(extra[0].lstrip("-"), str(cm.exception))
+        with self.assertRaises(SystemExit):
+            check_config(self.sidecar, self.jsonl, run_config(build_parser().parse_args(["--model_path", "/m/other"])))
+
+    def test_jsonl_without_sidecar_refused(self):
+        self._write(self._rows("v-1", ["fp16", "int4", "int2"]))
+        with self.assertRaises(SystemExit):
+            check_config(self.sidecar, self.jsonl, self.config)
+        self.assertFalse(os.path.exists(self.sidecar))
+
+    def test_missing_file(self):
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4"]), (set(), set()))
+
+    def test_only_complete_groups_are_done(self):
+        self._write(self._rows("v-1", ["fp16", "int4", "int2"]) + self._rows("v-2", ["fp16"])
+                    + self._rows("v-3", ["fp16", "int4"]))
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2"]), ({"v-1"}, {"v-2", "v-3"}))
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4"]), ({"v-1", "v-3"}, {"v-2"}))
+
+    def test_truncated_final_line_cut_and_recomputed(self):
+        whole = self._rows("v-1", ["fp16", "int4", "int2"])
+        cut = self._rows("v-2", ["fp16", "int4", "int2"])
+        self._write(whole + cut[:len(cut) // 2])  # killed mid-write: v-2 has a complete fp16 row, then a stub
+        done, partial = load_finished(self.jsonl, self.config, ["int4", "int2"])
+        self.assertEqual((done, partial), ({"v-1"}, {"v-2"}))
+        with open(self.jsonl) as f:
+            text = f.read()
+        self.assertEqual(text, whole + cut.splitlines(keepends=True)[0])  # only the stub is cut
+        # The rerun appends the whole group; every line parses and v-2 is done
+        with open(self.jsonl, "a") as f:
+            f.write(cut)
+        with open(self.jsonl) as f:
+            [json.loads(line) for line in f]
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2"]), ({"v-1", "v-2"}, set()))
+
+    def test_complete_final_row_without_newline_is_dropped(self):
+        rows = self._rows("v-1", ["fp16", "int4", "int2"])
+        self._write(rows[:-1])
+        self.assertEqual(load_finished(self.jsonl, self.config, ["int4", "int2"]), (set(), {"v-1"}))
+
+    def test_corrupt_middle_line_raises(self):
+        self._write(self._rows("v-1", ["fp16"]) + "{not json\n" + self._rows("v-2", ["fp16"]))
+        with self.assertRaises(RuntimeError):
+            load_finished(self.jsonl, self.config, ["int4"])
+
+    def test_row_with_other_config_refused(self):
+        self._write(self._rows("v-1", ["fp16", "int4"], config=_config("--kv_budget", "6000")))
+        with self.assertRaises(SystemExit):
+            load_finished(self.jsonl, self.config, ["int4"])
 
 
 class CorrelationTest(unittest.TestCase):

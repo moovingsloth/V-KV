@@ -15,8 +15,10 @@
 # pooling: the setting of docs/int4_vs_fp16_eviction.md. The 4 workers (1 RTX 3090 each) split the videos.
 # Submit from the repository root:  mkdir -p logs && sbatch scripts/kl_accuracy_corr.sbatch [extra args]
 #   extra args go to kl_accuracy_corr.py, e.g. --kv_budget 6000 (token reading of 6K) or --limit 6 (smoke test).
-#   MODEL_PATH / BLOCK_SIZE / COMPRESS_FRAMES / RUN_DIR override the defaults.
-# Resubmitting resumes: each shard skips the questions already in its JSONL.
+#   MODEL_PATH / BLOCK_SIZE / COMPRESS_FRAMES / MAX_FRAMES / KV_BUDGET / RUN_DIR override the defaults.
+#   The default RUN_DIR names the budget: .../videomme_b46_c34_f768 (frames) or .../videomme_kv6000_f768 (tokens).
+# Resubmitting with the same settings resumes: each shard skips the questions whose rows are all in its JSONL.
+# Different settings (budget, modes, model, ...) into an existing RUN_DIR are refused (shard_*.config.json).
 #
 # Estimated runtime: ~1.5 h wall (5-6 GPU-hours over 4 GPUs); limit 4 h for margin and the unmeasured parts.
 # Basis (no measured logs of this script yet; results/ and logs/ are not in the repository):
@@ -46,10 +48,24 @@ mkdir -p "$CUDA_CACHE_PATH"
 
 export BLOCK_SIZE=${BLOCK_SIZE:-46} COMPRESS_FRAMES=${COMPRESS_FRAMES:-34} MAX_FRAMES=${MAX_FRAMES:-768}
 export NUM_SHARDS=${SLURM_NTASKS:-4}
-export RUN_DIR=${RUN_DIR:-results/kl_accuracy/$(basename "$MODEL_PATH")/videomme_b${BLOCK_SIZE}_c${COMPRESS_FRAMES}_f${MAX_FRAMES}}
+# --kv_budget among the extra args wins over KV_BUDGET (it is passed after it), so name the run dir after it
+KV_BUDGET=${KV_BUDGET:-0}
+_args=("$@")
+for ((_i = 0; _i < ${#_args[@]}; _i++)); do
+    case ${_args[_i]} in
+        --kv_budget=*) KV_BUDGET=${_args[_i]#*=} ;;
+        --kv_budget) KV_BUDGET=${_args[_i + 1]:-} ;;
+    esac
+done
+unset _args _i
+[[ "$KV_BUDGET" =~ ^[0-9]+$ ]] || { echo "--kv_budget / KV_BUDGET must be a non-negative integer: '$KV_BUDGET'" >&2; exit 1; }
+export KV_BUDGET
+if (( KV_BUDGET > 0 )); then _budget=kv${KV_BUDGET}; else _budget=b${BLOCK_SIZE}_c${COMPRESS_FRAMES}; fi
+export RUN_DIR=${RUN_DIR:-results/kl_accuracy/$(basename "$MODEL_PATH")/videomme_${_budget}_f${MAX_FRAMES}}
+unset _budget
 mkdir -p "$RUN_DIR/logs"
 
-echo "Job $SLURM_JOB_ID on $(hostname): $MODEL_PATH block=$BLOCK_SIZE compress=$COMPRESS_FRAMES -> $RUN_DIR"
+echo "Job $SLURM_JOB_ID on $(hostname): $MODEL_PATH block=$BLOCK_SIZE compress=$COMPRESS_FRAMES kv_budget=$KV_BUDGET -> $RUN_DIR"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
 
 srun --ntasks="$NUM_SHARDS" --gpus-per-task=1 --kill-on-bad-exit=1 \
@@ -59,7 +75,7 @@ srun --ntasks="$NUM_SHARDS" --gpus-per-task=1 --kill-on-bad-exit=1 \
         echo "shard $SLURM_PROCID of $NUM_SHARDS on GPU ${CUDA_VISIBLE_DEVICES:-?}"
         exec "$PYTHON_BIN" scripts/kl_accuracy_corr.py --model_path "$MODEL_PATH" --data_path "$VIDEOMME_PATH" \
             --out "$RUN_DIR" --block_size "$BLOCK_SIZE" --compress_frame_num "$COMPRESS_FRAMES" \
-            --max_frames_num "$MAX_FRAMES" --num_shards "$NUM_SHARDS" --shard_index "$SLURM_PROCID" "$@"
+            --max_frames_num "$MAX_FRAMES" --kv_budget "$KV_BUDGET" --num_shards "$NUM_SHARDS" --shard_index "$SLURM_PROCID" "$@"
     ' kl-acc-corr "$@"
 
 "$PYTHON_BIN" scripts/analyze_kl_accuracy.py "$RUN_DIR"/shard_*_of_"$(printf %02d "$NUM_SHARDS")".jsonl \
