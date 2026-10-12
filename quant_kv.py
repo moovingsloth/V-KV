@@ -570,6 +570,62 @@ class QuantizedKVCache:
         }
 
 
+class FakeQuantEviction:
+    """
+    Equal-token control for the FP16 eviction path (kv_bits 16, kvcache_utils.process_kv_cache unchanged).
+
+    After every compression, each kept vision token older than the last `recent_frames` frames is replaced by its
+    quantize -> dequantize image (with `codec`'s quantizer), once: tokens already replaced are only kept or dropped
+    by later compressions. System tokens, the recent frames and everything appended after the last compression
+    (the last block, question, generated tokens) stay FP16, as in the INT path. Storage stays FP16 (a simulation);
+    stats() also reports the bytes the same tokens would take in the quantized format.
+    """
+
+    def __init__(self, codec: QuantizedKVCache, recent_frames: int):
+        self.codec = codec
+        self.recent_frames = recent_frames
+        self.done = [None] * len(codec.layers)  # bool [H, n_vis]: vision token already quantized
+
+    def apply(self, past_key_values, kept_indices, n_vis_before: int, token_per_frame: int):
+        """
+        kept_indices: per layer [H, keep] sorted indices into the n_vis_before vision tokens that were in the cache
+        before the compression (what process_kv_cache returns)
+        """
+        sys_len = self.codec.sys_len
+        old_end = n_vis_before - self.recent_frames * token_per_frame
+        for l, (layer, idx) in enumerate(zip(past_key_values.layers, kept_indices)):
+            H = idx.shape[0]
+            prev = torch.zeros(H, n_vis_before, dtype=torch.bool, device=idx.device)
+            if self.done[l] is not None:
+                prev[:, :self.done[l].shape[1]] = self.done[l]
+            done = prev.gather(1, idx)
+            todo = (idx < old_end) & ~done
+            if todo.any():
+                k, v = layer.keys[:, :, sys_len:], layer.values[:, :, sys_len:]
+                kq, vq = self.codec.layers[l].roundtrip(k, v)
+                sel = todo.view(1, H, -1, 1)
+                layer.keys = torch.cat([layer.keys[:, :, :sys_len], torch.where(sel, kq, k)], dim=2)
+                layer.values = torch.cat([layer.values[:, :, :sys_len], torch.where(sel, vq, v)], dim=2)
+                del k, v, kq, vq
+            self.done[l] = done | todo
+
+    def stats(self, past_key_values) -> dict:
+        codec = self.codec
+        n_quant = [0 if d is None else int(d.sum()) for d in self.done]  # summed over heads
+        quant_bytes = sum(n_quant) * codec.quant_token_bytes
+        fp_bytes = sum((l.keys.shape[1] * l.keys.shape[2] - n) * 2 * l.keys.shape[3] * l.keys.element_size()
+                       for l, n in zip(past_key_values.layers, n_quant))
+        stat_bytes = sum(t.numel() * t.element_size() for layer in codec.layers
+                         for t in (layer.k_mean, layer.k_std) if t is not None)
+        H = past_key_values.layers[0].keys.shape[1]
+        return {
+            "fake_quant_bits": codec.bits,
+            "kv_quantizer": codec.quantizer,
+            "quant_tokens_per_head": n_quant[0] / H,
+            "kv_bytes_if_quantized": quant_bytes + fp_bytes + stat_bytes,
+        }
+
+
 class KeptKVQuantizer:
     """
     INT4 / INT2 storage of the tokens that FP16 eviction keeps (--kept_kv_bits): which tokens are kept does not
