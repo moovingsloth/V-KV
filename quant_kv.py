@@ -17,7 +17,7 @@ Layout of each layer's cache (tokens kept in temporal order):
   is dequantized, attended without a mask (every stored past token precedes the queries) and merged with the
   log-sum-exp of the other parts. The whole quantized past is never dequantized at once.
 
-Two quantizers:
+Three quantizers:
 - "minmax" (default): the format above, keys normalized per channel first.
 - "oscar": OSCAR (arXiv 2605.17757, third_party/OSCAR). Each token row is rotated by a per-layer orthogonal matrix
   calibrated offline (keys: eigenbasis of the query covariance, values: of the attention-weighted value covariance,
@@ -28,6 +28,15 @@ Two quantizers:
   compression and counted in the KV bytes, is subtracted before the rotation. Qwen2's k_proj bias gives every key
   the same large offset (94-100 % of the key energy in Qwen2-VL-7B); a per-row 2-bit grid spent on that offset
   leaves almost nothing for the token-specific part (key SQNR 8 dB vs 20 dB centered, docs/oscar_int2.md).
+- "kivi": KIVI (arXiv 2402.02750) with the paper's defaults, docs/kivi_int4.md. Keys per channel: asymmetric min-max
+  over groups of 32 consecutive tokens (one fp16 scale / zero point per channel and group); values per token: groups of
+  32 values along head_dim. The groups are formed in time over the FP16 candidates before selection, so a kept token
+  has exactly the codes KIVI gives it on the full stream; eviction only drops tokens. A K group's scale / zero stay
+  stored as long as any head keeps one of its tokens (k_groups lists the live groups), and the byte budget counts
+  them, so the number of kept tokens is fitted to the bytes they and their live groups take (_kivi_fit).
+  Residual: KIVI's 128 most recent FP16 tokens are subsumed by the recent FP16 frames (recent_frames is raised to
+  ceil(128 / tokens per frame) if it covers fewer); old tokens that do not fill a whole K group of 32 (at most 31,
+  just before the recent frames) also stay FP16 until the next compression (fp_carry). No key normalization.
 
 Adaptive pooling (adaptive_pooling=True): the VaN scores are pooled with kvcache_utils' layer-adaptive pooling before
 the TaR override, as in FP16 InfiniPot-V. The scores are value norms of the dequantized stored tokens and of the FP16
@@ -59,6 +68,7 @@ POS_DTYPE = torch.int32
 STAT_DTYPE = torch.float16  # scales, zero points, key channel statistics
 # Selection methods that start from the InfiniPot-V core (what FP16 eviction keeps in the same bytes)
 CORE_METHODS = ("infinipot-v-randextra", "infinipot-v-coverage", "infinipot-v-coverage-rand")
+QUANTIZERS = ("minmax", "oscar", "kivi")
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +199,55 @@ def oscar_dequantize(packed, scale, zero, rotation: torch.Tensor, bits: int, dty
 
 
 # ---------------------------------------------------------------------------
+# KIVI: keys per channel over groups of tokens, values per token (arXiv 2402.02750)
+# ---------------------------------------------------------------------------
+
+KIVI_GROUP = 32  # tokens per key group = values per value group
+KIVI_RESIDUAL = 128  # most recent tokens KIVI keeps in FP16
+KIVI_GROUP_ID_DTYPE = torch.int32
+KIVI_FIT_ATTEMPTS = 4  # selections per compression to fit the kept tokens and their key groups in the budget
+
+
+def kivi_quantize_keys(k: torch.Tensor, bits: int, group_size: int = KIVI_GROUP):
+    """
+    Asymmetric min-max quantization of each channel over groups of `group_size` consecutive tokens
+
+    k [..., n, D] with n a multiple of group_size -> packed [..., n, D * bits / 8] uint8 (packed along D like
+    quantize_groups), scale [..., n / group_size, D], zero [..., n / group_size, D] (STAT_DTYPE)
+    """
+    n, head_dim = k.shape[-2:]
+    assert n % group_size == 0, f"{n} tokens are not whole key groups of {group_size}"
+    qmax = (1 << bits) - 1
+    groups = k.float().reshape(*k.shape[:-2], n // group_size, group_size, head_dim)
+    stat_max = torch.finfo(STAT_DTYPE).max
+    lo = groups.amin(dim=-2, keepdim=True).clamp(-stat_max, stat_max)
+    hi = groups.amax(dim=-2, keepdim=True).clamp(-stat_max, stat_max)
+    zero = lo.to(STAT_DTYPE)
+    scale = ((hi - zero.float()) / qmax).clamp(max=stat_max).to(STAT_DTYPE)
+    codes = ((groups - zero.float()) / scale.float().clamp_min(1e-12)).round_().clamp_(0, qmax)
+    return pack_codes(codes.to(torch.uint8).reshape(*k.shape), bits), scale.squeeze(-2), zero.squeeze(-2)
+
+
+def kivi_dequantize_keys(packed, scale, zero, bits: int, dtype):
+    """packed [..., n, D * bits / 8] with the scale / zero of each token's group [..., n, D] -> [..., n, D]"""
+    return (unpack_codes(packed, bits).float() * scale.float() + zero.float()).to(dtype)
+
+
+def kivi_token_bytes(head_dim: int, bits: int, group_size: int = KIVI_GROUP) -> int:
+    """
+    Bytes of one stored KIVI token in one KV head without its key group's statistics: K and V codes, the fp16
+    scale / zero point of each value group, the int32 position
+    """
+    stat = torch.finfo(STAT_DTYPE).bits // 8
+    return 2 * head_dim * bits // 8 + 2 * (head_dim // group_size) * stat + torch.iinfo(POS_DTYPE).bits // 8
+
+
+def kivi_group_bytes(num_heads: int, head_dim: int) -> int:
+    """Bytes of one live key group in one layer: fp16 scale / zero per channel and head, its int32 group id"""
+    return 2 * num_heads * head_dim * torch.finfo(STAT_DTYPE).bits // 8 + torch.iinfo(KIVI_GROUP_ID_DTYPE).bits // 8
+
+
+# ---------------------------------------------------------------------------
 # Attention with log-sum-exp (so partial results over disjoint key sets can be merged)
 # ---------------------------------------------------------------------------
 
@@ -247,6 +306,11 @@ class QuantKVLayer:
         self.k_codes = self.k_scale = self.k_zero = None
         self.v_codes = self.v_scale = self.v_zero = None
         self.pos = None  # [1, H, N] int32 global token positions
+        # "kivi": k_scale / k_zero are [1, H, G, D], one row per live key group; k_groups [G] int32 are their ids
+        # (ascending; group g holds positions sys_len + 32 g .. sys_len + 32 g + 31). fp_carry: old tokens kept FP16
+        # because they do not fill a key group yet (right before the recent frames)
+        self.k_groups = None
+        self.fp_carry = 0
         # Per-channel key statistics fixed at the first compression; keys are quantized as (k - mean) / std
         self.k_mean = self.k_std = None
         # [1, H, N] bool, with cache.track_core: stored tokens in the InfiniPot-V core (what FP16 eviction keeps in
@@ -263,7 +327,7 @@ class QuantKVLayer:
 
     def _tensors(self):
         return [self.fp_k, self.fp_v, self.k_codes, self.k_scale, self.k_zero,
-                self.v_codes, self.v_scale, self.v_zero, self.pos, self.k_mean, self.k_std]
+                self.v_codes, self.v_scale, self.v_zero, self.pos, self.k_mean, self.k_std, self.k_groups]
 
     def nbytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in self._tensors() if t is not None)
@@ -309,12 +373,30 @@ class QuantKVLayer:
 
     def dequant_range(self, start: int, end: int, dtype):
         """Dequantize stored tokens [start, end) of every head -> k, v [1, H, end - start, D]"""
+        if self.cache.quantizer == "kivi":
+            return self._dequant_kivi(start, end, dtype)
         stored = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
         return self._dequant(*(t[:, :, start:end] for t in stored), dtype)
+
+    def _kivi_rows(self, pos):
+        """Row of each token's key group in k_scale / k_zero; pos [1, H, n] global positions"""
+        group = (pos.long() - self.cache.sys_len) // self.cache.group_size
+        return torch.searchsorted(self.k_groups.long(), group)
+
+    def _dequant_kivi(self, start: int, end: int, dtype):
+        cache = self.cache
+        rows = self._kivi_rows(self.pos[:, :, start:end]).unsqueeze(-1).expand(-1, -1, -1, self.k_scale.shape[-1])
+        k = kivi_dequantize_keys(self.k_codes[:, :, start:end], self.k_scale.gather(2, rows),
+                                 self.k_zero.gather(2, rows), cache.bits, dtype)
+        v = dequantize_groups(self.v_codes[:, :, start:end], self.v_scale[:, :, start:end],
+                              self.v_zero[:, :, start:end], cache.bits, dtype, cache.group_size)
+        return k, v
 
     def _quantize(self, k, v):
         cache = self.cache
         bits, gs = cache.bits, cache.group_size
+        if cache.quantizer == "kivi":
+            return kivi_quantize_keys(k, bits, gs) + quantize_groups(v, bits, gs)
         if cache.quantizer == "oscar":
             rot_k, rot_v = self._rotations(k.device)
             kf = k.float() if self.k_mean is None else k.float() - self.k_mean.float()
@@ -336,6 +418,9 @@ class QuantKVLayer:
 
     def roundtrip(self, k, v):
         """quantize -> dequantize without storing (FakeQuantEviction); k, v [1, H, n, D] -> same shape and dtype"""
+        if self.cache.quantizer == "kivi":
+            # Key groups span tokens: a round trip of an arbitrary kept subset is not what KIVI stores
+            raise NotImplementedError("roundtrip (fake quantization) supports minmax and oscar only")
         if self.cache.needs_key_stats and self.k_mean is None:
             self._fix_key_stats(k)
         return self._dequant(*self._quantize(k, v), k.dtype)
@@ -377,6 +462,8 @@ class QuantKVLayer:
         Returns False if there was nothing to compress.
         """
         cache = self.cache
+        if cache.quantizer == "kivi":
+            return self._compress_kivi(target_bytes, token_per_frame, recent_frames, method, tar_share)
         sys_len, T = cache.sys_len, token_per_frame
         n_vis = self.num_fp() - sys_len
         assert n_vis % T == 0, f"FP16 vision tokens ({n_vis}) must be whole frames of {T} tokens"
@@ -417,14 +504,8 @@ class QuantKVLayer:
             order = all_pos.gather(2, sel).argsort(dim=2)
             sel = sel.gather(2, order)
         if cache.track_core:
-            if n_cand <= self.core_keep:
-                self.core_mask = torch.ones(sel.shape, dtype=torch.bool, device=device)
-            else:
-                if core is None:
-                    core = self._select(min(self.core_keep, keep), "infinipot-v", tar_share, old_k, old_v, all_pos,
-                                        recent_k, recent_frames, T)
-                mark = torch.zeros(1, H, n_cand, dtype=torch.bool, device=device).scatter_(2, core, True)
-                self.core_mask = mark.gather(2, sel)
+            self._mark_core(sel, core, n_cand, lambda: self._select(
+                min(self.core_keep, keep), "infinipot-v", tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T))
 
         # Quantize the FP16 candidates once; stored tokens are only gathered, never re-quantized
         new = self._quantize(old_k, old_v)
@@ -442,6 +523,130 @@ class QuantKVLayer:
         del old_k, old_v, recent_k, new, prev
         return True
 
+    def _mark_core(self, sel, core, n_cand: int, select_core):
+        """core_mask of the kept candidates `sel` [1, H, N]; select_core() picks the core if `core` is None"""
+        if n_cand <= self.core_keep:
+            self.core_mask = torch.ones(sel.shape, dtype=torch.bool, device=sel.device)
+            return
+        if core is None:
+            core = select_core()
+        mark = torch.zeros(1, sel.shape[1], n_cand, dtype=torch.bool, device=sel.device).scatter_(2, core, True)
+        self.core_mask = mark.gather(2, sel)
+
+    def _compress_kivi(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str,
+                       tar_share: float) -> bool:
+        """
+        compress() with the KIVI format. FP16: the system tokens, the last max(recent_frames, ceil(kivi_residual /
+        T)) frames (KIVI's residual) and the old tokens that do not fill a whole key group (fp_carry, < 32). The
+        other old tokens are quantized in key groups of 32 consecutive positions, then ranked with the stored ones;
+        the kept tokens are the best ones whose codes and live key groups fit in `target_bytes`.
+        """
+        cache = self.cache
+        sys_len, T, gs = cache.sys_len, token_per_frame, cache.group_size
+        R = max(recent_frames, -(-cache.kivi_residual // T))
+        n_vis = self.num_fp() - sys_len
+        assert (n_vis - self.fp_carry) % T == 0, \
+            f"FP16 vision tokens ({n_vis}, {self.fp_carry} carried) must be whole frames of {T} tokens"
+        n_frames = (n_vis - self.fp_carry) // T
+        if n_frames <= R:
+            return False
+
+        _, H, _, D = self.fp_k.shape
+        device = self.fp_k.device
+        n_old = self.fp_carry + (n_frames - R) * T
+        n_new = n_old // gs * gs  # whole key groups; the rest stays FP16
+        carry = n_old - n_new
+        first = self.seen - n_vis  # position of the first old token
+        assert (first - sys_len) % gs == 0, "key groups must tile the vision tokens from the first one"
+        old_k = self.fp_k[:, :, sys_len:sys_len + n_new]
+        old_v = self.fp_v[:, :, sys_len:sys_len + n_new]
+        recent_k = self.fp_k[:, :, sys_len + n_old:]
+        old_pos = torch.arange(first, first + n_new, device=device, dtype=POS_DTYPE).view(1, 1, -1).expand(1, H, -1)
+
+        fp_bytes = 2 * H * D * self.fp_k.element_size() * (sys_len + carry + R * T)
+        budget = target_bytes - fp_bytes
+        self.core_keep = max(0, budget // (2 * H * D * self.fp_k.element_size()))
+
+        n_prev = self.num_quant()
+        n_cand = n_prev + n_new
+        all_pos = old_pos if n_prev == 0 else torch.cat([self.pos, old_pos], dim=2)
+        new_groups = torch.arange((first - sys_len) // gs, (first - sys_len + n_new) // gs, device=device,
+                                  dtype=KIVI_GROUP_ID_DTYPE)
+        all_groups = new_groups if n_prev == 0 else torch.cat([self.k_groups, new_groups])
+        rows = torch.searchsorted(all_groups.long(), (all_pos.long() - sys_len) // gs)  # [1, H, n_cand]
+        token_bytes, group_bytes = H * cache.quant_token_bytes, cache.kivi_group_bytes
+        def select(keep, m=method):
+            self.last_core = None
+            if keep == 0:
+                return all_pos.new_zeros(1, H, 0, dtype=torch.long)
+            # Pooling context: the FP16 tokens after the candidates (carry and recent frames)
+            return self._select(keep, m, tar_share, old_k, old_v, all_pos, recent_k, R, T, n_context=carry + R * T)
+
+        core = None
+        if n_cand * token_bytes + all_groups.numel() * group_bytes <= budget:
+            sel = torch.arange(n_cand, device=device).view(1, 1, -1).expand(1, H, -1)
+        else:
+            # Fit the token count to the bytes of the tokens and of the key groups they keep live: select, cut the
+            # ranking where it stops fitting, select again with that count (a smaller budget can change the ranking)
+            keep = min(n_cand, max(0, budget // token_bytes))
+            for attempt in range(KIVI_FIT_ATTEMPTS):
+                sel = select(keep)
+                fit = self._kivi_fit(rows.gather(2, sel), all_groups.numel(), token_bytes, group_bytes, budget)
+                if fit == keep:
+                    break
+                keep = fit
+                if attempt == KIVI_FIT_ATTEMPTS - 1:  # keep the best `fit` of the last ranking
+                    sel = sel[:, :, :fit]
+            core = self.last_core
+            sel = sel.gather(2, all_pos.gather(2, sel).argsort(dim=2))
+        if cache.track_core:
+            self._mark_core(sel, core, n_cand, lambda: select(min(self.core_keep, sel.shape[2]), "infinipot-v"))
+
+        if n_new > 0:
+            new = self._quantize(old_k, old_v)  # k_codes, k_scale, k_zero (per group), v_codes, v_scale, v_zero
+        else:
+            codes = old_k.new_zeros(1, H, 0, D * cache.bits // 8, dtype=torch.uint8)
+            k_stat, v_stat = old_k.new_zeros(1, H, 0, D, dtype=STAT_DTYPE), old_k.new_zeros(1, H, 0, D // gs,
+                                                                                             dtype=STAT_DTYPE)
+            new = (codes, k_stat, k_stat, codes, v_stat, v_stat)
+        prev = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
+        merged = [t_new if n_prev == 0 else torch.cat([t_prev, t_new], dim=2) for t_prev, t_new in zip(prev, new)]
+        for i in (0, 3, 4, 5):  # per token
+            merged[i] = merged[i].gather(2, sel.unsqueeze(-1).expand(-1, -1, -1, merged[i].shape[-1]))
+        # Key groups that any head still holds a token of
+        live = torch.zeros(all_groups.numel(), dtype=torch.bool, device=device)
+        live[rows.gather(2, sel).flatten()] = True
+        live = live.nonzero().squeeze(1)
+        merged[1], merged[2] = merged[1][:, :, live].contiguous(), merged[2][:, :, live].contiguous()
+        (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero) = merged
+        self.k_groups = all_groups[live].contiguous()
+        self.pos = all_pos.gather(2, sel).contiguous()
+
+        self.fp_k = torch.cat([self.fp_k[:, :, :sys_len], self.fp_k[:, :, sys_len + n_new:]], dim=2)
+        self.fp_v = torch.cat([self.fp_v[:, :, :sys_len], self.fp_v[:, :, sys_len + n_new:]], dim=2)
+        self.fp_carry = carry
+        del old_k, old_v, recent_k, new, prev, merged
+        return True
+
+    @staticmethod
+    def _kivi_fit(rows, n_groups: int, token_bytes: int, group_bytes: int, budget: int) -> int:
+        """
+        Largest m such that the first m tokens of every head's ranking fit in `budget`: m * token_bytes for the
+        tokens plus group_bytes per key group any head holds one of. rows [1, H, keep]: key group row of each ranked
+        token (rank order).
+        """
+        _, H, keep = rows.shape
+        if keep == 0:
+            return 0
+        rank = torch.arange(keep, device=rows.device).expand(H, -1)
+        first = torch.full((H, n_groups), keep, dtype=torch.long, device=rows.device).scatter_reduce_(
+            1, rows[0], rank, "amin")
+        live_from = first.min(dim=0).values.sort().values  # the prefix length after which each group is live
+        m = torch.arange(keep + 1, device=rows.device)
+        n_live = torch.searchsorted(live_from, m)  # groups with live_from < m
+        fits = m * token_bytes + n_live * group_bytes <= budget
+        return max(0, int(fits.sum()) - 1)
+
     def _candidate_chunks(self, old_k, old_v):
         """Yield (k, v) float32 [1, H, n, D] over stored tokens (dequantized in chunks) then the FP16 candidates"""
         chunk = self.cache.k_tile
@@ -451,15 +656,17 @@ class QuantKVLayer:
         for t0 in range(0, old_k.shape[2], chunk):
             yield old_k[:, :, t0:t0 + chunk].float(), old_v[:, :, t0:t0 + chunk].float()
 
-    def _select(self, keep, method, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T):
+    def _select(self, keep, method, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T, n_context=None):
         """
         Indices [1, H, keep] into [stored tokens, FP16 candidates] (unsorted). The methods built on the InfiniPot-V
-        core (the tokens FP16 eviction would keep in the same bytes) leave it in self.last_core.
+        core (the tokens FP16 eviction would keep in the same bytes) leave it in self.last_core. n_context: FP16
+        tokens after the candidates used as pooling context (default: the recent frames)
         """
         self.last_core = None
         if method in CORE_METHODS:
             n_core = min(self.core_keep, keep)
-            score = self._infinipot_score(n_core, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T)
+            score = self._infinipot_score(n_core, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T,
+                                          n_context)
             core = score.topk(n_core, dim=2).indices
             self.last_core = core
             if method == "infinipot-v-randextra":
@@ -483,10 +690,10 @@ class QuantKVLayer:
             return order[:, :, picks]
         if method != "infinipot-v":
             raise ValueError(f"Unknown compression method: {method}")
-        return self._infinipot_score(keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T).topk(
-            keep, dim=2).indices
+        return self._infinipot_score(keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T,
+                                     n_context).topk(keep, dim=2).indices
 
-    def _infinipot_score(self, keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T):
+    def _infinipot_score(self, keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T, n_context=None):
         """
         InfiniPot-V ranking of the candidates [1, H, N] for a budget of `keep` tokens: the top round(keep *
         tar_share) by TaR get +inf, everything else its VaN
@@ -511,7 +718,7 @@ class QuantKVLayer:
             offset += n
         van = torch.cat(van, dim=2)
         if self.cache.adaptive_pooling:
-            van = self._pool_van(van, all_pos, recent_k.shape[2], T)
+            van = self._pool_van(van, all_pos, recent_k.shape[2] if n_context is None else n_context, T)
         n_tar = min(keep, round(keep * tar_share)) if q_mean is not None else 0
         if n_tar > 0:
             tar_idx = torch.cat(tar, dim=2).topk(n_tar, dim=2).indices
@@ -603,11 +810,15 @@ class QuantizedKVCache:
                  seed: int = 0, coverage_time_bin: int = 1, coverage_space_block: int = 2, track_core: bool = False,
                  quantizer: str = "minmax", oscar_rot_k: Optional[torch.Tensor] = None,
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
-                 oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False):
+                 oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
+                 kivi_residual: int = KIVI_RESIDUAL):
         """
-        quantizer: "minmax" (groups of `group_size`, optional key channel normalization) or "oscar" (rotations
+        quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
-            per channel if oscar_center_keys; group_size and key_channel_norm are ignored)
+            per channel if oscar_center_keys; group_size and key_channel_norm are ignored) or "kivi" (keys per
+            channel over groups of 32 tokens, values per token in groups of 32; group_size and key_channel_norm are
+            ignored)
+        kivi_residual: "kivi" only: the most recent tokens kept FP16, rounded up to whole recent frames
         adaptive_pooling: pool the VaN scores layer-adaptively like FP16 InfiniPot-V (needs frame_grid)
         """
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
@@ -619,6 +830,8 @@ class QuantizedKVCache:
                     raise ValueError(f"OSCAR rotations must be [{num_layers}, {head_dim}, {head_dim}], "
                                      f"got {tuple(rot.shape)}")
             group_size, key_channel_norm, stat_dtype = head_dim, False, OSCAR_STAT_DTYPE
+        elif quantizer == "kivi":
+            group_size, key_channel_norm, stat_dtype = KIVI_GROUP, False, STAT_DTYPE
         elif quantizer == "minmax":
             stat_dtype = STAT_DTYPE
         else:
@@ -636,7 +849,13 @@ class QuantizedKVCache:
         self.q_chunk, self.k_tile = q_chunk, k_tile
         self.use_flash = use_flash
         self.fp_elem_bytes = fp_elem_bytes
-        self.quant_token_bytes = quant_token_bytes(head_dim, bits, group_size, stat_dtype)
+        if quantizer == "kivi":
+            # Per stored token and head, without the key groups (kivi_group_bytes per live group and layer)
+            self.quant_token_bytes = kivi_token_bytes(head_dim, bits, group_size)
+            self.kivi_group_bytes = kivi_group_bytes(num_kv_heads, head_dim)
+        else:
+            self.quant_token_bytes = quant_token_bytes(head_dim, bits, group_size, stat_dtype)
+        self.kivi_residual = kivi_residual
         self.rng = torch.Generator().manual_seed(seed)  # infinipot-v-randextra / -coverage-rand only
         # Cells of the coverage methods: (rows, cols) of a frame's tokens, set by the caller per video
         self.frame_grid = None
@@ -691,7 +910,7 @@ class QuantizedKVCache:
     def stats(self) -> dict:
         layer = self.layers[0]
         n_fp, n_q = layer.num_fp(), layer.num_quant()
-        return {
+        stats = {
             "kv_bits": self.bits,
             "kv_quantizer": self.quantizer,
             "oscar_center_keys": self.oscar_center_keys,
@@ -702,6 +921,10 @@ class QuantizedKVCache:
             "retained_vision_tokens_per_head": n_fp - min(self.sys_len, n_fp) + n_q,
             "kv_bytes": self.nbytes(),
         }
+        if self.quantizer == "kivi":
+            stats.update(kivi_key_groups=0 if layer.k_groups is None else layer.k_groups.numel(),
+                         kivi_fp16_carry_tokens=layer.fp_carry)
+        return stats
 
 
 class FakeQuantEviction:
@@ -716,6 +939,8 @@ class FakeQuantEviction:
     """
 
     def __init__(self, codec: QuantizedKVCache, recent_frames: int):
+        if codec.quantizer == "kivi":
+            raise NotImplementedError("FakeQuantEviction supports minmax and oscar only")
         self.codec = codec
         self.recent_frames = recent_frames
         self.done = [None] * len(codec.layers)  # bool [H, n_vis]: vision token already quantized

@@ -20,7 +20,7 @@ import argparse
 from kvcache_utils import process_kv_cache
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
-                      OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS)
+                      OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -158,7 +158,8 @@ class OfflineVideoEval:
                  video_max_pixels=DEFAULT_MAX_PIXELS, video_total_pixels=0, kv_budget=0, compress_ratio=0.75,
                  coverage_time_bin=1, coverage_space_block=2, dump_positions=0,
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
-                 oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, model=None, processor=None):
+                 oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
+                 model=None, processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -195,9 +196,10 @@ class OfflineVideoEval:
                 <output>/positions/<video>.pt, for scripts/kv_coverage.py
             kept_kv_bits: 16 = FP16 (original); 4 / 2 = FP16 eviction unchanged (same tokens kept), but every kept
                 vision token is stored in INT4 / INT2, the last block too before the question (kv_bits must be 16)
-            kv_quantizer: "minmax" (groups of 64, key channel normalization) or "oscar" (OSCAR rotation + clipping,
-                quant_kv.oscar_quantize) for the INT storage (kv_bits < 16) or the fake quantization
-                (kept_kv_bits supports "minmax" only)
+            kv_quantizer: "minmax" (groups of 64, key channel normalization), "oscar" (OSCAR rotation + clipping,
+                quant_kv.oscar_quantize) or "kivi" (KIVI: keys per channel over groups of 32 tokens, values per token
+                in groups of 32, >= 128 most recent tokens FP16; docs/kivi_int4.md) for the INT storage (kv_bits < 16)
+                or the fake quantization (kept_kv_bits supports "minmax" only, fake_quant_bits not "kivi")
             oscar_rotation_dir: Directory with the OSCAR rotations (k_rotation_qqt_r_h_pbr.pt,
                 v_rotation_sst_r_h_pbr.pt from scripts/oscar_calibrate.py)
             oscar_clip_k, oscar_clip_v: OSCAR per-row clip ratios (quantile of |x|) for keys / values
@@ -205,6 +207,8 @@ class OfflineVideoEval:
                 rotation; False = OSCAR as published
             fake_quant_bits: 2 / 4 with kv_bits 16: keep FP16 eviction unchanged but pass every kept token older than
                 the recent_fp16_frames through quantize -> dequantize once (equal-token control, quant_kv.FakeQuantEviction)
+            kivi_residual: kv_quantizer "kivi": at least this many most recent tokens stay FP16 (KIVI's residual,
+                rounded up to whole frames; subsumed by recent_fp16_frames when those cover as many tokens)
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -229,8 +233,10 @@ class OfflineVideoEval:
             raise ValueError("fake_quant_bits simulates quantization in the FP16 path; use it with kv_bits 16")
         if fake_quant_bits and kept_kv_bits < 16:
             raise ValueError("fake_quant_bits and kept_kv_bits both quantize the FP16 eviction path; use one")
-        if kv_quantizer not in ("minmax", "oscar"):
-            raise ValueError(f"kv_quantizer must be minmax or oscar, got {kv_quantizer}")
+        if kv_quantizer not in QUANTIZERS:
+            raise ValueError(f"kv_quantizer must be one of {', '.join(QUANTIZERS)}, got {kv_quantizer}")
+        if kv_quantizer == "kivi" and (kept_kv_bits < 16 or fake_quant_bits):
+            raise NotImplementedError("kv_quantizer kivi supports the INT storage (kv_bits 4 / 2) only")
         if kv_quantizer == "oscar" and not oscar_rotation_dir:
             raise ValueError("kv_quantizer oscar needs oscar_rotation_dir")
         if kv_quantizer == "oscar" and kept_kv_bits < 16:
@@ -242,6 +248,7 @@ class OfflineVideoEval:
         self.oscar_rotation_dir = oscar_rotation_dir
         self.oscar_clip_k, self.oscar_clip_v = oscar_clip_k, oscar_clip_v
         self.oscar_center_keys = oscar_center_keys
+        self.kivi_residual = kivi_residual
         self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
                                    else recent_fp16_frames)
         self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and kv_bits < 16)
@@ -683,6 +690,7 @@ class OfflineVideoEval:
             oscar_clip_v=self.oscar_clip_v,
             oscar_center_keys=self.oscar_center_keys,
             adaptive_pooling=self.adaptive_pooling and bits is None,
+            kivi_residual=self.kivi_residual,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1018,6 +1026,9 @@ class OfflineVideoEval:
             "compress_ratio": self.compress_ratio,
             "coverage_time_bin": self.coverage_time_bin if self.compression_method in CORE_METHODS else None,
             "coverage_space_block": self.coverage_space_block if self.compression_method in CORE_METHODS else None,
+            # Only with kivi, so that the minmax / oscar configs stay as before
+            **({"kivi_group_size": KIVI_GROUP, "kivi_residual": self.kivi_residual}
+               if quantized and self.kv_quantizer == "kivi" else {}),
         }
 
     def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
@@ -1185,14 +1196,18 @@ def main():
                         help="16: FP16 (original). 4 / 2: InfiniPot-V's FP16 eviction keeps the same tokens, but "
                              "they are stored in INT4 / INT2 (the last block too, before the question); "
                              "use with --kv_bits 16")
-    parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=["minmax", "oscar"],
-                        help="INT format: minmax (groups of 64, key channel norm) or oscar (OSCAR rotation + clip)")
+    parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=list(QUANTIZERS),
+                        help="INT format: minmax (groups of 64, key channel norm), oscar (OSCAR rotation + clip) or "
+                             "kivi (KIVI: K per channel / V per token, groups of 32, >= 128 recent tokens FP16)")
     parser.add_argument("--oscar_rotation_dir", type=str, default=None,
                         help=f"Directory with {OSCAR_K_ROTATION} / {OSCAR_V_ROTATION} (scripts/oscar_calibrate.py)")
     parser.add_argument("--oscar_clip_k", type=float, default=OSCAR_CLIP_K, help="OSCAR key clip ratio (0: off)")
     parser.add_argument("--oscar_clip_v", type=float, default=OSCAR_CLIP_V, help="OSCAR value clip ratio (0: off)")
     parser.add_argument("--no_oscar_center_keys", action="store_true",
                         help="OSCAR as published: no per-channel key mean subtraction before the rotation")
+    parser.add_argument("--kivi_residual", type=int, default=KIVI_RESIDUAL,
+                        help="--kv_quantizer kivi: most recent tokens kept FP16 at least (KIVI's residual, rounded up "
+                             "to whole frames; the recent FP16 frames count towards it)")
     parser.add_argument("--fake_quant_bits", type=int, default=0, choices=[0, 2, 4],
                         help="With --kv_bits 16: same tokens as FP16 eviction, older ones quantized -> dequantized "
                              "once with --kv_quantizer (equal-token control)")
@@ -1268,6 +1283,7 @@ def main():
         oscar_clip_v=args.oscar_clip_v,
         oscar_center_keys=not args.no_oscar_center_keys,
         fake_quant_bits=args.fake_quant_bits,
+        kivi_residual=args.kivi_residual,
     )
 
     # Load dataset
