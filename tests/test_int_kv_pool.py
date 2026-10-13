@@ -208,6 +208,27 @@ class TestPoolAtPositions(unittest.TestCase):
                 expected = sum(vals) / len(vals) * len(cells) / size ** nd
                 self.assertAlmostEqual(got[h, i].item(), expected, places=10)
 
+    def test_single_token(self):
+        """One token per head (N == 1), 1 to 4 heads: 1D pooling returns the token x (kernel cells inside the video)
+        / kernel; 2D / 3D return the scores unchanged when the heads share one frame (kernel shrinks to the span)"""
+        rows = cols = 14
+        T = rows * cols
+        # The review's probe
+        self.assertTrue(torch.equal(pool_scores_at_positions(torch.tensor([[1.0]]), torch.tensor([[100]]),
+                                                             T, rows, 1, 3), torch.tensor([[1.0]])))
+        g = torch.Generator().manual_seed(3)
+        for heads in (1, 4):
+            score = torch.rand(heads, 1, generator=g, dtype=torch.float64)
+            for pos in (torch.tensor([[100]] * heads), torch.tensor([[0], [T - 1], [5 * T + 7], [100000 * T]][:heads])):
+                for nd, size in ((1, 3), (1, 5), (2, 5), (3, 7)):
+                    with self.subTest(heads=heads, pos=pos.flatten().tolist(), nd=nd, size=size):
+                        got = pool_scores_at_positions(score, pos, T, rows, nd, size)
+                        self.assertEqual(got.shape, (heads, 1))
+                        if nd > 1 and int(pos.max()) // T == int(pos.min()) // T:
+                            self.assertTrue(torch.equal(got, score))
+                        else:
+                            self._check_brute_force(score, pos, rows, cols, nd, size)
+
     def _sparse_positions(self, T, gap, seed):
         """Per head: tokens of a few frames, some frames 1-4 apart (inside / at / past the 3D-7 kernel reach) and
         clusters `gap` frames apart; heads occupy different frames"""

@@ -110,7 +110,8 @@ def pool_scores_at_positions(score, positions, token_per_frame: int, patch_size,
     sorted_frame, order = frame.sort(dim=1)
     gap = sorted_frame.diff(dim=1)
     step = torch.where(gap == 0, 0, 1 + (gap - 1).clamp(max=reach))
-    compact_sorted = torch.cat([torch.zeros_like(step[:, :1]), step.cumsum(dim=1)], dim=1)
+    # Leading zero column sized from the heads, not from step (empty when N == 1)
+    compact_sorted = torch.cat([step.new_zeros((step.shape[0], 1)), step.cumsum(dim=1)], dim=1)
     compact = torch.empty_like(compact_sorted).scatter_(1, order, compact_sorted)
     frame_num = int(compact_sorted[:, -1].max()) + 1
     if avg_pooling_nd > 1:
