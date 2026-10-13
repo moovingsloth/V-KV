@@ -761,6 +761,13 @@ class OfflineVideoEval:
         if rows * cols != T:
             raise ValueError(f"frame grid {rows} x {cols} does not match {T} tokens per frame")
         cache.frame_grid = (rows, cols)
+        # Recent frames the compressions keep FP16 and take TaR queries from (kivi: raised to cover its residual);
+        # the TaR allocation uses the same count
+        R_fp16 = cache.fp16_recent_frames(T, R)
+        if R_fp16 >= self.compress_frame_num:
+            raise ValueError(f"{R_fp16} recent FP16 frames (recent_fp16_frames {R}, kivi_residual "
+                             f"{self.kivi_residual} at {T} tokens per frame) leave no room for older tokens in "
+                             f"compress_frame_num={self.compress_frame_num}")
         token_bytes = cache.fp16_token_bytes
         frame_bytes = T * token_bytes
         budget_pre = (system_size + self.block_size * T) * token_bytes
@@ -789,9 +796,11 @@ class OfflineVideoEval:
                         token_per_frame=T,
                         recent_frames=R,
                         method=self.compression_method,
-                        tar_share=tar_share_of_past(self.tar_ratio, target_frames, R),
+                        tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
                     )
                     used = cache.nbytes()
+                    if entry["compressed"] and used > target:
+                        raise RuntimeError(f"KV cache {used} B after compression exceeds the target {target} B")
                     fit = (budget_pre - used) // frame_bytes
                     entry.update(target_bytes=target, bytes_after_compress=used,
                                  compress_time=time.time() - compress_start)
@@ -801,7 +810,8 @@ class OfflineVideoEval:
                     raise RuntimeError(
                         f"KV budget cannot take a single frame: {used} B in cache after compression, "
                         f"budget {budget_pre} B, one frame {frame_bytes} B (block_size={self.block_size}, "
-                        f"compress_frame_num={self.compress_frame_num}, recent_fp16_frames={R}, kv_bits={self.kv_bits})")
+                        f"compress_frame_num={self.compress_frame_num}, recent_fp16_frames={R} ({R_fp16} kept FP16), "
+                        f"kv_bits={self.kv_bits})")
                 frame_end = cur_frame + frames_in_block
 
                 block_video_embeds = self._visual_encoding_block(
