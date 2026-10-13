@@ -8,6 +8,8 @@ Tests for the KIVI INT format (--kv_quantizer kivi, quant_kv.kivi_* and Quantize
   compressions and evictions.
 - Residual: the recent FP16 frames cover at least kivi_residual tokens; old tokens short of a key group stay FP16.
 - nbytes() is the sum of every stored tensor and equals the byte formula of docs/kivi_int4.md; budgets hold.
+- A target below the FP16 part a compression must keep (system, carry, residual) raises with the cache unchanged;
+  the INT prefill rejects such settings and takes the TaR share from the recent frames actually kept FP16.
 - kv_bits 16 ignores --kv_quantizer; minmax / oscar are covered by test_quant_kv / test_int_kv_pool / test_oscar.
 CPU only.
 """
@@ -15,6 +17,7 @@ CPU only.
 import os
 import sys
 import unittest
+from unittest import mock
 
 import torch
 
@@ -23,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from quant_kv import (  # noqa: E402
     KIVI_GROUP, KIVI_RESIDUAL, FakeQuantEviction, QuantizedKVCache, _attention_math, dequantize_groups,
-    kivi_dequantize_keys, kivi_group_bytes, kivi_quantize_keys, kivi_token_bytes, quantize_groups,
+    kivi_dequantize_keys, kivi_group_bytes, kivi_quantize_keys, kivi_token_bytes, quantize_groups, tar_share_of_past,
 )
 from test_quant_kv import _reference_kv, tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -282,10 +285,49 @@ class TestKiviCache(unittest.TestCase):
         out = layer.attend(query, 0.125)
         ref, _ = _attention_math(query.transpose(1, 2), ref_k.transpose(1, 2), ref_v.transpose(1, 2), True, 0.125)
         torch.testing.assert_close(out.float(), ref, atol=1e-3, rtol=1e-3)
-        # Nothing fits: every INT token and group is dropped
-        cache.compress(fp_bytes - 1, 1, 0, "infinipot-v", 0.25)
-        self.assertEqual((layer.num_quant(), layer.k_groups.numel()), (0, 0))
+        # Only the FP16 part fits (system + 2 carried tokens): every INT token and group is dropped
+        fp_bytes = 2 * self.H * D * 2 * (s + 2)
+        with self.assertRaises(ValueError):  # below the FP16 part: nothing changes
+            cache.compress(fp_bytes - 1, 1, 0, "infinipot-v", 0.25)
+        self.assertEqual((layer.num_quant(), layer.k_groups.numel()), (1, 1))
+        self.assertTrue(cache.compress(fp_bytes, 1, 0, "infinipot-v", 0.25))
+        self.assertEqual((layer.num_quant(), layer.k_groups.numel(), layer.fp_carry), (0, 0, 2))
+        self.assertEqual(layer.nbytes(), fp_bytes)
         self.assertEqual(layer.nbytes(), _formula_bytes(layer))
+
+    def test_target_below_fp16_part_raises(self):
+        """Default residual 128 and a nonzero carry: the FP16 part (system + carry + residual frames) is the floor
+        of a compression. Below it, compress raises and no layer changes; at it, no INT token is kept."""
+        s, T, H, D = self.sys_len, 24, self.H, self.D
+        tok = 2 * H * D * 2  # FP16 bytes of one token in one layer
+        k, v = _stream(H, s + 8 * T, D, 12)
+        for L in (1, 2):
+            with self.subTest(L=L):
+                cache = self._cache(L=L, residual=KIVI_RESIDUAL)
+                cache.frame_grid = (4, 6)
+                self._feed(cache, k, v)
+                # 8 frames, 2 recent frames raised to ceil(128 / 24) = 6: 48 old tokens = 1 key group + 16 carried
+                self.assertEqual(cache.fp16_recent_frames(T, 2), 6)
+                floor = (s + 16 + 6 * T) * tok
+                before = cache.nbytes()
+                for target in ((s + 6 * T) * tok, floor - 1):  # six frames (the reported case), one byte short
+                    with self.assertRaisesRegex(ValueError, "FP16 part"):
+                        cache.compress(L * target, T, 2, "infinipot-v", 0.5)
+                    self.assertEqual(cache.nbytes(), before)
+                    for layer in cache.layers:
+                        self.assertEqual((layer.num_fp(), layer.num_quant(), layer.fp_carry), (s + 8 * T, 0, 0))
+                self.assertTrue(cache.compress(L * floor, T, 2, "infinipot-v", 0.5))
+                for layer in cache.layers:
+                    self.assertEqual((layer.num_quant(), layer.fp_carry, layer.nbytes()), (0, 16, floor))
+                    self.assertEqual(layer.nbytes(), _formula_bytes(layer))
+                # One INT token and its key group more: kept
+                cache = self._cache(L=L, residual=KIVI_RESIDUAL)
+                cache.frame_grid = (4, 6)
+                self._feed(cache, k, v)
+                target = floor + H * cache.quant_token_bytes + cache.kivi_group_bytes
+                self.assertTrue(cache.compress(L * target, T, 2, "infinipot-v", 0.5))
+                for layer in cache.layers:
+                    self.assertEqual((layer.num_quant(), layer.k_groups.numel(), layer.nbytes()), (1, 1, target))
 
     def test_attention_matches_reference(self):
         s, T = self.sys_len, self.T
@@ -397,6 +439,46 @@ class TestKiviEndToEnd(unittest.TestCase):
                 self.assertEqual((config["kv_quantizer"], config["kivi_group_size"], config["kivi_residual"]),
                                  ("kivi", 32, 72))
                 self.assertFalse(config["key_channel_norm"])
+
+    def test_prefill_rejects_residual_beyond_budget(self):
+        """Default residual 128 at 24 tokens per frame = 6 recent FP16 frames: no room in compress_frame_num 6"""
+        inputs, sys_len, T, frames = tiny_inputs(frames=16, grid_h=8, grid_w=12)
+        ev = self._evaluator(4, kv_quantizer="kivi")
+        with self.assertRaisesRegex(ValueError, "compress_frame_num=6"):
+            ev._block_wise_prefill_quant(inputs, inputs["input_ids"], sys_len, T, frames)
+        ev = self._evaluator(4, kv_quantizer="kivi", block_size=10, compress_frame_num=7)  # 1 frame left: runs
+        cache, _ = ev._block_wise_prefill_quant(inputs, inputs["input_ids"], sys_len, T, frames)
+        for e in ev.last_block_log:
+            if e["compressed"]:
+                self.assertLessEqual(e["bytes_after_compress"], e["target_bytes"])
+
+    def test_prefill_tar_share_uses_kept_recent_frames(self):
+        """TaR share of the past from the recent frames kept FP16 (2 raised to 3 by the residual of 72 tokens)"""
+        inputs, sys_len, T, frames = tiny_inputs(frames=32, grid_h=8, grid_w=12)
+        ev = self._evaluator(4, kv_quantizer="kivi", kivi_residual=72, tar_ratio=0.5)
+        calls = []
+        compress = QuantizedKVCache.compress
+
+        def spy(cache, target_bytes, token_per_frame, recent_frames, method, tar_share):
+            calls.append((cache, target_bytes, recent_frames, tar_share))
+            return compress(cache, target_bytes, token_per_frame, recent_frames, method, tar_share)
+
+        with mock.patch.object(QuantizedKVCache, "compress", autospec=True, side_effect=spy):
+            ev._block_wise_prefill_quant(inputs, inputs["input_ids"], sys_len, T, frames)
+        self.assertTrue(calls)
+        for cache, target, recent, share in calls:
+            self.assertEqual((recent, cache.fp16_recent_frames(T, recent)), (2, 3))
+            target_frames = (target / cache.fp16_token_bytes - sys_len) / T
+            self.assertEqual(share, tar_share_of_past(0.5, target_frames, 3))
+        self.assertEqual(calls[0][3], 0.0)  # 6 target frames: 3 TaR frames = the 3 recent ones (was 0.25 with 2)
+
+    def test_prefill_checks_target_after_compress(self):
+        """A compression that leaves more than its target in the cache stops the prefill"""
+        inputs, sys_len, T, frames = tiny_inputs(frames=32, grid_h=8, grid_w=12)
+        ev = self._evaluator(4, kv_quantizer="kivi", kivi_residual=72)
+        with mock.patch.object(QuantizedKVCache, "compress", return_value=True):  # claims success, keeps all
+            with self.assertRaisesRegex(RuntimeError, "after compression exceeds the target"):
+                ev._block_wise_prefill_quant(inputs, inputs["input_ids"], sys_len, T, frames)
 
     def test_kv_bits_16_unchanged(self):
         """kv_bits 16 ignores --kv_quantizer: same FP16 eviction cache and config as the default"""

@@ -533,29 +533,54 @@ class QuantKVLayer:
         mark = torch.zeros(1, sel.shape[1], n_cand, dtype=torch.bool, device=sel.device).scatter_(2, core, True)
         self.core_mask = mark.gather(2, sel)
 
+    def kivi_plan(self, target_bytes: int, token_per_frame: int, recent_frames: int):
+        """
+        FP16 / INT split of the next KIVI compression to `target_bytes`, or None if there is nothing to compress:
+        (R recent FP16 frames, n_old older vision tokens, n_new of them quantized (whole key groups), carry = the
+        others, kept FP16, fp_bytes of the FP16 part). The FP16 part (system, carry, recent frames) cannot be
+        evicted: if it alone exceeds target_bytes, raises ValueError (nothing is changed).
+        """
+        cache = self.cache
+        sys_len, T, gs = cache.sys_len, token_per_frame, cache.group_size
+        R = cache.fp16_recent_frames(T, recent_frames)
+        n_vis = self.num_fp() - sys_len
+        assert (n_vis - self.fp_carry) % T == 0, \
+            f"FP16 vision tokens ({n_vis}, {self.fp_carry} carried) must be whole frames of {T} tokens"
+        n_frames = (n_vis - self.fp_carry) // T
+        if n_frames <= R:
+            return None
+        n_old = self.fp_carry + (n_frames - R) * T
+        n_new = n_old // gs * gs  # whole key groups; the rest stays FP16
+        carry = n_old - n_new
+        _, H, _, D = self.fp_k.shape
+        fp_bytes = 2 * H * D * self.fp_k.element_size() * (sys_len + carry + R * T)
+        if fp_bytes > target_bytes:
+            raise ValueError(
+                f"KIVI compression of layer {self.layer_idx} cannot meet its target of {target_bytes} B: the FP16 "
+                f"part it must keep takes {fp_bytes} B ({sys_len} system tokens, {carry} old tokens short of a key "
+                f"group of {gs}, {R} recent frames of {T} tokens = max(recent_frames {recent_frames}, "
+                f"ceil(kivi_residual {cache.kivi_residual} / {T}))). Raise the budget (compress_frame_num) or lower "
+                f"kivi_residual / recent_fp16_frames")
+        return R, n_old, n_new, carry, fp_bytes
+
     def _compress_kivi(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str,
                        tar_share: float) -> bool:
         """
         compress() with the KIVI format. FP16: the system tokens, the last max(recent_frames, ceil(kivi_residual /
         T)) frames (KIVI's residual) and the old tokens that do not fill a whole key group (fp_carry, < 32). The
         other old tokens are quantized in key groups of 32 consecutive positions, then ranked with the stored ones;
-        the kept tokens are the best ones whose codes and live key groups fit in `target_bytes`.
+        the kept tokens are the best ones whose codes and live key groups fit in `target_bytes`. Raises ValueError
+        if the FP16 part alone exceeds `target_bytes` (kivi_plan).
         """
+        plan = self.kivi_plan(target_bytes, token_per_frame, recent_frames)
+        if plan is None:
+            return False
+        R, n_old, n_new, carry, fp_bytes = plan
         cache = self.cache
         sys_len, T, gs = cache.sys_len, token_per_frame, cache.group_size
-        R = max(recent_frames, -(-cache.kivi_residual // T))
         n_vis = self.num_fp() - sys_len
-        assert (n_vis - self.fp_carry) % T == 0, \
-            f"FP16 vision tokens ({n_vis}, {self.fp_carry} carried) must be whole frames of {T} tokens"
-        n_frames = (n_vis - self.fp_carry) // T
-        if n_frames <= R:
-            return False
-
         _, H, _, D = self.fp_k.shape
         device = self.fp_k.device
-        n_old = self.fp_carry + (n_frames - R) * T
-        n_new = n_old // gs * gs  # whole key groups; the rest stays FP16
-        carry = n_old - n_new
         first = self.seen - n_vis  # position of the first old token
         assert (first - sys_len) % gs == 0, "key groups must tile the vision tokens from the first one"
         old_k = self.fp_k[:, :, sys_len:sys_len + n_new]
@@ -563,8 +588,7 @@ class QuantKVLayer:
         recent_k = self.fp_k[:, :, sys_len + n_old:]
         old_pos = torch.arange(first, first + n_new, device=device, dtype=POS_DTYPE).view(1, 1, -1).expand(1, H, -1)
 
-        fp_bytes = 2 * H * D * self.fp_k.element_size() * (sys_len + carry + R * T)
-        budget = target_bytes - fp_bytes
+        budget = target_bytes - fp_bytes  # >= 0 (kivi_plan)
         self.core_keep = max(0, budget // (2 * H * D * self.fp_k.element_size()))
 
         n_prev = self.num_quant()
@@ -874,6 +898,15 @@ class QuantizedKVCache:
         layer.append(key_states, value_states)
         return layer, layer
 
+    def fp16_recent_frames(self, token_per_frame: int, recent_frames: int) -> int:
+        """
+        Recent frames a compression keeps FP16 (and scores TaR queries from): recent_frames, for "kivi" raised to
+        ceil(kivi_residual / token_per_frame) if it covers fewer tokens
+        """
+        if self.quantizer != "kivi":
+            return recent_frames
+        return max(recent_frames, -(-self.kivi_residual // token_per_frame))
+
     def get_seq_length(self, layer_idx: int = 0) -> int:
         layer = self.layers[layer_idx]
         return layer.num_fp() + layer.num_quant()
@@ -888,6 +921,11 @@ class QuantizedKVCache:
     def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str = "infinipot-v",
                  tar_share: float = 0.25) -> bool:
         per_layer = target_bytes // len(self.layers)
+        if self.quantizer == "kivi":
+            # Every layer's FP16 part must fit before any layer compresses: an infeasible target raises ValueError
+            # with the cache unchanged
+            for layer in self.layers:
+                layer.kivi_plan(per_layer, token_per_frame, recent_frames)
         done = [layer.compress(per_layer, token_per_frame, recent_frames, method, tar_share)
                 for layer in self.layers]
         return any(done)

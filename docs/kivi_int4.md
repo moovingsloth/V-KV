@@ -33,14 +33,21 @@ is the same idea, so it is **subsumed** rather than added: the FP16 recent regio
 `max(recent_fp16_frames, ceil(kivi_residual / tokens_per_frame))` frames. With the paper sampling a frame has at
 least 112 tokens (cmp_int4_6kf: 119-252, mostly 120; gen_mlvu_int4_b46: 112 and up, mostly 130), so the 5 recent
 frames hold >= 560 tokens and the residual changes nothing in these runs. It only grows the region for frames of
-fewer than 26 tokens. (If it grew past `compress_frame_num` frames, the budget could not take a frame and the run
-stops with the usual "KV budget cannot take a single frame" error.)
+fewer than 26 tokens. The TaR allocation (`tar_share_of_past`, recent frames included) uses the same raised count
+(`QuantizedKVCache.fp16_recent_frames`), since those are the frames TaR takes its queries from. If the raised count
+reaches `compress_frame_num`, the INT prefill refuses to start (ValueError).
 
 Old tokens that do not fill a whole key group also stay FP16, as KIVI keeps a partial group in its residual: after
 quantizing `floor(n_old / 32)` groups, the remaining `n_old mod 32` tokens (at most 31, right before the recent
 frames, `QuantKVLayer.fp_carry`) stay FP16. They cannot be evicted by that compression and become the first tokens
 of the next one's groups. Tokens appended after the last compression (the last block, the question, the answer)
 stay FP16 as in the other formats.
+
+The system tokens, the carry and the recent frames are the floor of a compression: none of them can be evicted. If
+that FP16 part alone exceeds a layer's target, `compress` raises ValueError before any layer changes, instead of
+keeping zero INT tokens and ending above the target (`QuantKVLayer.kivi_plan`; e.g. frames of fewer than 31
+tokens with the recent frames one short of `compress_frame_num`: a carry of more than one frame does not fit). The
+target is not enlarged: an equal-byte comparison with FP16 needs the same targets.
 
 ## Bytes
 
@@ -70,7 +77,8 @@ With evictions a group keeps fewer than 32 tokens, so a kept token's share of it
 token count to the budget with the group bytes included (`QuantKVLayer._kivi_fit`): it selects `keep` tokens,
 finds the longest prefix of each head's ranking whose tokens plus live groups fit, selects again with that count,
 and after `KIVI_FIT_ATTEMPTS` (4) selections keeps the prefix that fits. So KIVI INT4 and FP16 use the same bytes
-(`kv_budget_ok` in the results checks `bytes_after_compress <= target_bytes` and `bytes_after_insert <= budget_pre`).
+(`kv_budget_ok` in the results checks `bytes_after_compress <= target_bytes` and `bytes_after_insert <= budget_pre`;
+the INT prefill raises if either is exceeded).
 
 ## Runs
 
