@@ -183,22 +183,93 @@ class TestPoolAtPositions(unittest.TestCase):
         score = torch.rand(pos.shape, generator=g, dtype=torch.float64)
         for nd, size in ((1, 3), (2, 5), (3, 7)):
             with self.subTest(nd=nd):
-                got = pool_scores_at_positions(score, pos, T, rows, nd, size)
-                r = size // 2
-                for h in range(H):
-                    present = {int(p): float(s) for p, s in zip(pos[h], score[h])}
-                    for i, p in enumerate(pos[h].tolist()):
-                        f, y, x = p // T, p % T // cols, p % cols
-                        if nd == 1:
-                            cells = [p + d for d in range(-r, r + 1) if 0 <= p + d < F * T]
-                        else:
-                            fs = range(f - r, f + r + 1) if nd == 3 else [f]
-                            cells = [(ff * rows + yy) * cols + xx for ff in fs for yy in range(y - r, y + r + 1)
-                                     for xx in range(x - r, x + r + 1)
-                                     if 0 <= ff < F and 0 <= yy < rows and 0 <= xx < cols]
-                        vals = [present[c] for c in cells if c in present]
-                        expected = sum(vals) / len(vals) * len(cells) / size ** nd
-                        self.assertAlmostEqual(got[h, i].item(), expected, places=10)
+                self._check_brute_force(score, pos, rows, cols, nd, size)
+
+    def _check_brute_force(self, score, pos, rows, cols, nd, size):
+        """pool_scores_at_positions against the mean of the tokens present under each kernel, by enumeration"""
+        T = rows * cols
+        got = pool_scores_at_positions(score, pos, T, rows, nd, size)
+        first = int(pos.min()) // T * T
+        F = (int(pos.max()) - first) // T + 1
+        r = size // 2
+        for h in range(pos.shape[0]):
+            present = {int(p) - first: float(s) for p, s in zip(pos[h], score[h])}
+            for i, p in enumerate(pos[h].tolist()):
+                p -= first
+                f, y, x = p // T, p % T // cols, p % cols
+                if nd == 1:
+                    cells = [p + d for d in range(-r, r + 1) if 0 <= p + d < F * T]
+                else:
+                    fs = range(f - r, f + r + 1) if nd == 3 else [f]
+                    cells = [(ff * rows + yy) * cols + xx for ff in fs for yy in range(y - r, y + r + 1)
+                             for xx in range(x - r, x + r + 1)
+                             if 0 <= ff < F and 0 <= yy < rows and 0 <= xx < cols]
+                vals = [present[c] for c in cells if c in present]
+                expected = sum(vals) / len(vals) * len(cells) / size ** nd
+                self.assertAlmostEqual(got[h, i].item(), expected, places=10)
+
+    def _sparse_positions(self, T, gap, seed):
+        """Per head: tokens of a few frames, some frames 1-4 apart (inside / at / past the 3D-7 kernel reach) and
+        clusters `gap` frames apart; heads occupy different frames"""
+        g = torch.Generator().manual_seed(seed)
+        heads = []
+        for frames in ([0, 1, 3, 7, gap, gap + 2, 2 * gap], [2, 6, 12, gap + 1, gap + 4, 2 * gap - 3, 2 * gap]):
+            tok = torch.cat([f * T + torch.randperm(T, generator=g)[:5] for f in frames])
+            heads.append(tok[torch.randperm(len(tok), generator=g)])
+        return torch.stack(heads)
+
+    def test_sparse_far_apart_brute_force(self):
+        """Missing-token and boundary semantics hold on widely separated positions (frame axis compacted)"""
+        rows = cols = 7
+        T = rows * cols
+        g = torch.Generator().manual_seed(2)
+        for gap in (9, 100000):
+            pos = self._sparse_positions(T, gap, gap) + 3 * T  # not starting at frame 0
+            score = torch.rand(pos.shape, generator=g, dtype=torch.float64)
+            for nd, size in ((1, 3), (2, 5), (3, 7)):
+                with self.subTest(gap=gap, nd=nd):
+                    self._check_brute_force(score, pos, rows, cols, nd, size)
+        # 1D across frame boundaries: last / first patch of frames 1 apart and 2 apart
+        pos = torch.tensor([[T - 1, T, 3 * T - 1, 5 * T, 5 * T + 1, 100000 * T]])
+        self._check_brute_force(torch.rand(pos.shape, generator=g, dtype=torch.float64), pos, rows, cols, 1, 3)
+
+    def test_grid_bounded_by_tokens_not_span(self):
+        """The pooling grid and every buffer allocated have the same size however far apart the positions are"""
+        rows, T = 14, 196
+        real_pool, real_new_zeros = kvcache_utils.pool_scores, torch.Tensor.new_zeros
+
+        def sizes(score, pos, nd, size):
+            seen = []
+
+            def pool(x, *args):
+                seen.append(x.numel())
+                return real_pool(x, *args)
+
+            def new_zeros(self, shape, *args, **kw):
+                seen.append(torch.Size(shape).numel())
+                return real_new_zeros(self, shape, *args, **kw)
+
+            with mock.patch.object(kvcache_utils, "pool_scores", pool), \
+                    mock.patch.object(torch.Tensor, "new_zeros", new_zeros):
+                pool_scores_at_positions(score, pos, T, rows, nd, size)
+            return seen
+
+        # The review's probe: 4 heads, 2 tokens each, at the first and the last token of 100000 frames
+        score = torch.rand(4, 2)
+        for nd, size in ((1, 3), (2, 5), (3, 7)):
+            with self.subTest(nd=nd):
+                near = sizes(score, torch.tensor([[0, 10 * T - 1]] * 4), nd, size)
+                far = sizes(score, torch.tensor([[0, 100000 * T - 1]] * 4), nd, size)
+                self.assertEqual(near, far)
+                self.assertLessEqual(max(far), 4 * max(size, 2 * (size // 2 + 1)) * T)
+        # Sparse heads with a growing gap: the same grid once the gap is past the kernel reach
+        score = torch.rand(2, 35)
+        for nd, size in ((1, 3), (2, 5), (3, 7)):
+            with self.subTest(nd=nd, sparse=True):
+                base = sizes(score, self._sparse_positions(T, 20, 0), nd, size)
+                for gap in (100, 10000, 1000000):
+                    self.assertEqual(sizes(score, self._sparse_positions(T, gap, 0), nd, size), base)
+                self.assertLessEqual(max(base), 2 * 35 * (size // 2 + 1) * T)
 
 
 # ---------------------------------------------------------------------------

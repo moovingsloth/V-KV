@@ -80,19 +80,63 @@ def pool_scores_at_positions(score, positions, token_per_frame: int, patch_size,
     rescaled by (kernel cells inside the video) / (kernel cells holding a token), i.e. a position without a token
     (evicted) counts as the mean of the tokens around it, a position outside the video as zero (pool_scores' zero
     padding). When the positions are whole frames this equals pool_scores on them exactly.
+
+    The grid holds only the frames of each head that have a token, with up to `reach` empty frames kept between
+    two of them (the frames a kernel can span), so it is at most heads x min(span, N * (reach + 1)) frames whatever
+    the distance between the positions: frames no kernel around a token touches add nothing to the sums. The
+    kernel size and the kernel cells inside the video are those of the whole span.
     Returns the pooled scores [heads, N].
     """
     if avg_pooling_nd <= 0:
         return score
-    first = positions.min() // token_per_frame * token_per_frame
-    flat = positions - first
-    frame_num = int(flat.max()) // token_per_frame + 1
-    shape = (score.shape[0], frame_num * token_per_frame)
+    T = token_per_frame
+    cols = T // patch_size
+    frame = positions // T
+    first = frame.min()
+    span = int(frame.max() - first) + 1
+    rel = positions - first * T
+    if avg_pooling_nd == 1:
+        kernel, reach = pool_size, -(-(pool_size // 2) // T)
+    else:
+        kernel = min(pool_size, span, patch_size, cols)  # pool_scores' kernel on the whole span
+        if kernel % 2 == 0:
+            kernel -= 1
+        if kernel < 2:
+            return score
+        reach = kernel // 2 if avg_pooling_nd == 3 else 0
+    r = kernel // 2
+
+    # Compact frame of each token: per head, occupied frames in order with min(gap, reach) empty frames between them
+    sorted_frame, order = frame.sort(dim=1)
+    gap = sorted_frame.diff(dim=1)
+    step = torch.where(gap == 0, 0, 1 + (gap - 1).clamp(max=reach))
+    compact_sorted = torch.cat([torch.zeros_like(step[:, :1]), step.cumsum(dim=1)], dim=1)
+    compact = torch.empty_like(compact_sorted).scatter_(1, order, compact_sorted)
+    frame_num = int(compact_sorted[:, -1].max()) + 1
+    if avg_pooling_nd > 1:
+        frame_num = max(frame_num, kernel)  # so that pool_scores does not shrink the kernel below the span's
+    flat = compact * T + positions % T
+
+    shape = (score.shape[0], frame_num * T)
     grid = score.new_zeros(shape).scatter_(1, flat, score)
     present = score.new_zeros(shape).scatter_(1, flat, 1.0)
-    pooled = pool_scores(grid, avg_pooling_nd, pool_size, frame_num, patch_size).gather(1, flat)
-    covered = pool_scores(present, avg_pooling_nd, pool_size, frame_num, patch_size).gather(1, flat)
-    inside = pool_scores(torch.ones_like(present), avg_pooling_nd, pool_size, frame_num, patch_size).gather(1, flat)
+    pooled = pool_scores(grid, avg_pooling_nd, kernel, frame_num, patch_size).gather(1, flat)
+    del grid
+    covered = (pool_scores(present, avg_pooling_nd, kernel, frame_num, patch_size).gather(1, flat)
+               * kernel ** avg_pooling_nd).round()
+    del present
+
+    # Kernel cells inside the video [first frame, last frame] (pool_scores' zero padding outside)
+    def inside_count(i, n):
+        return (torch.clamp(i + r, max=n - 1) - torch.clamp(i - r, min=0) + 1).to(score.dtype)
+
+    if avg_pooling_nd == 1:
+        inside = inside_count(rel, span * T)
+    else:
+        patch = positions % T
+        inside = inside_count(patch // cols, patch_size) * inside_count(patch % cols, cols)
+        if avg_pooling_nd == 3:
+            inside = inside * inside_count(frame - first, span)
     return pooled * (inside / covered)
 
 
