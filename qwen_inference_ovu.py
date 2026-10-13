@@ -170,7 +170,8 @@ class OfflineVideoEval:
             compression_method: Method for KV cache compression
             tar_ratio: Ratio for tar vs other methods
             query_ratio: Ratio of query frames for tar method
-            adaptive_pooling: Whether to use adaptive pooling
+            adaptive_pooling: Whether to use adaptive pooling (with kv_bits 4 / 2: of the VaN of the dequantized tokens,
+                at their positions in the video; quant_kv.QuantKVLayer._pool_van)
             load_dumped: Whether to load dumped preprocessed inputs if available
             per_frame: Whether to select complete frames (for val_norm method)
             kv_bits: 16 = FP16 eviction (original); 4 / 2 = keep selected past tokens in INT4 / INT2.
@@ -211,8 +212,6 @@ class OfflineVideoEval:
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
         if kv_bits < 16 and kv_budget:
             raise NotImplementedError("kv_budget sets block_size per video; it is not supported with kv_bits < 16")
-        if kv_bits < 16 and adaptive_pooling:
-            raise NotImplementedError("adaptive_pooling needs whole frames; it is not supported with kv_bits < 16")
         if kv_bits == 16 and (compression_method in CORE_METHODS or dump_positions):
             raise NotImplementedError(f"{compression_method} and dump_positions need kv_bits 4 or 2")
         if coverage_time_bin < 1 or coverage_space_block < 1:
@@ -683,6 +682,7 @@ class OfflineVideoEval:
             oscar_clip_k=self.oscar_clip_k,
             oscar_clip_v=self.oscar_clip_v,
             oscar_center_keys=self.oscar_center_keys,
+            adaptive_pooling=self.adaptive_pooling and bits is None,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
