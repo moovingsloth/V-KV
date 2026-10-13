@@ -8,6 +8,7 @@ This module integrates vision encoding and LLM block processing:
 
 import os
 import json
+from collections import Counter
 import torch
 import time
 from tqdm import tqdm
@@ -134,6 +135,45 @@ def shard_by_video(data, num_shards, shard_index):
     for item in data:
         video_order.setdefault(item["video"], len(video_order))
     return [item for item in data if video_order[item["video"]] % num_shards == shard_index]
+
+
+def resume_key(video_path, question, question_id=None, choices=None):
+    """Identity of a question for resuming: its question_id, else its candidates (MLVU repeats question text on a
+    video with other candidates, e.g. ego Q950 / Q937)"""
+    if question_id is not None:
+        return (video_path, question, "id", str(question_id))
+    if choices is not None:
+        return (video_path, question, "choices", tuple(choices) if isinstance(choices, (list, tuple)) else choices)
+    return (video_path, question)
+
+
+def item_resume_key(data_item):
+    return resume_key(data_item["video"], data_item["questions"], data_item.get("question_id"),
+                      data_item.get("choices"))
+
+
+def finished_keys(results):
+    """(resume keys of finished rows, count of legacy rows per (video_path, question)); rows written before
+    question_id was stored have no question_id field"""
+    done, legacy = set(), Counter()
+    for r in results:
+        if "question_id" in r:
+            done.add(resume_key(r["video_path"], r["question"], r["question_id"], r.get("choices")))
+        else:
+            legacy[(r["video_path"], r["question"])] += 1
+    return done, legacy
+
+
+def is_finished(data_item, done, legacy):
+    """Whether data_item already has a result. A legacy row stands for the first item, in dataset order, with its
+    (video_path, question): the old resume key ran that one and skipped the later ones, so those run now"""
+    if item_resume_key(data_item) in done:
+        return True
+    pair = (data_item["video"], data_item["questions"])
+    if legacy[pair] > 0:
+        legacy[pair] -= 1
+        return True
+    return False
 
 
 class OfflineVideoEval:
@@ -1054,13 +1094,13 @@ class OfflineVideoEval:
             with open(partial_path) as f:
                 results = [json.loads(line) for line in f if line.strip()]
             print(f"Resuming: {len(results)} samples already done in {partial_path}")
-        done = {(r["video_path"], r["question"]) for r in results}
+        done, legacy = finished_keys(results)
         last_question, last_response = None, None
 
         print(f"Starting evaluation on {dataset_name} with {len(dataset)} samples...")
 
         for idx, data_item in enumerate(tqdm(dataset, desc=f"Evaluating {dataset_name}", dynamic_ncols=True)):
-            if (data_item["video"], data_item["questions"]) in done:
+            if is_finished(data_item, done, legacy):
                 continue
             is_first_sample = (idx == 0)
             question_text = format_question(data_item, dataset_name)
@@ -1104,6 +1144,8 @@ class OfflineVideoEval:
             result = {
                 "video_name": data_item["video_name"],
                 "question": data_item["questions"],
+                "question_id": data_item.get("question_id"),
+                "choices": data_item.get("choices"),
                 "ground_truth": ground_truth,
                 "predicted_answer": pred_answer,
                 "model_response": response,
@@ -1124,7 +1166,6 @@ class OfflineVideoEval:
                 result["peak_mem_reserved_gib"] = torch.cuda.max_memory_reserved() / GIB
             if dataset_name == "videomme":
                 result["duration"] = data_item.get("duration")
-                result["choices"] = data_item.get("choices")
             if self.last_positions is not None:
                 self._dump_positions(output_path, data_item["video_name"], result)
             results.append(result)

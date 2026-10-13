@@ -60,6 +60,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
             
             results.append({
                 "questions": item["question"],
+                "question_id": item.get("question_id"),
                 "video": video_path,
                 "subtitle": os.path.join(self.data_path, "subtitle", f"{video_ytid}.srt"),
                 "video_name": video_ytid,
@@ -96,6 +97,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
                     "video": os.path.join(self.data_path, video_folder, data["video"]),
                     "video_name": data["video"],
                     "questions": data["question"],
+                    "question_id": data.get("question_id"),
                     "prompt": question,
                     "answer": answer,
                     "duration": data["duration"],
@@ -130,6 +132,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
                     "video": os.path.join(self.data_path, "video", data["video"]),
                     "video_name": data["video"],
                     "questions": data["question"],
+                    "question_id": data.get("question_id"),
                     "prompt": question,
                     "answer": data["answer"],
                     "duration": data["duration"],
@@ -160,6 +163,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
                 "video": os.path.join(self.data_path, "video", f"{key}.mp4"),
                 "video_name": key,
                 "questions": data["question"],
+                "question_id": key,
                 "prompt": prompt,
                 "answer": answer_map.get(answer),
                 "choices": ", ".join(f"{i}.{opt}" for i, opt in enumerate(options)),
