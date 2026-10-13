@@ -131,7 +131,12 @@ python3 qwen_inference_ovu.py --dataset videomme --data_path <videomme dir> --lo
   baseline the same non-KV savings, to separate them from the KV savings.
 - Each result records the peak `torch.cuda.max_memory_allocated` / `max_memory_reserved` of that question (weights,
   inputs, KV and metadata, temporaries), retained tokens, KV bytes and prefill / decode / compression times;
-  `efficiency.json` summarizes them (per duration for Video-MME). `adaptive_pooling` is not supported with INT KV.
+  `efficiency.json` summarizes them (per duration for Video-MME).
+- **Adaptive pooling** (`--adaptive_pooling`) works with INT KV: the VaN scores (value norms of the dequantized
+  stored tokens and of the FP16 candidates) are pooled at their positions in the video, evicted positions counting
+  as the mean of their kept neighbors, with the same layer-adaptive kernels as the FP16 path. Pooling only changes
+  which tokens are kept; stored codes are never re-quantized and new tokens go through the same INT4 / INT2 / OSCAR
+  quantizer as without pooling.
 
 Tests (CPU; the FlashAttention check runs when a GPU is present): `python -m unittest discover -s tests -v`
 

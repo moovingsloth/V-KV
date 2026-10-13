@@ -29,6 +29,12 @@ Two quantizers:
   the same large offset (94-100 % of the key energy in Qwen2-VL-7B); a per-row 2-bit grid spent on that offset
   leaves almost nothing for the token-specific part (key SQNR 8 dB vs 20 dB centered, docs/oscar_int2.md).
 
+Adaptive pooling (adaptive_pooling=True): the VaN scores are pooled with kvcache_utils' layer-adaptive pooling before
+the TaR override, as in FP16 InfiniPot-V. The scores are value norms of the dequantized stored tokens and of the FP16
+candidates, placed at their positions in the video (kvcache_utils.pool_scores_at_positions, the recent FP16 frames
+included as context); pooling changes which tokens are kept, never the stored codes. Kept FP16 candidates are
+quantized once by the quantizer above, as without pooling.
+
 FakeQuantEviction applies either quantizer to the FP16 eviction path without changing what it keeps (equal-token
 control: the same tokens as FP16 InfiniPot-V, but the older ones go through quantize -> dequantize once).
 """
@@ -38,6 +44,8 @@ import weakref
 from typing import Optional
 
 import torch
+
+from kvcache_utils import layer_pooling, pool_scores_at_positions
 
 try:
     from flash_attn import flash_attn_func
@@ -502,11 +510,33 @@ class QuantKVLayer:
                 tar.append(-(kn * q_patch).sum(dim=-1))
             offset += n
         van = torch.cat(van, dim=2)
+        if self.cache.adaptive_pooling:
+            van = self._pool_van(van, all_pos, recent_k.shape[2], T)
         n_tar = min(keep, round(keep * tar_share)) if q_mean is not None else 0
         if n_tar > 0:
             tar_idx = torch.cat(tar, dim=2).topk(n_tar, dim=2).indices
             van.scatter_(2, tar_idx, float("inf"))
         return van
+
+    def _pool_van(self, van, all_pos, n_recent, T):
+        """
+        Layer-adaptive pooling of the candidates' VaN [1, H, N] (float32 value norms of the dequantized stored tokens
+        and of the FP16 candidates) over their positions in the video, with the VaN of the `n_recent` recent FP16
+        tokens as context. Like FP16 InfiniPot-V's, which pools over every vision token in the cache.
+        """
+        cache = self.cache
+        if cache.frame_grid is None:
+            raise ValueError("adaptive pooling needs cache.frame_grid = (rows, cols) of a frame's tokens")
+        avg_pooling_nd, pool_size = layer_pooling(self.layer_idx, len(cache.layers))
+        if avg_pooling_nd <= 0:
+            return van
+        recent_v = self.fp_v[:, :, self.num_fp() - n_recent:]
+        recent_pos = torch.arange(self.seen - n_recent, self.seen, device=all_pos.device)
+        score = torch.cat([van[0], recent_v[0].float().norm(dim=-1)], dim=1)
+        pos = torch.cat([all_pos[0].long(), recent_pos.view(1, -1).expand(all_pos.shape[1], -1)], dim=1)
+        pooled = pool_scores_at_positions(score, pos - cache.sys_len, T, cache.frame_grid[0], avg_pooling_nd,
+                                          pool_size)
+        return pooled[:, :van.shape[2]].unsqueeze(0)
 
     def _cells(self, all_pos, T):
         """
@@ -573,11 +603,12 @@ class QuantizedKVCache:
                  seed: int = 0, coverage_time_bin: int = 1, coverage_space_block: int = 2, track_core: bool = False,
                  quantizer: str = "minmax", oscar_rot_k: Optional[torch.Tensor] = None,
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
-                 oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True):
+                 oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False):
         """
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization) or "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
             per channel if oscar_center_keys; group_size and key_channel_norm are ignored)
+        adaptive_pooling: pool the VaN scores layer-adaptively like FP16 InfiniPot-V (needs frame_grid)
         """
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
         if quantizer == "oscar":
@@ -611,6 +642,7 @@ class QuantizedKVCache:
         self.frame_grid = None
         self.coverage_time_bin, self.coverage_space_block = coverage_time_bin, coverage_space_block
         self.track_core = track_core  # record QuantKVLayer.core_mask (for positions())
+        self.adaptive_pooling = adaptive_pooling
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
