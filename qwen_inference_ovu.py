@@ -199,7 +199,7 @@ class OfflineVideoEval:
                  coverage_time_bin=1, coverage_space_block=2, dump_positions=0,
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
-                 model=None, processor=None):
+                 tar=True, van=True, uniform_select=False, model=None, processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -249,6 +249,11 @@ class OfflineVideoEval:
                 the recent_fp16_frames through quantize -> dequantize once (equal-token control, quant_kv.FakeQuantEviction)
             kivi_residual: kv_quantizer "kivi": at least this many most recent tokens stay FP16 (KIVI's residual,
                 rounded up to whole frames; subsumed by recent_fp16_frames when those cover as many tokens)
+            tar, van: InfiniPot-V ranking components of the INT KV path (kv_bits 4 / 2, compression_method
+                infinipot-v; ablations, ABLATION_NOTES.md). tar=False: the whole past budget by VaN (pooled with
+                adaptive_pooling); van=False: the whole past budget by TaR (adaptive_pooling has no VaN to pool)
+            uniform_select: INT KV path: keep the same byte budget of past tokens uniformly spaced over the candidates,
+                without scores (quant_kv method "uniform"; adaptive_pooling has no effect)
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -281,6 +286,20 @@ class OfflineVideoEval:
             raise ValueError("kv_quantizer oscar needs oscar_rotation_dir")
         if kv_quantizer == "oscar" and kept_kv_bits < 16:
             raise NotImplementedError("kept_kv_bits (KeptKVQuantizer) supports kv_quantizer minmax only")
+        if not (tar and van) or uniform_select:
+            if kv_bits == 16:
+                raise NotImplementedError("tar / van / uniform_select apply to the INT KV path (kv_bits 4 / 2); "
+                                          "with kv_bits 16 use tar_ratio 0 / 1 or compression_method uniform")
+            if compression_method != "infinipot-v":
+                raise ValueError(f"tar / van / uniform_select ablate compression_method infinipot-v, "
+                                 f"got {compression_method}")
+            if not (tar or van):
+                raise ValueError("tar and van cannot both be off; use uniform_select for selection without scores")
+            if uniform_select and not (tar and van):
+                raise ValueError("uniform_select does not score tokens; leave tar and van on with it")
+        self.tar, self.van, self.uniform_select = tar, van, uniform_select
+        if adaptive_pooling and kv_bits < 16 and (not van or uniform_select):
+            print("Note: adaptive pooling pools the VaN scores; with van off / uniform_select it has no effect")
         self.kept_kv_bits = kept_kv_bits
         self.kv_bits = kv_bits
         self.fake_quant_bits = fake_quant_bits
@@ -731,6 +750,8 @@ class OfflineVideoEval:
             oscar_center_keys=self.oscar_center_keys,
             adaptive_pooling=self.adaptive_pooling and bits is None,
             kivi_residual=self.kivi_residual,
+            tar=self.tar,
+            van=self.van,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -764,6 +785,9 @@ class OfflineVideoEval:
         # Recent frames the compressions keep FP16 and take TaR queries from (kivi: raised to cover its residual);
         # the TaR allocation uses the same count
         R_fp16 = cache.fp16_recent_frames(T, R)
+        if not self.van and R_fp16 < 1:
+            raise ValueError("van off ranks by TaR only, which needs recent FP16 frames as TaR queries "
+                             "(recent_fp16_frames >= 1)")
         if R_fp16 >= self.compress_frame_num:
             raise ValueError(f"{R_fp16} recent FP16 frames (recent_fp16_frames {R}, kivi_residual "
                              f"{self.kivi_residual} at {T} tokens per frame) leave no room for older tokens in "
@@ -795,7 +819,7 @@ class OfflineVideoEval:
                         target_bytes=target,
                         token_per_frame=T,
                         recent_frames=R,
-                        method=self.compression_method,
+                        method="uniform" if self.uniform_select else self.compression_method,
                         tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
                     )
                     used = cache.nbytes()
@@ -1079,7 +1103,19 @@ class OfflineVideoEval:
             # Only with kivi, so that the minmax / oscar configs stay as before
             **({"kivi_group_size": KIVI_GROUP, "kivi_residual": self.kivi_residual}
                if quantized and self.kv_quantizer == "kivi" else {}),
+            # INT KV selection ablations (ABLATION_NOTES.md); kv_bits 4 / 2 only, so FP16 configs stay as before
+            **({"tar": "on" if self.tar else "off", "van": "on" if self.van else "off",
+                "uniform_select": self.uniform_select, "selection": self.selection_label(),
+                "adaptive_pooling_effective": self.adaptive_pooling and self.van and not self.uniform_select}
+               if self.kv_bits < 16 else {}),
         }
+
+    def selection_label(self):
+        """INT KV past-token selection: "tar+van" (InfiniPot-V), "tar", "van" or "uniform", "+pool" if pooled"""
+        if self.uniform_select:
+            return "uniform"
+        label = "+".join(name for name, on in (("tar", self.tar), ("van", self.van)) if on)
+        return label + "+pool" if self.adaptive_pooling and self.van else label
 
     def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
         """
@@ -1197,7 +1233,7 @@ class OfflineVideoEval:
         return final_results
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="Offline Video Understanding Evaluation")
     parser.add_argument("--model_path", type=str, default="Qwen/Qwen2-VL-7B-Instruct",
                         help="Path to the Qwen2VL model")
@@ -1262,6 +1298,15 @@ def main():
     parser.add_argument("--fake_quant_bits", type=int, default=0, choices=[0, 2, 4],
                         help="With --kv_bits 16: same tokens as FP16 eviction, older ones quantized -> dequantized "
                              "once with --kv_quantizer (equal-token control)")
+    parser.add_argument("--tar", type=str, default="on", choices=["on", "off"],
+                        help="With --kv_bits 4/2 and infinipot-v: off = no TaR, the whole past budget by VaN "
+                             "(ablation; ABLATION_NOTES.md)")
+    parser.add_argument("--van", type=str, default="on", choices=["on", "off"],
+                        help="With --kv_bits 4/2 and infinipot-v: off = no VaN, the whole past budget by TaR "
+                             "(--adaptive_pooling then has no effect: it pools VaN)")
+    parser.add_argument("--uniform_select", action="store_true",
+                        help="With --kv_bits 4/2 and infinipot-v: keep the same byte budget of past tokens uniformly "
+                             "spaced, without scores (--adaptive_pooling then has no effect)")
     parser.add_argument("--recent_fp16_frames", type=int, default=None,
                         help="Recent frames kept in FP16 with --kv_bits 4/2 (default: int(query_ratio * block_size))")
     parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
@@ -1297,6 +1342,11 @@ def main():
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
                         help="Shard evaluated by this process")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
@@ -1335,6 +1385,9 @@ def main():
         oscar_center_keys=not args.no_oscar_center_keys,
         fake_quant_bits=args.fake_quant_bits,
         kivi_residual=args.kivi_residual,
+        tar=args.tar == "on",
+        van=args.van == "on",
+        uniform_select=args.uniform_select,
     )
 
     # Load dataset

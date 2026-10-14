@@ -44,6 +44,11 @@ candidates, placed at their positions in the video (kvcache_utils.pool_scores_at
 included as context); pooling changes which tokens are kept, never the stored codes. Kept FP16 candidates are
 quantized once by the quantizer above, as without pooling.
 
+Ablations of the InfiniPot-V ranking (tar / van, default both on; ABLATION_NOTES.md): with tar=False the whole past
+budget goes to VaN (pooled with adaptive_pooling), with van=False all of it to TaR (no VaN, so adaptive pooling has
+nothing to pool). The byte budget, the recent FP16 frames and the KIVI fit are unchanged. Uniform selection without
+scores is method "uniform".
+
 FakeQuantEviction applies either quantizer to the FP16 eviction path without changing what it keeps (equal-token
 control: the same tokens as FP16 InfiniPot-V, but the older ones go through quantize -> dequantize once).
 """
@@ -720,30 +725,40 @@ class QuantKVLayer:
     def _infinipot_score(self, keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T, n_context=None):
         """
         InfiniPot-V ranking of the candidates [1, H, N] for a budget of `keep` tokens: the top round(keep *
-        tar_share) by TaR get +inf, everything else its VaN
+        tar_share) by TaR get +inf, everything else its VaN. Ablations: cache.tar off = VaN only (no +inf);
+        cache.van off = the top `keep` by TaR get +inf, everything else 0 (tar_share ignored)
         """
+        cache = self.cache
         H = all_pos.shape[1]
         # VaN: value norm. TaR: negative cosine similarity to the same patch of the recent (query) frames.
         van, tar = [], []
         q_mean = None
-        if recent_frames > 0:
+        if recent_frames > 0 and cache.tar:
             rk = recent_k.float()
             rk = rk / (rk.norm(dim=-1, keepdim=True) + 1e-9)
             q_mean = rk.reshape(1, H, recent_frames, T, -1).mean(dim=2)  # [1, H, T, D]
+        if q_mean is None and not cache.van:
+            raise ValueError("van off ranks by TaR only, which needs recent frames as TaR queries (recent_frames > 0)")
         offset = 0
         for k, v in self._candidate_chunks(old_k, old_v):
             n = k.shape[2]
-            van.append(v.norm(dim=-1))
+            if cache.van:
+                van.append(v.norm(dim=-1))
             if q_mean is not None:
-                patch = ((all_pos[:, :, offset:offset + n].long() - self.cache.sys_len) % T)
+                patch = ((all_pos[:, :, offset:offset + n].long() - cache.sys_len) % T)
                 q_patch = q_mean.gather(2, patch.unsqueeze(-1).expand(-1, -1, -1, q_mean.shape[-1]))
                 kn = k / (k.norm(dim=-1, keepdim=True) + 1e-9)
                 tar.append(-(kn * q_patch).sum(dim=-1))
             offset += n
-        van = torch.cat(van, dim=2)
-        if self.cache.adaptive_pooling:
-            van = self._pool_van(van, all_pos, recent_k.shape[2] if n_context is None else n_context, T)
-        n_tar = min(keep, round(keep * tar_share)) if q_mean is not None else 0
+        if cache.van:
+            van = torch.cat(van, dim=2)
+            if cache.adaptive_pooling:
+                van = self._pool_van(van, all_pos, recent_k.shape[2] if n_context is None else n_context, T)
+            n_tar = min(keep, round(keep * tar_share)) if q_mean is not None else 0
+        else:
+            # TaR only: no VaN, so nothing for adaptive pooling to pool
+            van = torch.zeros(all_pos.shape, dtype=torch.float32, device=all_pos.device)
+            n_tar = keep
         if n_tar > 0:
             tar_idx = torch.cat(tar, dim=2).topk(n_tar, dim=2).indices
             van.scatter_(2, tar_idx, float("inf"))
@@ -835,7 +850,7 @@ class QuantizedKVCache:
                  quantizer: str = "minmax", oscar_rot_k: Optional[torch.Tensor] = None,
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
                  oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
-                 kivi_residual: int = KIVI_RESIDUAL):
+                 kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True):
         """
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
@@ -844,8 +859,12 @@ class QuantizedKVCache:
             ignored)
         kivi_residual: "kivi" only: the most recent tokens kept FP16, rounded up to whole recent frames
         adaptive_pooling: pool the VaN scores layer-adaptively like FP16 InfiniPot-V (needs frame_grid)
+        tar, van: InfiniPot-V ranking components (ablations). tar=False: no TaR, the whole past budget by VaN;
+            van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
         """
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
+        if not (tar or van):
+            raise ValueError("tar and van cannot both be off; use method 'uniform' for selection without scores")
         if quantizer == "oscar":
             if oscar_rot_k is None or oscar_rot_v is None:
                 raise ValueError("quantizer 'oscar' needs oscar_rot_k and oscar_rot_v")
@@ -886,6 +905,7 @@ class QuantizedKVCache:
         self.coverage_time_bin, self.coverage_space_block = coverage_time_bin, coverage_space_block
         self.track_core = track_core  # record QuantKVLayer.core_mask (for positions())
         self.adaptive_pooling = adaptive_pooling
+        self.tar, self.van = tar, van
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
