@@ -67,6 +67,28 @@ def main():
         lines.append(f"| {mode} | {len(keys)} ({out[mode]['videos']} videos) | {same_ans} ({100 * same_ans / len(keys):.1f}%) "
                      f"| {same_resp} ({100 * same_resp / len(keys):.1f}%) | {100 * acc_a:.1f}% | {100 * acc_b:.1f}% "
                      f"| {same_kv}/{len(keys)} | {dec_a:.3f} | {dec_b:.3f} | {dec_med_a:.3f} | {dec_med_b:.3f} |")
+    # Decode time of every run present (FP16 baseline included), all questions and without the first one of each
+    # shard (one-time warmup), same rule for every run
+    lines += ["", "| run | questions | decode s/question mean | median | 첫 문항 warmup 제외 mean | median |",
+              "|---|---|---|---|---|---|"]
+    out["decode_per_run"] = {}
+    for run_dir in sorted(glob.glob(os.path.join(base, "*"))):
+        shards = sorted(glob.glob(os.path.join(run_dir, "shards", "*", "partial.jsonl")) +
+                        glob.glob(os.path.join(run_dir, "partial.jsonl")))
+        all_t, rest = [], []
+        for p in shards:
+            with open(p) as f:
+                t = [json.loads(line)["decode_time"] for line in f if line.strip()]
+            all_t += t
+            rest += t[1:]
+        if len(all_t) < 2:
+            continue
+        name = os.path.basename(run_dir)
+        st = dict(n=len(all_t), mean=statistics.mean(all_t), median=statistics.median(all_t),
+                  mean_excl_first=statistics.mean(rest), median_excl_first=statistics.median(rest))
+        out["decode_per_run"][name] = st
+        lines.append(f"| {name} | {st['n']} | {st['mean']:.3f} | {st['median']:.3f} | {st['mean_excl_first']:.3f} "
+                     f"| {st['median_excl_first']:.3f} |")
     with open(os.path.join(args.dir, "agreement.json"), "w") as f:
         json.dump({**out, "provenance": git_info()}, f, indent=1)
     with open(os.path.join(args.dir, "agreement.md"), "w") as f:
