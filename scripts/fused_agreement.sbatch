@@ -32,7 +32,8 @@ for m in int4_kivi int2_oscar; do
     for path in torch fused; do
         extra=(); [[ $path == fused ]] && extra=(--fused_kv_attn)
         # shellcheck disable=SC2086
-        "$PYTHON_BIN" qwen_inference_ovu.py "${common[@]}" ${MODES[$m]} "${extra[@]}" --exp_tag "${m}_${path}"
+        "$PYTHON_BIN" qwen_inference_ovu.py "${common[@]}" ${MODES[$m]} "${extra[@]}" --exp_tag "${m}_${path}" || \
+            echo "run ${m}_${path} failed"
     done
 done
 "$PYTHON_BIN" scripts/fused_agreement.py "$OUT"

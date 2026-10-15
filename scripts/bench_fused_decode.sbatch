@@ -30,8 +30,11 @@ if ((${#SETTINGS[@]} == 0)); then
     # Appendix (kernel-only comparison): KIVI_ONLY=1 runs the earlier uniform INT4 / INT2 settings instead
     [[ "${KIVI_ONLY:-0}" == 1 ]] && SETTINGS=(fp16_6k int4_kivi_6k_fused int4_kivi_6k_torch int4_kivi_eqbudget_fused int4_kivi_eqbudget_torch
               int2_oscar_eqbudget_fused int2_oscar_eqbudget_torch int2_oscar_6k_fused int2_oscar_6k_torch fp16_17k)
-    "$PYTHON_BIN" -m unittest tests.test_fused_kernel -v 2>&1 | tee "$OUT/logs/test_fused_kernel.log"
-    "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT" 2>&1 | tee "$OUT/logs/micro.log"
+    # Failures are logged, not fatal: the benchmark below still runs
+    "$PYTHON_BIN" -m unittest tests.test_fused_kernel -v 2>&1 | tee "$OUT/logs/test_fused_kernel.log" || \
+        echo "tests failed" | tee -a "$OUT/logs/failed.txt"
+    "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT" 2>&1 | tee "$OUT/logs/micro.log" || \
+        echo "micro failed" | tee -a "$OUT/logs/failed.txt"
 fi
 for s in "${SETTINGS[@]}"; do
     echo "=== $s ==="

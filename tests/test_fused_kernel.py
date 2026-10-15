@@ -12,6 +12,8 @@ Needs a CUDA GPU (skipped otherwise); the extension is JIT-compiled on first use
   multiple of the tile), padding rows filled with NaN so any read of them shows, 1 and 13 queries, several split
   sizes, fp16 and bf16.
 - QuantizedKVCache: attend with fused_attn on vs off after real compressions (kivi, oscar, minmax; INT4 and INT2).
+- OSCAR key mean: the q . mean bias leaves the quantized part's softmax unchanged but shifts its lse (needed when
+  merged with the FP16 part).
 - Format: the uint8 packs read as int32 are KIVI's packs (pack_tensor along head_dim), and KIVI's vendored GEMV on
   kivi_token_pack keys gives the same scores.
 
@@ -256,6 +258,28 @@ class TestFusedKernel(unittest.TestCase):
                 continue
             ref = torch.logsumexp(q[0, hq].double().cpu() @ k_hat[h].double().T * scale, dim=-1)
             self.assertAlmostEqual(lse[hq, 0].item(), ref.item(), delta=1e-3)
+
+    def test_key_mean_bias(self):
+        # OSCAR key centering: q . mean is the same for every quantized token, so the quantized part alone is
+        # softmax-invariant to it (same output) but its lse shifts by q . mean * scale, which changes the weight of the
+        # quantized part against the FP16 part: the bias column is needed once the parts are merged
+        lens = [700, 500, 300, 100]
+        kv, k_hat, v_hat = build_case("oscar", 4, lens, 2)
+        q, k_fp, v_fp = fp_part(1, 50, torch.float16, 2)
+        scale = 1 / math.sqrt(D)
+        no_bias = fused_kv.FusedKV(kv.bits, kv.kmode, kv.k_codes, kv.k_scale, kv.k_zero, kv.v_codes, kv.v_scale,
+                                   kv.v_zero, kv.lens, key_map=torch.cat([kv.key_map[..., :D], torch.zeros_like(
+                                       kv.key_map[..., D:])], -1).contiguous(), rot_v=kv.rot_v)
+        out_b, lse_b = fused_kv.fused_attention(q, kv, scale)
+        out_n, lse_n = fused_kv.fused_attention(q, no_bias, scale)
+        self.assertLess(_err(out_n, out_b)[0], 2e-3)
+        qmu = torch.einsum("hgd,hd->hg", q[0, :, 0].float().view(H, GROUP, D), kv.key_map[:, :, D]).reshape(-1)
+        torch.testing.assert_close(lse_b[:, 0] - lse_n[:, 0], qmu * scale, atol=1e-3, rtol=1e-3)
+        merged_b, _ = fused_kv.fused_attention(q, kv, scale, k_fp[None].contiguous(), v_fp[None].contiguous())
+        merged_n, _ = fused_kv.fused_attention(q, no_bias, scale, k_fp[None].contiguous(), v_fp[None].contiguous())
+        ref = reference(q, k_fp, v_fp, k_hat, v_hat, scale)
+        self.assertLess(_err(merged_b.cpu(), ref)[1], RTOL)
+        self.assertGreater(_err(merged_n.cpu(), ref)[1], 10 * _err(merged_b.cpu(), ref)[1])
 
     def test_int32_view_is_kivi_pack(self):
         # KIVI's new_pack.pack_tensor(pack_dim=3): value j of an int32 at bits [j * bits, (j + 1) * bits)
