@@ -34,10 +34,13 @@ declare -A MODES=([int4_kivi]="--kv_bits 4 --kv_quantizer kivi"
 echo "git $(git rev-parse HEAD) dirty=$([[ -n $(git status --porcelain --untracked-files=no) ]] && echo 1 || echo 0)"
 for run in $RUNS; do
     m=${run%_*}; path=${run##*_}
-    extra=(); [[ $path == fused ]] && extra=(--fused_kv_attn)
+    extra=()
+    if [[ $path == fused ]]; then extra=(--fused_kv_attn); fi
     # shellcheck disable=SC2086
     "$PYTHON_BIN" qwen_inference_ovu.py "${common[@]}" ${MODES[$m]} "${extra[@]}" --exp_tag "$run" || echo "run $run failed"
 done
-modes=$(for r in $RUNS; do [[ $r == *_fused ]] && echo "${r%_fused}"; done | sort -u)
+modes=$(for r in $RUNS; do if [[ $r == *_fused ]]; then echo "${r%_fused}"; fi; done | sort -u)
 "$PYTHON_BIN" scripts/fused_agreement.py "$OUT" ${modes:+--modes $modes}
-[[ "${WITH_MICRO:-0}" == 1 ]] && { "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT/micro" || echo "micro failed"; }
+if [[ "${WITH_MICRO:-0}" == 1 ]]; then
+    "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT/micro" || echo "micro failed"
+fi

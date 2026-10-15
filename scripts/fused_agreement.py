@@ -81,7 +81,7 @@ def main():
                 t = [json.loads(line)["decode_time"] for line in f if line.strip()]
             all_t += t
             rest += t[1:]
-        if len(all_t) < 2:
+        if len(all_t) < 2 or not rest:
             continue
         name = os.path.basename(run_dir)
         st = dict(n=len(all_t), mean=statistics.mean(all_t), median=statistics.median(all_t),

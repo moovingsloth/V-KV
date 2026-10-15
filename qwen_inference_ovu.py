@@ -1263,7 +1263,8 @@ class OfflineVideoEval:
                 self._dump_positions(output_path, data_item["video_name"], result)
             results.append(result)
             with open(partial_path, "a") as f:
-                f.write(json.dumps({**result, **git_info()}) + "\n")
+                result.update(git_info())
+                f.write(json.dumps(result) + "\n")
 
             if idx % 100 == 0:
                 torch.cuda.empty_cache()
