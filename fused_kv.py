@@ -6,10 +6,10 @@ FlashAttention on each tile and merges the tiles by log-sum-exp: about 15 kernel
 dequantized tile goes through global memory. With cache.fused_attn, a call with at most cache.fused_max_q queries
 (decode, the question prefill) runs instead:
 
-    FlashAttention over the FP16 part (system tokens, recent frames, text)  -> out_fp, lse_fp
-    one bmm of the queries with the key transform (OSCAR R_k / minmax std, and the key mean as a bias column)
-    kernels/kivi/fused_decode.cu: split-K decode over the INT codes (scores, softmax, value sum in one kernel)
-    combine kernel: merge the splits, rotate OSCAR values back (o @ R_v^T), merge with (out_fp, lse_fp)
+    kernels/kivi/fused_decode.cu (OSCAR / minmax first transform the queries: q @ R_k or q * key std, plus q . key
+        mean as an additive bias, in a small kernel), then one launch: split-K decode over the INT codes and over the FP16 part (system
+        tokens, recent frames, text; causal like FlashAttention): scores, softmax and value sum in one kernel
+    combine kernel: merge the splits, rotating the quantized splits' OSCAR values back (o @ R_v^T)
 
 Format: the stored uint8 packs (value i of a byte at bits [i * bits, (i + 1) * bits)) are, read as little-endian int32,
 exactly KIVI's int32 pack along head_dim (value j of a word at bits [j * bits, (j + 1) * bits)), so the kernel reads
@@ -31,7 +31,7 @@ import torch
 KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "kivi")
 HEAD_DIM = 128
 TILE = 64  # tokens per tile of the kernel; split sizes are multiples of it
-TARGET_BLOCKS = 256  # split-K: aim for about this many thread blocks per call
+TARGET_BLOCKS = int(os.environ.get("FUSED_KV_TARGET_BLOCKS", 256))  # split-K: about this many blocks per call
 _ext = None
 
 
@@ -52,11 +52,11 @@ def load_extension(verbose: bool = False):
     return _ext
 
 
-def _pick_chunk(n_max: int, n_heads: int, n_rows: int) -> int:
+def _pick_chunk(n_tokens: int, n_heads: int, n_rows: int) -> int:
     """Tokens per split: enough splits for about TARGET_BLOCKS blocks, in whole tiles"""
     row_blocks = -(-n_rows // 8)
     splits = max(1, TARGET_BLOCKS // (n_heads * row_blocks))
-    chunk = -(-max(1, n_max) // splits)
+    chunk = -(-max(1, n_tokens) // splits)
     return -(-chunk // TILE) * TILE
 
 
@@ -69,8 +69,9 @@ class FusedKV:
     int32 (key group id -> row of k_scale), sys_len, group_shift (log2 of the key group size). kmode 1: k_scale /
     k_zero [H, Nmax, KG]. v_scale / v_zero [H, Nmax, VG]. All statistics share one dtype (fp16 or fp32).
     lens int32 [H]: tokens kept per head (<= Nmax; rows past lens[h] are padding and never read).
-    key_map [H, D, D + 1] fp32 or None: queries become q @ key_map (column D: additive score bias, e.g. q . mean).
-    rot_v [D, D] fp32 or None: the value sum is rotated back as out @ rot_v^T.
+    key_map [H, D, D + 1] fp32 or None: the quantized tokens see q @ key_map (column D: additive score bias, e.g.
+    q . mean; computed by the kernel); None = the raw query.
+    rot_v [D, D] fp32 or None: the value sum is rotated back as out @ rot_v^T (rot_v_t = rot_v^T, contiguous).
     """
 
     def __init__(self, bits, kmode, k_codes, k_scale, k_zero, v_codes, v_scale, v_zero, lens, pos=None, lut=None,
@@ -81,6 +82,7 @@ class FusedKV:
         self.lens, self.pos, self.lut = lens, pos, lut
         self.sys_len, self.group_shift = sys_len, group_shift
         self.key_map, self.rot_v = key_map, rot_v
+        self.rot_v_t = None if rot_v is None else rot_v.float().T.contiguous()
 
     @property
     def n_max(self) -> int:
@@ -106,12 +108,13 @@ def kivi_token_pack(codes: torch.Tensor, bits: int) -> torch.Tensor:
     return out
 
 
-def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, out_fp: Optional[torch.Tensor] = None,
-                    lse_fp: Optional[torch.Tensor] = None, chunk: Optional[int] = None):
+def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, k_fp: Optional[torch.Tensor] = None,
+                    v_fp: Optional[torch.Tensor] = None, chunk: Optional[int] = None):
     """
-    Attention of q [1, Hq, Sq, D] (model dtype) over the quantized tokens, merged with an FP16 part given as
-    FlashAttention's (out_fp [1, Sq, Hq, D], lse_fp [1, Hq, Sq]) if any. No mask: every stored token precedes the
-    queries. Returns out [1, Sq, Hq, D] in q's dtype and lse [Hq, Sq] fp32 (natural log, of everything merged).
+    Attention of q [1, Hq, Sq, D] (model dtype) over the quantized tokens (no mask: every stored token precedes the
+    queries) and the FP16 part k_fp / v_fp [1, H, Lf, D] if given (causal, bottom-right aligned like FlashAttention:
+    query s sees FP16 tokens j <= Lf - Sq + s), in one kernel launch plus the merge.
+    Returns out [1, Sq, Hq, D] in q's dtype and lse [Hq, Sq] fp32 (natural log, of everything attended).
     """
     ext = load_extension()
     _, Hq, Sq, D = q.shape
@@ -119,21 +122,28 @@ def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, out_fp: Optional
     H = kv.k_codes.shape[0]
     group = Hq // H
     R = group * Sq
-    qh = q[0].reshape(H, R, D)  # row g * Sq + s = query head h * group + g, query s
-    if kv.key_map is not None:
-        qk = torch.bmm(qh.float(), kv.key_map)  # [H, R, D + 1]
+    key_map = _empty(q.device) if kv.key_map is None else kv.key_map
+    if k_fp is None:
+        k_fp = v_fp = _empty(q.device)
     else:
-        qk = qh.float().contiguous()
+        k_fp, v_fp = k_fp[0], v_fp[0]
     if chunk is None:
-        chunk = _pick_chunk(kv.n_max, H, R)
-    empty = kv.lens  # placeholder for the unused pos / lut arguments of kmode 1
-    o_part, m_part, l_part = ext.fused_decode_partial(
-        qk, kv.k_codes, kv.k_scale, kv.k_zero, kv.pos if kv.kmode == 0 else empty,
-        kv.lut if kv.kmode == 0 else empty, kv.v_codes, kv.v_scale, kv.v_zero, kv.lens, kv.bits, kv.kmode,
-        kv.sys_len, kv.group_shift, chunk, scale)
-    if out_fp is not None:
-        out_fp, lse_fp = out_fp.contiguous(), lse_fp.contiguous()
-    return ext.fused_decode_combine(o_part, m_part, l_part, kv.rot_v, out_fp, lse_fp, group, Sq, q.dtype)
+        chunk = _pick_chunk(kv.n_max + (k_fp.shape[1] if k_fp.dim() == 3 else 0), H, R)
+    o_part, m_part, l_part, n_qsplits = ext.fused_decode_partial(
+        q, key_map, kv.k_codes, kv.k_scale, kv.k_zero, kv.pos if kv.kmode == 0 else kv.lens,
+        kv.lut if kv.kmode == 0 else kv.lens, kv.v_codes, kv.v_scale, kv.v_zero, kv.lens, k_fp, v_fp, kv.bits,
+        kv.kmode, kv.sys_len, kv.group_shift, chunk, scale)
+    return ext.fused_decode_combine(o_part, m_part, l_part, n_qsplits, kv.rot_v_t, group, Sq, q.dtype)
+
+
+_EMPTY = {}
+
+
+def _empty(device):
+    """Empty tensor for the optional kernel arguments (one per device)"""
+    if device not in _EMPTY:
+        _EMPTY[device] = torch.empty(0, device=device)
+    return _EMPTY[device]
 
 
 # ---------------------------------------------------------------------------
@@ -173,11 +183,12 @@ def layer_view(layer) -> FusedKV:
             key_map = None
             if layer.k_std is not None:
                 key_map = torch.diag_embed(layer.k_std[0, :, 0].float())  # [H, D, D]
-        if layer.k_mean is not None:
-            mean = layer.k_mean[0, :, 0].float().unsqueeze(-1)  # [H, D, 1]
+        if layer.k_mean is not None or key_map is not None:
+            # Column D: the additive score bias q . key mean (zero without key centering)
+            mean = (torch.zeros(H, D, 1, device=device) if layer.k_mean is None
+                    else layer.k_mean[0, :, 0].float().unsqueeze(-1))  # [H, D, 1]
             base = key_map if key_map is not None else torch.eye(D, device=device).expand(H, D, D)
-            key_map = torch.cat([base, mean], dim=-1)
-        key_map = None if key_map is None else key_map.contiguous()
+            key_map = torch.cat([base, mean], dim=-1).contiguous()
         view = FusedKV(cache.bits, 1, kc, layer.k_scale[0], layer.k_zero[0], vc, vs, vz, lens, key_map=key_map,
                        rot_v=None if rot_v is None else rot_v.float().contiguous())
     layer._fused_view = (key, view)
@@ -192,10 +203,9 @@ def aux_bytes(layer) -> int:
 
 
 def attend(layer, query: torch.Tensor, scaling: float) -> torch.Tensor:
-    """QuantKVLayer.attend with the fused kernel: query [1, Hq, Sq, D] -> [1, Sq, Hq, D]"""
-    from quant_kv import attention_with_lse
-    q = query.transpose(1, 2)
-    k_fp, v_fp = layer.fp_k.transpose(1, 2), layer.fp_v.transpose(1, 2)
-    out_fp, lse_fp = attention_with_lse(q, k_fp, v_fp, True, scaling, True)
-    out, _ = fused_attention(query, layer_view(layer), scaling, out_fp, lse_fp)
+    """QuantKVLayer.attend with the fused kernel (FP16 part included): query [1, Hq, Sq, D] -> [1, Sq, Hq, D]"""
+    fp_k, fp_v = layer.fp_k, layer.fp_v
+    if not (fp_k.is_contiguous() and fp_v.is_contiguous()):
+        fp_k, fp_v = fp_k.contiguous(), fp_v.contiguous()
+    out, _ = fused_attention(query, layer_view(layer), scaling, fp_k, fp_v)
     return out

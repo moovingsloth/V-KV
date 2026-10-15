@@ -6,8 +6,8 @@ Tests for the fused low-bit KV decode attention (fused_kv.py, kernels/kivi/fused
 
 Needs a CUDA GPU (skipped otherwise); the extension is JIT-compiled on first use.
 
-- Kernel vs an fp32 reference (dequantize every head's kept tokens in fp32, one softmax over the FP16 part and the
-  quantized part) and vs the existing PyTorch path (quant_kv: dequantize to the model dtype, attention_with_lse per
+- Kernel (quantized tokens and the FP16 part, causal, in one launch) vs an fp32 reference (dequantize every head's
+  kept tokens in fp32, one softmax over the FP16 part and the quantized part) and vs the existing PyTorch path (quant_kv: dequantize to the model dtype, attention_with_lse per
   tile, _merge), for INT4 / INT2 x KIVI / OSCAR (and minmax), ragged per-head lengths (one head empty, lengths not a
   multiple of the tile), padding rows filled with NaN so any read of them shows, 1 and 13 queries, several split
   sizes, fp16 and bf16.
@@ -197,9 +197,7 @@ class TestFusedKernel(unittest.TestCase):
         scale = 1 / math.sqrt(D)
         kv, k_hat, v_hat = build_case(quantizer, bits, lens, seed)
         q, k_fp, v_fp = fp_part(sq, n_fp, dtype, seed)
-        o_fp, lse_fp = attention_with_lse(q.transpose(1, 2), k_fp.permute(1, 0, 2)[None], v_fp.permute(1, 0, 2)[None],
-                                          True, scale)
-        out, lse = fused_kv.fused_attention(q, kv, scale, o_fp, lse_fp, chunk=chunk)
+        out, lse = fused_kv.fused_attention(q, kv, scale, k_fp[None].contiguous(), v_fp[None].contiguous(), chunk=chunk)
         ref = reference(q, k_fp, v_fp, k_hat, v_hat, scale)
         torch_out = pytorch_path(q, k_fp, v_fp, k_hat, v_hat, scale)
         e_ref, e_torch, e_torch_ref = _err(out.cpu(), ref), _err(out, torch_out), _err(torch_out.cpu(), ref)
