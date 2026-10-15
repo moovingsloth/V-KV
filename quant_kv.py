@@ -45,7 +45,24 @@ except Exception:  # CPU-only environments (unit tests)
 GROUP_SIZE = 64
 FP16_BYTES = 2  # bytes per value of the "FP16" (model dtype: fp16 or bf16) part
 POS_DTYPE = torch.int32
+KV_BYTE_GROUPS = ("fp_residual", "codes", "scale_zero", "pos", "stats")
 STAT_DTYPE = torch.float16  # scales, zero points, key channel statistics
+
+# Efficiency profiling (qwen_inference_ovu.py --profile_eff, profile_eff.EffProfiler). While PROFILER is None the
+# hooks below do nothing: no synchronization, no profiler ranges.
+PROFILER = None
+# Set while FlopCounterMode counts a forward: it cannot see inside FlashAttention, so the math path runs instead
+FORCE_MATH_ATTENTION = False
+
+
+def profile_begin(name: str, timed: bool = True):
+    """Open a profiled region (torch.profiler range, plus a synced timer if `timed`); None when profiling is off"""
+    return None if PROFILER is None else PROFILER.region_begin(name, timed)
+
+
+def profile_end(region):
+    if region is not None:
+        PROFILER.region_end(region)
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +206,7 @@ def attention_with_lse(q, k, v, causal: bool, scale: float, use_flash: Optional[
     """Attention returning (out [B, Sq, Hq, D], lse [B, Hq, Sq] fp32); FlashAttention on CUDA, math otherwise"""
     if use_flash is None:
         use_flash = flash_attn_func is not None and q.is_cuda
-    if use_flash:
+    if use_flash and not FORCE_MATH_ATTENTION:
         res = flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=scale, causal=causal, return_attn_probs=True)
         return res[0], res[1]
     return _attention_math(q, k, v, causal, scale)
@@ -233,12 +250,26 @@ class QuantKVLayer:
     def num_quant(self) -> int:
         return 0 if self.pos is None else self.pos.shape[2]
 
+    def _named_tensors(self):
+        """(byte group, tensor) for everything the layer stores"""
+        return [("fp_residual", self.fp_k), ("fp_residual", self.fp_v),
+                ("codes", self.k_codes), ("scale_zero", self.k_scale), ("scale_zero", self.k_zero),
+                ("codes", self.v_codes), ("scale_zero", self.v_scale), ("scale_zero", self.v_zero),
+                ("pos", self.pos), ("stats", self.k_mean), ("stats", self.k_std)]
+
     def _tensors(self):
-        return [self.fp_k, self.fp_v, self.k_codes, self.k_scale, self.k_zero,
-                self.v_codes, self.v_scale, self.v_zero, self.pos, self.k_mean, self.k_std]
+        return [t for _, t in self._named_tensors()]
 
     def nbytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in self._tensors() if t is not None)
+
+    def nbytes_breakdown(self) -> dict:
+        """nbytes() split into fp_residual / codes / scale_zero / pos / stats"""
+        out = dict.fromkeys(KV_BYTE_GROUPS, 0)
+        for group, t in self._named_tensors():
+            if t is not None:
+                out[group] += t.numel() * t.element_size()
+        return out
 
     # -- cache interface ----------------------------------------------------
     def append(self, key_states, value_states):
@@ -281,8 +312,11 @@ class QuantKVLayer:
 
     def dequant_range(self, start: int, end: int, dtype):
         """Dequantize stored tokens [start, end) of every head -> k, v [1, H, end - start, D]"""
+        region = profile_begin("dequant", timed=False)
         stored = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
-        return self._dequant(*(t[:, :, start:end] for t in stored), dtype)
+        k, v = self._dequant(*(t[:, :, start:end] for t in stored), dtype)
+        profile_end(region)
+        return k, v
 
     def _quantize(self, k, v):
         cache = self.cache
@@ -320,6 +354,13 @@ class QuantKVLayer:
     # -- attention ----------------------------------------------------------
     def attend(self, query, scaling: float):
         """query [1, Hq, Sq, D] (the tokens just appended to the FP16 part) -> [1, Sq, Hq, D]"""
+        if PROFILER is not None:
+            # Per-layer transient memory of the attention (peak above what was allocated when it started)
+            with PROFILER.attend_scope(self.cache.layers.index(self)):
+                return self._attend(query, scaling)
+        return self._attend(query, scaling)
+
+    def _attend(self, query, scaling: float):
         cache = self.cache
         q = query.transpose(1, 2)
         k_fp, v_fp = self.fp_k.transpose(1, 2), self.fp_v.transpose(1, 2)
@@ -371,7 +412,9 @@ class QuantKVLayer:
         old_pos = old_pos.view(1, 1, -1).expand(1, H, -1)
 
         if cache.needs_key_stats and self.k_mean is None:
+            region = profile_begin("quantize")
             self._fix_key_stats(old_k)
+            profile_end(region)
 
         # Tokens per head that fit next to the FP16 part and the key statistics
         stat_bytes = sum(t.numel() * t.element_size() for t in (self.k_mean, self.k_std) if t is not None)
@@ -381,6 +424,7 @@ class QuantKVLayer:
         # Past tokens FP16 eviction would keep in the same bytes (the "core" of infinipot-v-randextra)
         self.core_keep = max(0, budget // (2 * H * D * self.fp_k.element_size()))
 
+        region = profile_begin("score")
         n_prev = self.num_quant()
         n_cand = n_prev + n_old
         all_pos = old_pos if n_prev == 0 else torch.cat([self.pos, old_pos], dim=2)
@@ -391,9 +435,13 @@ class QuantKVLayer:
             # Restore temporal order within each head
             order = all_pos.gather(2, sel).argsort(dim=2)
             sel = sel.gather(2, order)
+        profile_end(region)
 
         # Quantize the FP16 candidates once; stored tokens are only gathered, never re-quantized
+        region = profile_begin("quantize")
         new = self._quantize(old_k, old_v)
+        profile_end(region)
+        region = profile_begin("gather")
         prev = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
         merged = []
         for i, t_new in enumerate(new):
@@ -405,6 +453,7 @@ class QuantKVLayer:
 
         self.fp_k = torch.cat([self.fp_k[:, :, :sys_len], recent_k], dim=2)
         self.fp_v = torch.cat([self.fp_v[:, :, :sys_len], self.fp_v[:, :, sys_len + n_old:]], dim=2)
+        profile_end(region)
         del old_k, old_v, recent_k, new, prev
         return True
 
@@ -534,6 +583,13 @@ class QuantizedKVCache:
     def nbytes(self) -> int:
         return sum(layer.nbytes() for layer in self.layers)
 
+    def nbytes_breakdown(self) -> dict:
+        out = dict.fromkeys(KV_BYTE_GROUPS, 0)
+        for layer in self.layers:
+            for group, n in layer.nbytes_breakdown().items():
+                out[group] += n
+        return out
+
     def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str = "infinipot-v",
                  tar_share: float = 0.25) -> bool:
         per_layer = target_bytes // len(self.layers)
@@ -591,12 +647,14 @@ class FakeQuantEviction:
             done = prev.gather(1, idx)
             todo = (idx < old_end) & ~done
             if todo.any():
+                region = profile_begin("quantize")  # the whole fake quantization: roundtrip and replacement
                 k, v = layer.keys[:, :, sys_len:], layer.values[:, :, sys_len:]
                 kq, vq = self.codec.layers[l].roundtrip(k, v)
                 sel = todo.view(1, H, -1, 1)
                 layer.keys = torch.cat([layer.keys[:, :, :sys_len], torch.where(sel, kq, k)], dim=2)
                 layer.values = torch.cat([layer.values[:, :, :sys_len], torch.where(sel, vq, v)], dim=2)
                 del k, v, kq, vq
+                profile_end(region)
             self.done[l] = done | todo
 
     def stats(self, past_key_values) -> dict:
