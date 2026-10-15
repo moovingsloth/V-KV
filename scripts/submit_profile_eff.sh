@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Efficiency profiling runs (30 Video-MME videos, 1 GPU each), reusable for later kernel reruns:
-#   bash scripts/submit_profile_eff.sh <setting> [...]   (repo root; OUT_ROOT, PYTHON_BIN, ROT_DIR, TAG_SUFFIX overridable)
+#   bash scripts/submit_profile_eff.sh <setting> [...]   (repo root; OUT_ROOT, PYTHON_BIN, ROT_DIR, TAG_SUFFIX, EXTRA_ARGS overridable; 12k and eqtok need EXTRA_ARGS="--profile_flops_samples 0" on 24 GB (math-attention FLOP count OOMs))
 set -euo pipefail
 OUT_ROOT=${OUT_ROOT:-/data/dlehddnjs245/projects/InfiniPot-V/results/efficiency}
 export PYTHON_BIN=${PYTHON_BIN:-/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/videomme-paper-repro/.venv/bin/python}
@@ -24,5 +24,5 @@ for s in "$@"; do
   tag=profile_${s}${TAG_SUFFIX:-}
   MODEL=Qwen/Qwen2-VL-7B-Instruct BLOCK_SIZE=$b COMPRESS_FRAMES=$c OUTPUT_DIR=$OUT_ROOT/runs EXP_TAG=$tag \
   PROFILE_OUT=$OUT_ROOT/$tag sbatch --parsable -J ipv-$tag --export=ALL scripts/profile_eff.sbatch \
-    "${m[@]}" --video_max_pixels 0 --video_total_pixels 19267584 --tar_ratio 0.5 --query_ratio $qr | sed "s/$/ $tag/"
+    "${m[@]}" --video_max_pixels 0 --video_total_pixels 19267584 --tar_ratio 0.5 --query_ratio $qr ${EXTRA_ARGS:-} | sed "s/$/ $tag/"
 done
