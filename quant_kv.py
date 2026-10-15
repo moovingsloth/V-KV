@@ -986,7 +986,9 @@ class QuantizedKVCache:
         }
         if self.quantizer == "kivi":
             stats.update(kivi_key_groups=0 if layer.k_groups is None else layer.k_groups.numel(),
-                         kivi_fp16_carry_tokens=layer.fp_carry)
+                         kivi_fp16_carry_tokens=layer.fp_carry,
+                         kivi_key_groups_per_layer=[0 if l.k_groups is None else l.k_groups.numel() for l in self.layers],
+                         quant_tokens_per_head_per_layer=[l.num_quant() for l in self.layers])
         return stats
 
 
