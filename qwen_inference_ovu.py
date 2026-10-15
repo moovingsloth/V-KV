@@ -137,6 +137,21 @@ def shard_by_video(data, num_shards, shard_index):
     return [item for item in data if video_order[item["video"]] % num_shards == shard_index]
 
 
+def read_video_list(path):
+    """video_name per line (blank lines and # comments skipped), in file order without duplicates"""
+    with open(path) as f:
+        names = [line.split("#", 1)[0].strip() for line in f]
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def filter_by_video_list(data, names):
+    """(samples whose str(video_name) is in names, listed names without a sample)"""
+    wanted = set(names)
+    kept = [item for item in data if str(item["video_name"]) in wanted]
+    found = {str(item["video_name"]) for item in kept}
+    return kept, [name for name in names if name not in found]
+
+
 def resume_key(video_path, question, question_id=None, choices=None):
     """Identity of a question for resuming: its question_id, else its candidates (MLVU repeats question text on a
     video with other candidates, e.g. ego Q950 / Q937)"""
@@ -199,7 +214,7 @@ class OfflineVideoEval:
                  coverage_time_bin=1, coverage_space_block=2, dump_positions=0,
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
-                 tar=True, van=True, uniform_select=False, model=None, processor=None):
+                 tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -249,6 +264,8 @@ class OfflineVideoEval:
                 the recent_fp16_frames through quantize -> dequantize once (equal-token control, quant_kv.FakeQuantEviction)
             kivi_residual: kv_quantizer "kivi": at least this many most recent tokens stay FP16 (KIVI's residual,
                 rounded up to whole frames; subsumed by recent_fp16_frames when those cover as many tokens)
+            kivi_group_size: kv_quantizer "kivi": tokens per key group (per-channel key statistics) = values per
+                value group (per-token value statistics); KIVI's default 32. Must divide head_dim
             tar, van: InfiniPot-V ranking components of the INT KV path (kv_bits 4 / 2, compression_method
                 infinipot-v; ablations, ABLATION_NOTES.md). tar=False: the whole past budget by VaN (pooled with
                 adaptive_pooling); van=False: the whole past budget by TaR (adaptive_pooling has no VaN to pool)
@@ -282,6 +299,10 @@ class OfflineVideoEval:
             raise ValueError(f"kv_quantizer must be one of {', '.join(QUANTIZERS)}, got {kv_quantizer}")
         if kv_quantizer == "kivi" and (kept_kv_bits < 16 or fake_quant_bits):
             raise NotImplementedError("kv_quantizer kivi supports the INT storage (kv_bits 4 / 2) only")
+        if kivi_group_size != KIVI_GROUP and kv_quantizer != "kivi":
+            raise ValueError(f"kivi_group_size applies to kv_quantizer kivi only, got {kv_quantizer}")
+        if kivi_group_size < 1:
+            raise ValueError(f"kivi_group_size must be positive, got {kivi_group_size}")
         if kv_quantizer == "oscar" and not oscar_rotation_dir:
             raise ValueError("kv_quantizer oscar needs oscar_rotation_dir")
         if kv_quantizer == "oscar" and kept_kv_bits < 16:
@@ -308,6 +329,7 @@ class OfflineVideoEval:
         self.oscar_clip_k, self.oscar_clip_v = oscar_clip_k, oscar_clip_v
         self.oscar_center_keys = oscar_center_keys
         self.kivi_residual = kivi_residual
+        self.kivi_group_size = kivi_group_size
         self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
                                    else recent_fp16_frames)
         self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and kv_bits < 16)
@@ -750,6 +772,7 @@ class OfflineVideoEval:
             oscar_center_keys=self.oscar_center_keys,
             adaptive_pooling=self.adaptive_pooling and bits is None,
             kivi_residual=self.kivi_residual,
+            kivi_group_size=self.kivi_group_size,
             tar=self.tar,
             van=self.van,
         )
@@ -1101,7 +1124,7 @@ class OfflineVideoEval:
             "coverage_time_bin": self.coverage_time_bin if self.compression_method in CORE_METHODS else None,
             "coverage_space_block": self.coverage_space_block if self.compression_method in CORE_METHODS else None,
             # Only with kivi, so that the minmax / oscar configs stay as before
-            **({"kivi_group_size": KIVI_GROUP, "kivi_residual": self.kivi_residual}
+            **({"kivi_group_size": self.kivi_group_size, "kivi_residual": self.kivi_residual}
                if quantized and self.kv_quantizer == "kivi" else {}),
             # INT KV selection ablations (ABLATION_NOTES.md); kv_bits 4 / 2 only, so FP16 configs stay as before
             **({"tar": "on" if self.tar else "off", "van": "on" if self.van else "off",
@@ -1285,7 +1308,8 @@ def build_parser():
                              "use with --kv_bits 16")
     parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=list(QUANTIZERS),
                         help="INT format: minmax (groups of 64, key channel norm), oscar (OSCAR rotation + clip) or "
-                             "kivi (KIVI: K per channel / V per token, groups of 32, >= 128 recent tokens FP16)")
+                             "kivi (KIVI: K per channel / V per token, groups of --kivi_group_size, "
+                             ">= --kivi_residual recent tokens FP16)")
     parser.add_argument("--oscar_rotation_dir", type=str, default=None,
                         help=f"Directory with {OSCAR_K_ROTATION} / {OSCAR_V_ROTATION} (scripts/oscar_calibrate.py)")
     parser.add_argument("--oscar_clip_k", type=float, default=OSCAR_CLIP_K, help="OSCAR key clip ratio (0: off)")
@@ -1293,8 +1317,15 @@ def build_parser():
     parser.add_argument("--no_oscar_center_keys", action="store_true",
                         help="OSCAR as published: no per-channel key mean subtraction before the rotation")
     parser.add_argument("--kivi_residual", type=int, default=KIVI_RESIDUAL,
-                        help="--kv_quantizer kivi: most recent tokens kept FP16 at least (KIVI's residual, rounded up "
-                             "to whole frames; the recent FP16 frames count towards it)")
+                        help="--kv_quantizer kivi: most recent tokens kept FP16 at least (KIVI's residual). Rounded "
+                             "UP to whole frames: max(--recent_fp16_frames, ceil(N / tokens per frame)) recent "
+                             "frames stay FP16. Video-MME paper sampling (>= 119 tokens per frame): 32 -> 1, 128 -> 2, 256 "
+                             "-> 3 frames (1 / 1 / 2 from 128 tokens per frame); the default int(0.125 * block_size) "
+                             "recent frames (2 at block 23, 5 at block 46) already cover that except 256 at block < 24")
+    parser.add_argument("--kivi_group_size", type=int, default=KIVI_GROUP,
+                        help=f"--kv_quantizer kivi: tokens per key group (per-channel key scale / zero point) = "
+                             f"values per value group (per-token value scale / zero point); default {KIVI_GROUP}, "
+                             f"must divide head_dim (e.g. 32 or 64). Group statistics count in the byte budget")
     parser.add_argument("--fake_quant_bits", type=int, default=0, choices=[0, 2, 4],
                         help="With --kv_bits 16: same tokens as FP16 eviction, older ones quantized -> dequantized "
                              "once with --kv_quantizer (equal-token control)")
@@ -1338,6 +1369,9 @@ def build_parser():
                         help="|C| / |M| with --kv_budget")
 
     # Sharding (one process per GPU; merge with scripts/merge_shards.py)
+    parser.add_argument("--video_list", type=str, default=None,
+                        help="File with one video_name (Video-MME: YouTube id) per line; only those videos' samples "
+                             "are evaluated (applied before sharding)")
     parser.add_argument("--num_shards", type=int, default=1,
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
@@ -1385,6 +1419,7 @@ def main():
         oscar_center_keys=not args.no_oscar_center_keys,
         fake_quant_bits=args.fake_quant_bits,
         kivi_residual=args.kivi_residual,
+        kivi_group_size=args.kivi_group_size,
         tar=args.tar == "on",
         van=args.van == "on",
         uniform_select=args.uniform_select,
@@ -1392,6 +1427,14 @@ def main():
 
     # Load dataset
     dataset = evaluator.load_dataset(args.dataset, args.data_path)
+    if args.video_list:
+        total = len(dataset)
+        dataset.data, missing = filter_by_video_list(dataset.data, read_video_list(args.video_list))
+        print(f"Video list {args.video_list}: {len(dataset)} of {total} samples "
+              f"({len({item['video_name'] for item in dataset.data})} videos; {len(missing)} listed videos not in "
+              f"the dataset{': ' + ', '.join(missing[:10]) if missing else ''})")
+        if not dataset.data:
+            raise SystemExit(f"--video_list {args.video_list} matches no sample of {args.dataset}")
     shard_tag = None
     if args.num_shards > 1:
         total = len(dataset)

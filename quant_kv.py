@@ -34,6 +34,7 @@ Three quantizers:
   has exactly the codes KIVI gives it on the full stream; eviction only drops tokens. A K group's scale / zero stay
   stored as long as any head keeps one of its tokens (k_groups lists the live groups), and the byte budget counts
   them, so the number of kept tokens is fitted to the bytes they and their live groups take (_kivi_fit).
+  The group size (32 tokens per key group, 32 values per value group) is kivi_group_size (--kivi_group_size).
   Residual: KIVI's 128 most recent FP16 tokens are subsumed by the recent FP16 frames (recent_frames is raised to
   ceil(128 / tokens per frame) if it covers fewer); old tokens that do not fill a whole K group of 32 (at most 31,
   just before the recent frames) also stay FP16 until the next compression (fp_carry). No key normalization.
@@ -850,14 +851,16 @@ class QuantizedKVCache:
                  quantizer: str = "minmax", oscar_rot_k: Optional[torch.Tensor] = None,
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
                  oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
-                 kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True):
+                 kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True,
+                 kivi_group_size: int = KIVI_GROUP):
         """
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
             per channel if oscar_center_keys; group_size and key_channel_norm are ignored) or "kivi" (keys per
-            channel over groups of 32 tokens, values per token in groups of 32; group_size and key_channel_norm are
-            ignored)
+            channel over groups of kivi_group_size tokens, values per token in groups of kivi_group_size;
+            group_size and key_channel_norm are ignored)
         kivi_residual: "kivi" only: the most recent tokens kept FP16, rounded up to whole recent frames
+        kivi_group_size: "kivi" only: tokens per key group = values per value group (KIVI's default 32)
         adaptive_pooling: pool the VaN scores layer-adaptively like FP16 InfiniPot-V (needs frame_grid)
         tar, van: InfiniPot-V ranking components (ablations). tar=False: no TaR, the whole past budget by VaN;
             van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
@@ -874,7 +877,9 @@ class QuantizedKVCache:
                                      f"got {tuple(rot.shape)}")
             group_size, key_channel_norm, stat_dtype = head_dim, False, OSCAR_STAT_DTYPE
         elif quantizer == "kivi":
-            group_size, key_channel_norm, stat_dtype = KIVI_GROUP, False, STAT_DTYPE
+            if kivi_group_size < 1:
+                raise ValueError(f"kivi_group_size must be positive, got {kivi_group_size}")
+            group_size, key_channel_norm, stat_dtype = kivi_group_size, False, STAT_DTYPE
         elif quantizer == "minmax":
             stat_dtype = STAT_DTYPE
         else:

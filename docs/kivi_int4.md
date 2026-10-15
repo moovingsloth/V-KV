@@ -10,7 +10,10 @@ KIVI (Liu et al., arXiv 2402.02750) as a third INT format next to `minmax` and `
 | residual | the 128 most recent tokens FP16 | at least 128 most recent tokens FP16 (below) |
 
 Use it with `--kv_bits 4 --kv_quantizer kivi`, with or without `--adaptive_pooling`. `--kivi_residual` (default
-128) changes the residual. `minmax` and `oscar` behave exactly as before. `--kept_kv_bits` and `--fake_quant_bits`
+128) changes the residual, `--kivi_group_size` (default 32, must divide head_dim, e.g. 64) the key group length and the
+value group size together; the byte formula below holds with 32 replaced by it (a key group's statistics do not
+depend on its length, the value statistics per token do). `oscar` is a separate `--kv_quantizer` choice and cannot
+be combined with kivi. `minmax` and `oscar` behave exactly as before. `--kept_kv_bits` and `--fake_quant_bits`
 (the FP16-path simulations) do not support kivi.
 
 ## How it fits the eviction cache
