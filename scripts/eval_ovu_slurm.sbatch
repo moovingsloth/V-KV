@@ -85,9 +85,17 @@ srun --ntasks="$num_workers" "${gpu_args[@]}" --kill-on-bad-exit=1 \
             --num_shards "$TOTAL_SHARDS" --shard_index "$shard" "$@"
     ' infinipot-v-eval "$@"
 
-# The last array task to finish merges; mkdir is an atomic lock if two finish at once.
-completed=$(find "$RUN_DIR/shards" -path "*_of_$(printf %02d "$TOTAL_SHARDS")/results.json" | wc -l)
-echo "Completed shards: $completed/$TOTAL_SHARDS"
-if ((completed == TOTAL_SHARDS)) && mkdir "$RUN_DIR/.merge.lock" 2>/dev/null; then
-    "$PYTHON_BIN" scripts/merge_shards.py "$RUN_DIR"
+# Merge when every shard is done. A 1-GPU / single-shard run writes flat results under
+# $RUN_DIR (no shards/), so treat that as already complete and skip find/merge.
+if [[ -f "$RUN_DIR/results.json" ]] && (( TOTAL_SHARDS == 1 )); then
+    echo "Single-shard flat results at $RUN_DIR (no merge needed)"
+elif [[ -d "$RUN_DIR/shards" ]]; then
+    completed=$(find "$RUN_DIR/shards" -path "*_of_$(printf %02d "$TOTAL_SHARDS")/results.json" | wc -l)
+    echo "Completed shards: $completed/$TOTAL_SHARDS"
+    if ((completed == TOTAL_SHARDS)) && mkdir "$RUN_DIR/.merge.lock" 2>/dev/null; then
+        "$PYTHON_BIN" scripts/merge_shards.py "$RUN_DIR"
+    fi
+else
+    echo "No results.json and no shards/ under $RUN_DIR" >&2
+    exit 1
 fi

@@ -16,6 +16,7 @@ from transformers import Qwen2VLForConditionalGeneration, AutoProcessor, Qwen2_5
 from transformers import DynamicCache
 from qwen_vl_utils import process_vision_info
 import argparse
+import subprocess
 
 # Import utilities
 from kvcache_utils import process_kv_cache
@@ -23,6 +24,17 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
+
+
+def git_repo_state(path=None):
+    """Return {commit, dirty} for path (default: this file's repo). Empty commit if not a git tree."""
+    root = path or os.path.dirname(os.path.abspath(__file__))
+    head = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True)
+    dirty = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True)
+    return {
+        "commit": head.stdout.strip() if head.returncode == 0 else "",
+        "dirty": bool(dirty.stdout.strip()) if dirty.returncode == 0 else False,
+    }
 
 
 GIB = 2 ** 30
@@ -121,6 +133,9 @@ def save_results(final_results, dataset_name, output_path):
     else:
         simple_results = {"acc": stats["overall_accuracy"]}
 
+    repo = git_repo_state()
+    simple_results["git_commit"] = repo["commit"]
+    simple_results["git_dirty"] = repo["dirty"]
     with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
         json.dump(simple_results, f, indent=2)
     with open(os.path.join(output_path, "efficiency.json"), 'w') as f:
@@ -1131,6 +1146,8 @@ class OfflineVideoEval:
                 "uniform_select": self.uniform_select, "selection": self.selection_label(),
                 "adaptive_pooling_effective": self.adaptive_pooling and self.van and not self.uniform_select}
                if self.kv_bits < 16 else {}),
+            "git_commit": git_repo_state()["commit"],
+            "git_dirty": git_repo_state()["dirty"],
         }
 
     def selection_label(self):

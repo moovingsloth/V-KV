@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Dev-subset queue: Video-MME (Qwen2-VL-7B, paper sampling, --tar_ratio 0.5 --query_ratio 0.125) on the videos of
 # EXTRA_ARGS="..." appends qwen_inference_ovu.py args to every run; TAG_SUFFIX is appended to EXP_TAG.
-# --video_list, one eval_ovu_slurm.sbatch job per run with --array=0 (4 x GPU, 4 shards, merged by the job).
+# --video_list, one eval_ovu_slurm.sbatch job per run with --array=0 (default 4 x GPU; NTASKS=1 JOB_PREFIX=ipv-dev1g for 1-GPU).
 #
 #   bash scripts/submit_dev_queue.sh <run> [<run> ...]     (on the login node; prints "<jobid> <run>" per job)
 #   DRY_RUN=1 bash scripts/submit_dev_queue.sh <run> ...   (prints the sbatch commands only)
@@ -86,7 +86,12 @@ fi
 echo "commit: $(git log --oneline -1 2>/dev/null || echo unknown)  video list: $DEV_LIST" >&2
 for run in "$@"; do
     parse_run "$run"
-    cmd=(sbatch --parsable --array=0 -J "ipv-dev-$run" --export=ALL scripts/eval_ovu_slurm.sbatch
+    # NTASKS=1 (default keep sbatch file's 4) matches the ipv-dev1g pattern used to fill the 16-GPU QoS.
+    ntasks=${NTASKS:-}
+    job_prefix=${JOB_PREFIX:-ipv-dev}
+    sbatch_opts=(--parsable --array=0 -J "${job_prefix}-$run" --export=ALL)
+    [[ -n "$ntasks" ]] && sbatch_opts+=(--ntasks="$ntasks")
+    cmd=(sbatch "${sbatch_opts[@]}" scripts/eval_ovu_slurm.sbatch
          "${args[@]}" "${PAPER[@]}" --video_list "$DEV_LIST" ${EXTRA_ARGS:-})
     vars=(MODEL=Qwen/Qwen2-VL-7B-Instruct DATASET=videomme METHOD=infinipot-v BLOCK_SIZE=$block
           COMPRESS_FRAMES=$compress MAX_FRAMES=768 OUTPUT_DIR=results/ovu EXP_TAG=dev_$run${TAG_SUFFIX:-})
