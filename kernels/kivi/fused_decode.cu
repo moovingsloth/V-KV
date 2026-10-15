@@ -93,9 +93,73 @@ struct PartialParams {
   float* o_part; float* m_part; float* l_part;    // [H, R, S, D], [H, R, S]
   int R, Nmax, KG, VG, chunk, S, Sqs;
   float scale_log2;  // softmax scale * log2(e)
+  // Single-launch mode (FUSED template flag): query transform in each block, last block of every (head, row block)
+  // merges the splits (atomic counter, reset by that block so the buffer can be reused without a memset)
+  const float* key_map;  // [H, D, D + 1] fp32 or nullptr
+  const float* rot_t;    // [D, D] fp32 (R_v^T) or nullptr
+  void* out; float* lse_out;  // [1, Sq, Hq, D] in the model dtype, [Hq, Sq] fp32
+  int* counters;         // [H * row blocks] int32, all zero between calls
+  int Hq;
 };
 
-template <typename scalar_t, typename stat_t, int BITS, int KMODE>
+// Merge the splits of rows row0 .. row0 + nrows - 1 (same arithmetic and order as combine_kernel), D threads
+template <typename scalar_t>
+__device__ void merge_rows(const PartialParams& p, int h, long row0, int nrows) {
+  __shared__ float mo_s[D];
+  const int d = threadIdx.x;
+  scalar_t* out = reinterpret_cast<scalar_t*>(p.out);
+  for (int rr = 0; rr < nrows; rr++) {
+    const long row = row0 + rr;
+    const int r = row % p.R, g = r / p.Sq, s = r % p.Sq, hq = h * p.group + g;
+    float M = -CUDART_INF_F;
+    for (int i = 0; i < p.S; i++) M = fmaxf(M, __ldcg(p.m_part + row * p.S + i));
+    float L = 0.f, oq = 0.f, of = 0.f;
+    if (M != -CUDART_INF_F) {
+      for (int i = 0; i < p.S; i++) {
+        const float w = exp2f(__ldcg(p.m_part + row * p.S + i) - M);
+        L += __ldcg(p.l_part + row * p.S + i) * w;
+        const float x = __ldcg(p.o_part + (row * p.S + i) * D + d) * w;
+        if (i < p.Sqs) oq += x; else of += x;
+      }
+    }
+    if (p.rot_t != nullptr) {
+      mo_s[d] = oq;
+      __syncthreads();
+      float y = 0.f;
+#pragma unroll 8
+      for (int k = 0; k < D; k++) y = fmaf(mo_s[k], __ldg(p.rot_t + k * D + d), y);
+      oq = y;
+      __syncthreads();
+    }
+    float o = 0.f, lse = -CUDART_INF_F;
+    if (L > 0.f) {
+      o = (oq + of) / L;
+      lse = (M + log2f(L)) * 0.6931471805599453f;
+    }
+    out[((long)s * p.Hq + hq) * D + d] = static_cast<scalar_t>(o);
+    if (p.lse_out != nullptr && d == 0) p.lse_out[(long)hq * p.Sq + s] = lse;
+  }
+}
+
+// Single-launch tail: count this block in; the last block of its (head, row block) merges the rows
+template <typename scalar_t>
+__device__ void single_launch_tail(const PartialParams& p, int h, long row0, int nrows) {
+  __shared__ int last_s;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int* ctr = p.counters + (long)h * gridDim.z + blockIdx.z;
+    const int prev = atomicAdd(ctr, 1);
+    last_s = prev == p.S - 1;
+    if (last_s) *ctr = 0;
+  }
+  __syncthreads();
+  if (!last_s) return;
+  __threadfence();
+  merge_rows<scalar_t>(p, h, row0, nrows);
+}
+
+template <typename scalar_t, typename stat_t, int BITS, int KMODE, bool FUSED>
 __global__ void __launch_bounds__(NT) decode_partial_kernel(PartialParams p) {
   constexpr int W = D * BITS / 32;          // int32 words per token row (16 for INT4, 8 for INT2)
   constexpr int WPL = CPL * BITS / 32;      // words per lane in the score phase (2 / 1)
@@ -114,6 +178,7 @@ __global__ void __launch_bounds__(NT) decode_partial_kernel(PartialParams p) {
       p.m_part[(row0 + tid) * p.S + split] = -CUDART_INF_F;
       p.l_part[(row0 + tid) * p.S + split] = 0.f;
     }
+    if (FUSED) single_launch_tail<scalar_t>(p, h, row0, nrows);
     return;
   }
 
@@ -155,6 +220,52 @@ __global__ void __launch_bounds__(NT) decode_partial_kernel(PartialParams p) {
 #pragma unroll
   for (int r = 0; r < RB; r++) acc[r] = 0.f;
   __syncthreads();
+
+  if (FUSED && !fp_seg && p.key_map != nullptr) {
+    // Same arithmetic and order as qtransform_kernel: y[c] = sum_k q[k] M[k][c] (sequential fma), bias by
+    // warp shuffle then the 4 warp sums in order
+    __shared__ float qx_s[RB][D];
+    __shared__ float red_s[RB][NT / 32];
+    for (int idx = tid; idx < RB * D; idx += NT) {
+      const int r = idx / D, c = idx % D;
+      float v = 0.f;
+      if (r < nrows) {
+        const int row = r0 + r;
+        v = to_float(qr[(long)(h * p.group + row / p.Sq) * p.qr_h + (long)(row % p.Sq) * p.qr_s + c]);
+      }
+      qx_s[r][c] = v;
+    }
+    __syncthreads();
+    const float* M = p.key_map + (long)h * D * (D + 1);
+    float y[RB];
+#pragma unroll
+    for (int r = 0; r < RB; r++) y[r] = 0.f;
+#pragma unroll 8
+    for (int k = 0; k < D; k++) {
+      const float m = __ldg(M + k * (D + 1) + tid);
+#pragma unroll
+      for (int r = 0; r < RB; r++) y[r] = fmaf(qx_s[r][k], m, y[r]);
+    }
+    const float mb = __ldg(M + tid * (D + 1) + D);
+#pragma unroll
+    for (int r = 0; r < RB; r++) {
+      float b = qx_s[r][tid] * mb;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) b += __shfl_xor_sync(0xffffffffu, b, off);
+      if (lane == 0) red_s[r][warp] = b;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < RB; r++) qx_s[r][tid] = r < nrows ? y[r] : 0.f;
+    __syncthreads();
+    for (int idx = tid; idx < RB * (D / 4); idx += NT) {
+      const int r = idx / (D / 4), f = idx % (D / 4), i = f / LPT, j2 = f % LPT;
+      const int c = CPL * j2 + 4 * i;
+      q_s[r][f] = make_float4(qx_s[r][c], qx_s[r][c + 1], qx_s[r][c + 2], qx_s[r][c + 3]);
+    }
+    if (tid < RB) bias_s[tid] = tid < nrows ? red_s[tid][0] + red_s[tid][1] + red_s[tid][2] + red_s[tid][3] : 0.f;
+    __syncthreads();
+  }
 
   const long head_tok = fp_seg ? (long)h * p.Lf : (long)h * p.Nmax;  // first token row of this head
   const stat_t* ks = reinterpret_cast<const stat_t*>(p.ks);
@@ -319,6 +430,7 @@ __global__ void __launch_bounds__(NT) decode_partial_kernel(PartialParams p) {
     p.m_part[(row0 + tid) * p.S + split] = m_s[tid];
     p.l_part[(row0 + tid) * p.S + split] = l_s[tid];
   }
+  if (FUSED) single_launch_tail<scalar_t>(p, h, row0, nrows);
 }
 
 // qt[h, r, :] = q_row @ key_map[h] ([D, D + 1] fp32), row r = g * Sq + s of KV head h. Grid (H, R), D threads.
@@ -383,12 +495,20 @@ __global__ void __launch_bounds__(D) combine_kernel(
   if (lse_out != nullptr && d == 0) lse_out[(long)hq * Sq + s] = lse;
 }
 
+template <typename scalar_t, typename stat_t, int BITS, bool FUSED>
+void launch_mode(int kmode, const PartialParams& p, dim3 grid, cudaStream_t stream) {
+  if (kmode == 0)
+    decode_partial_kernel<scalar_t, stat_t, BITS, 0, FUSED><<<grid, NT, 0, stream>>>(p);
+  else
+    decode_partial_kernel<scalar_t, stat_t, BITS, 1, FUSED><<<grid, NT, 0, stream>>>(p);
+}
+
 template <typename scalar_t, typename stat_t, int BITS>
 void launch_bits(int kmode, const PartialParams& p, dim3 grid, cudaStream_t stream) {
-  if (kmode == 0)
-    decode_partial_kernel<scalar_t, stat_t, BITS, 0><<<grid, NT, 0, stream>>>(p);
+  if (p.counters != nullptr)
+    launch_mode<scalar_t, stat_t, BITS, true>(kmode, p, grid, stream);
   else
-    decode_partial_kernel<scalar_t, stat_t, BITS, 1><<<grid, NT, 0, stream>>>(p);
+    launch_mode<scalar_t, stat_t, BITS, false>(kmode, p, grid, stream);
 }
 
 template <typename scalar_t, typename stat_t>
@@ -416,10 +536,11 @@ void launch(bool stat_fp16, int bits, int kmode, const PartialParams& p, dim3 gr
 // [H, Lf, D] contiguous in the query dtype (Lf may be 0), causal bottom-right.
 // Returns o_part [H, R, S, D], m_part [H, R, S], l_part [H, R, S] (fp32, log2 domain) and the number of quantized
 // splits (the first ones).
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> fused_decode_partial(
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> partial_impl(
     torch::Tensor query, torch::Tensor key_map, torch::Tensor kc, torch::Tensor ks, torch::Tensor kz, torch::Tensor pos,
     torch::Tensor lut, torch::Tensor vc, torch::Tensor vs, torch::Tensor vz, torch::Tensor lens, torch::Tensor kf,
-    torch::Tensor vf, int64_t bits, int64_t kmode, int64_t sys_len, int64_t gshift, int64_t chunk, double scale) {
+    torch::Tensor vf, int64_t bits, int64_t kmode, int64_t sys_len, int64_t gshift, int64_t chunk, double scale,
+    bool single, const float* rot_p, torch::Tensor* counters, torch::Tensor* out_t, torch::Tensor* lse_t) {
   TORCH_CHECK(bits == 2 || bits == 4, "bits must be 2 or 4");
   TORCH_CHECK(kmode == 0 || kmode == 1, "kmode must be 0 (channel) or 1 (token)");
   TORCH_CHECK(query.is_cuda() && query.dim() == 4 && query.size(0) == 1 && query.size(3) == D && query.stride(3) == 1,
@@ -480,7 +601,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> fused_decode_pa
   auto l_part = torch::empty({H, R, S}, f32);
   auto stream = at::cuda::getCurrentCUDAStream();
   torch::Tensor qt;
-  if (has_qt) {
+  if (has_qt && !single) {
     qt = torch::empty({H, R, D + 1}, f32);
     if (qdtype == torch::kFloat16)
       qtransform_kernel<__half><<<dim3(H, R), D, 0, stream>>>(reinterpret_cast<const __half*>(query.data_ptr()),
@@ -494,8 +615,19 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> fused_decode_pa
 
   PartialParams p;
   p.qr = query.data_ptr(); p.qr_h = query.stride(1); p.qr_s = query.stride(2);
-  p.qt = has_qt ? qt.data_ptr<float>() : nullptr; p.qt_h = has_qt ? qt.stride(0) : 0; p.qt_r = has_qt ? qt.stride(1) : 0;
-  p.has_bias = has_qt;
+  const bool use_qt = has_qt && !single;
+  p.qt = use_qt ? qt.data_ptr<float>() : nullptr; p.qt_h = use_qt ? qt.stride(0) : 0; p.qt_r = use_qt ? qt.stride(1) : 0;
+  p.has_bias = use_qt;
+  p.key_map = (has_qt && single) ? key_map.data_ptr<float>() : nullptr;
+  p.rot_t = rot_p; p.Hq = Hq; p.counters = nullptr; p.out = nullptr; p.lse_out = nullptr;
+  if (single) {
+    const int row_blocks = (R + RB - 1) / RB;
+    TORCH_CHECK(counters->scalar_type() == torch::kInt32 && counters->is_contiguous() && counters->is_cuda() &&
+                counters->numel() >= (long)H * row_blocks, "counters: zeroed int32 CUDA buffer of >= H * row blocks");
+    *out_t = torch::empty({1, Sq, Hq, D}, query.options());
+    *lse_t = torch::empty({Hq, Sq}, f32);
+    p.counters = counters->data_ptr<int>(); p.out = out_t->data_ptr(); p.lse_out = lse_t->data_ptr<float>();
+  }
   p.Sq = Sq; p.group = group;
   p.kc = reinterpret_cast<const uint32_t*>(kc.data_ptr<int>()); p.ks = ks.data_ptr(); p.kz = kz.data_ptr();
   p.pos = kmode == 0 ? pos.data_ptr<int>() : nullptr; p.lut = kmode == 0 ? lut.data_ptr<int>() : nullptr;
@@ -514,6 +646,33 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> fused_decode_pa
     launch<__nv_bfloat16>(stat16, bits, kmode, p, grid, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {o_part, m_part, l_part, Sqs};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, int64_t> fused_decode_partial(
+    torch::Tensor query, torch::Tensor key_map, torch::Tensor kc, torch::Tensor ks, torch::Tensor kz, torch::Tensor pos,
+    torch::Tensor lut, torch::Tensor vc, torch::Tensor vs, torch::Tensor vz, torch::Tensor lens, torch::Tensor kf,
+    torch::Tensor vf, int64_t bits, int64_t kmode, int64_t sys_len, int64_t gshift, int64_t chunk, double scale) {
+  return partial_impl(query, key_map, kc, ks, kz, pos, lut, vc, vs, vz, lens, kf, vf, bits, kmode, sys_len, gshift,
+                      chunk, scale, false, nullptr, nullptr, nullptr, nullptr);
+}
+
+// Single launch: query transform, split-K partials and the merge (+ OSCAR value rotation) in one kernel.
+// counters: int32 CUDA buffer of >= H * ceil(group * Sq / 8) zeros (left zeroed by the kernel). Returns {out, lse}
+// exactly like fused_decode_partial + fused_decode_combine.
+std::vector<torch::Tensor> fused_decode_single(
+    torch::Tensor query, torch::Tensor key_map, torch::Tensor kc, torch::Tensor ks, torch::Tensor kz, torch::Tensor pos,
+    torch::Tensor lut, torch::Tensor vc, torch::Tensor vs, torch::Tensor vz, torch::Tensor lens, torch::Tensor kf,
+    torch::Tensor vf, int64_t bits, int64_t kmode, int64_t sys_len, int64_t gshift, int64_t chunk, double scale,
+    c10::optional<torch::Tensor> rot_t, torch::Tensor counters) {
+  const float* rot_p = nullptr;
+  if (rot_t.has_value()) {
+    TORCH_CHECK(rot_t->scalar_type() == torch::kFloat32 && rot_t->is_contiguous() && rot_t->numel() == D * D, "rot_t: fp32 [128, 128]");
+    rot_p = rot_t->data_ptr<float>();
+  }
+  torch::Tensor out, lse;
+  partial_impl(query, key_map, kc, ks, kz, pos, lut, vc, vs, vz, lens, kf, vf, bits, kmode, sys_len, gshift, chunk,
+               scale, true, rot_p, &counters, &out, &lse);
+  return {out, lse};
 }
 
 // Merge the splits -> out [1, Sq, Hq, D] in out_dtype and lse [Hq, Sq] (natural log). rot_t [D, D] fp32 (= R_v^T):

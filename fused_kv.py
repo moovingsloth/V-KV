@@ -31,6 +31,10 @@ import torch
 KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "kivi")
 HEAD_DIM = 128
 TILE = 64  # tokens per tile of the kernel; split sizes are multiples of it
+# FUSED_KV_SINGLE=1: one kernel launch per call (query transform + partials + merge); default: 3 launches.
+# FUSED_KV_GRAPH=1 (with single): replay a captured CUDA graph per (call site, shapes); prototype, see FusedGraphCache
+SINGLE_LAUNCH = os.environ.get("FUSED_KV_SINGLE", "0") == "1"
+USE_GRAPH = os.environ.get("FUSED_KV_GRAPH", "0") == "1"
 TARGET_BLOCKS = int(os.environ.get("FUSED_KV_TARGET_BLOCKS", 256))  # split-K: about this many blocks per call
 _ext = None
 
@@ -40,8 +44,12 @@ def load_extension(verbose: bool = False):
     global _ext
     if _ext is None:
         from torch.utils.cpp_extension import load
+        build_dir = os.environ.get("FUSED_EXT_DIR")  # per-worktree build dir (keeps other checkouts' .so intact)
+        if build_dir:
+            os.makedirs(build_dir, exist_ok=True)
         _ext = load(
             name="infinipot_fused_kv",
+            build_directory=build_dir or None,
             sources=[os.path.join(KERNEL_DIR, f) for f in ("pybind.cpp", "fused_decode.cu", "gemv_cuda.cu")],
             extra_cflags=["-O3", "-std=c++17"],
             extra_cuda_cflags=["-O3", "-std=c++17", "--use_fast_math", "-U__CUDA_NO_HALF_OPERATORS__",
@@ -109,7 +117,7 @@ def kivi_token_pack(codes: torch.Tensor, bits: int) -> torch.Tensor:
 
 
 def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, k_fp: Optional[torch.Tensor] = None,
-                    v_fp: Optional[torch.Tensor] = None, chunk: Optional[int] = None):
+                    v_fp: Optional[torch.Tensor] = None, chunk: Optional[int] = None, single: Optional[bool] = None):
     """
     Attention of q [1, Hq, Sq, D] (model dtype) over the quantized tokens (no mask: every stored token precedes the
     queries) and the FP16 part k_fp / v_fp [1, H, Lf, D] if given (causal, bottom-right aligned like FlashAttention:
@@ -129,6 +137,12 @@ def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, k_fp: Optional[t
         k_fp, v_fp = k_fp[0], v_fp[0]
     if chunk is None:
         chunk = _pick_chunk(kv.n_max + (k_fp.shape[1] if k_fp.dim() == 3 else 0), H, R)
+    if single if single is not None else SINGLE_LAUNCH:
+        args = (q, key_map, kv.k_codes, kv.k_scale, kv.k_zero, kv.pos if kv.kmode == 0 else kv.lens,
+                kv.lut if kv.kmode == 0 else kv.lens, kv.v_codes, kv.v_scale, kv.v_zero, kv.lens, k_fp, v_fp, kv.bits,
+                kv.kmode, kv.sys_len, kv.group_shift, chunk, scale, kv.rot_v_t, _counters(q.device, H * -(-R // 8)))
+        out, lse = ext.fused_decode_single(*args)
+        return out, lse
     o_part, m_part, l_part, n_qsplits = ext.fused_decode_partial(
         q, key_map, kv.k_codes, kv.k_scale, kv.k_zero, kv.pos if kv.kmode == 0 else kv.lens,
         kv.lut if kv.kmode == 0 else kv.lens, kv.v_codes, kv.v_scale, kv.v_zero, kv.lens, k_fp, v_fp, kv.bits,
@@ -137,6 +151,50 @@ def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, k_fp: Optional[t
 
 
 _EMPTY = {}
+_COUNTERS = {}
+
+
+def _counters(device, n: int) -> torch.Tensor:
+    """Zeroed int32 split counters for the single-launch kernel (the kernel leaves them zeroed; grown on demand)"""
+    buf = _COUNTERS.get(device)
+    if buf is None or buf.numel() < n:
+        buf = torch.zeros(max(n, 1024), dtype=torch.int32, device=device)
+        _COUNTERS[device] = buf
+    return buf
+
+
+class FusedGraphCache:
+    """
+    Prototype CUDA-graph decode: capture fused_attention once per (key, shapes) on static input buffers and replay.
+    Only pays off where shapes repeat (e.g. the microbenchmark, or a decode loop with a fixed-size FP16 window);
+    in the eval loop the FP16 part grows by one token per step, so every step is a new shape. The counters buffer
+    must be allocated before capture (it is, by _counters).
+    """
+
+    def __init__(self):
+        self.graphs = {}
+
+    def run(self, key, q, kv, scale, k_fp=None, v_fp=None):
+        shape_key = (key, tuple(q.shape), kv.n_max, None if k_fp is None else tuple(k_fp.shape))
+        entry = self.graphs.get(shape_key)
+        if entry is None:
+            static_q = q.clone()
+            static_kf = None if k_fp is None else k_fp.clone()
+            static_vf = None if v_fp is None else v_fp.clone()
+            fused_attention(static_q, kv, scale, static_kf, static_vf, single=True)  # warm up (allocator, counters)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out, lse = fused_attention(static_q, kv, scale, static_kf, static_vf, single=True)
+            entry = (graph, static_q, static_kf, static_vf, out, lse)
+            self.graphs[shape_key] = entry
+        graph, static_q, static_kf, static_vf, out, lse = entry
+        static_q.copy_(q)
+        if static_kf is not None:
+            static_kf.copy_(k_fp)
+            static_vf.copy_(v_fp)
+        graph.replay()
+        return out, lse
 
 
 def _empty(device):
