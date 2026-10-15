@@ -199,7 +199,8 @@ class OfflineVideoEval:
                  coverage_time_bin=1, coverage_space_block=2, dump_positions=0,
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
-                 tar=True, van=True, uniform_select=False, model=None, processor=None):
+                 tar=True, van=True, uniform_select=False, fused_kv_attn=False, fused_max_q=512, model=None,
+                 processor=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -254,6 +255,9 @@ class OfflineVideoEval:
                 adaptive_pooling); van=False: the whole past budget by TaR (adaptive_pooling has no VaN to pool)
             uniform_select: INT KV path: keep the same byte budget of past tokens uniformly spaced over the candidates,
                 without scores (quant_kv method "uniform"; adaptive_pooling has no effect)
+            fused_kv_attn: INT KV path: attention calls with at most fused_max_q queries (question prefill, decode)
+                read the INT codes with the fused CUDA kernel (fused_kv.py, docs/fused_kernel.md) instead of the
+                tiled dequantize + FlashAttention path. Which tokens are kept does not change.
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -298,6 +302,9 @@ class OfflineVideoEval:
             if uniform_select and not (tar and van):
                 raise ValueError("uniform_select does not score tokens; leave tar and van on with it")
         self.tar, self.van, self.uniform_select = tar, van, uniform_select
+        if fused_kv_attn and kv_bits == 16:
+            raise ValueError("fused_kv_attn reads the INT KV storage; use it with kv_bits 4 / 2")
+        self.fused_kv_attn, self.fused_max_q = fused_kv_attn, fused_max_q
         if adaptive_pooling and kv_bits < 16 and (not van or uniform_select):
             print("Note: adaptive pooling pools the VaN scores; with van off / uniform_select it has no effect")
         self.kept_kv_bits = kept_kv_bits
@@ -752,6 +759,8 @@ class OfflineVideoEval:
             kivi_residual=self.kivi_residual,
             tar=self.tar,
             van=self.van,
+            fused_attn=self.fused_kv_attn,
+            fused_max_q=self.fused_max_q,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1108,6 +1117,8 @@ class OfflineVideoEval:
                 "uniform_select": self.uniform_select, "selection": self.selection_label(),
                 "adaptive_pooling_effective": self.adaptive_pooling and self.van and not self.uniform_select}
                if self.kv_bits < 16 else {}),
+            # Only when on, so that the other configs stay as before
+            **({"fused_kv_attn": True, "fused_max_q": self.fused_max_q} if self.fused_kv_attn else {}),
         }
 
     def selection_label(self):
@@ -1337,6 +1348,12 @@ def build_parser():
     parser.add_argument("--compress_ratio", type=float, default=0.75,
                         help="|C| / |M| with --kv_budget")
 
+    parser.add_argument("--fused_kv_attn", action="store_true",
+                        help="With --kv_bits 4/2: attend over the INT codes with the fused CUDA kernel (fused_kv.py) in "
+                             "calls of at most --fused_max_q queries (question prefill, decode); same kept tokens")
+    parser.add_argument("--fused_max_q", type=int, default=512,
+                        help="Longest attention call (queries) that uses the fused kernel; longer ones (video blocks) "
+                             "keep the tiled dequantize + FlashAttention path")
     # Sharding (one process per GPU; merge with scripts/merge_shards.py)
     parser.add_argument("--num_shards", type=int, default=1,
                         help="Split the dataset by video into this many shards")
@@ -1388,6 +1405,8 @@ def main():
         tar=args.tar == "on",
         van=args.van == "on",
         uniform_select=args.uniform_select,
+        fused_kv_attn=args.fused_kv_attn,
+        fused_max_q=args.fused_max_q,
     )
 
     # Load dataset

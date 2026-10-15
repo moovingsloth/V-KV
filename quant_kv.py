@@ -49,6 +49,12 @@ budget goes to VaN (pooled with adaptive_pooling), with van=False all of it to T
 nothing to pool). The byte budget, the recent FP16 frames and the KIVI fit are unchanged. Uniform selection without
 scores is method "uniform".
 
+Fused decode (fused_attn=True, fused_kv.py, docs/fused_kernel.md): calls with at most fused_max_q queries (decode
+steps, the question prefill) attend over the stored codes with one CUDA kernel (split-K: scores, softmax and value sum
+from the INT4 / INT2 codes, no dequantized tile in global memory), merged with the FP16 part by log-sum-exp. The
+stored tensors are read as they are (the uint8 packs are KIVI's int32 packs); only "kivi" adds a small lookup table
+key group id -> row (fused_kv.aux_bytes, not counted in nbytes() so the budget and the kept tokens do not change).
+
 FakeQuantEviction applies either quantizer to the FP16 eviction path without changing what it keeps (equal-token
 control: the same tokens as FP16 InfiniPot-V, but the older ones go through quantize -> dequantize once).
 """
@@ -322,6 +328,7 @@ class QuantKVLayer:
         # the same bytes) at the last compression
         self.core_mask = None
         self.last_core = None  # set by _select for the methods built on that core
+        self.n_compress = 0  # compress() calls so far (invalidates fused_kv's cached view of the stored tokens)
 
     # -- sizes --------------------------------------------------------------
     def num_fp(self) -> int:
@@ -440,6 +447,9 @@ class QuantKVLayer:
         if n_q == 0:
             out, _ = attention_with_lse(q, k_fp, v_fp, True, scaling, cache.use_flash)
             return out.to(query.dtype)
+        if cache.fused_attn and sq <= cache.fused_max_q:
+            import fused_kv
+            return fused_kv.attend(self, query, scaling)
 
         outs = []
         for a in range(0, sq, cache.q_chunk):
@@ -467,6 +477,7 @@ class QuantKVLayer:
         Returns False if there was nothing to compress.
         """
         cache = self.cache
+        self.n_compress += 1
         if cache.quantizer == "kivi":
             return self._compress_kivi(target_bytes, token_per_frame, recent_frames, method, tar_share)
         sys_len, T = cache.sys_len, token_per_frame
@@ -850,7 +861,8 @@ class QuantizedKVCache:
                  quantizer: str = "minmax", oscar_rot_k: Optional[torch.Tensor] = None,
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
                  oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
-                 kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True):
+                 kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True, fused_attn: bool = False,
+                 fused_max_q: int = 512):
         """
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
@@ -861,6 +873,8 @@ class QuantizedKVCache:
         adaptive_pooling: pool the VaN scores layer-adaptively like FP16 InfiniPot-V (needs frame_grid)
         tar, van: InfiniPot-V ranking components (ablations). tar=False: no TaR, the whole past budget by VaN;
             van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
+        fused_attn: attend over the stored codes with the fused CUDA kernel (fused_kv.py) when a call has at most
+            fused_max_q queries; longer calls (video blocks) keep the tiled dequantize + FlashAttention path
         """
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
         if not (tar or van):
@@ -906,6 +920,9 @@ class QuantizedKVCache:
         self.track_core = track_core  # record QuantKVLayer.core_mask (for positions())
         self.adaptive_pooling = adaptive_pooling
         self.tar, self.van = tar, van
+        if fused_attn and head_dim != 128:
+            raise ValueError(f"the fused KV kernel supports head_dim 128, got {head_dim}")
+        self.fused_attn, self.fused_max_q = fused_attn, fused_max_q
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
@@ -982,6 +999,9 @@ class QuantizedKVCache:
         if self.quantizer == "kivi":
             stats.update(kivi_key_groups=0 if layer.k_groups is None else layer.k_groups.numel(),
                          kivi_fp16_carry_tokens=layer.fp_carry)
+        if self.fused_attn:
+            import fused_kv
+            stats.update(fused_aux_bytes=sum(fused_kv.aux_bytes(l) for l in self.layers))
         return stats
 
 
