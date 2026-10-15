@@ -28,6 +28,11 @@ mkdir -p "$OUT"
 STATUS=$OUT/step_status.json
 declare -A RC
 FAILED=0
+write_status() {  # write every recorded exit code (and git HEAD) to $STATUS
+    { echo "{\"git\": \"$(git rev-parse HEAD)\", \"job\": \"${SLURM_JOB_ID:-}\", \"steps\": {"
+      local first=1; for k in "${!RC[@]}"; do if (( !first )); then echo ","; fi; first=0; printf '  "%s": %s' "$k" "${RC[$k]}"; done
+      echo "}}"; } > "$STATUS"
+}
 step() {  # step NAME CMD...: run, log and record the exit code
     local name=$1; shift
     echo "== step $name: $*"
@@ -35,9 +40,7 @@ step() {  # step NAME CMD...: run, log and record the exit code
     RC[$name]=$rc
     echo "== step $name exit=$rc"
     (( rc == 0 )) || FAILED=1
-    { echo "{\"git\": \"$(git rev-parse HEAD)\", \"job\": \"${SLURM_JOB_ID:-}\", \"steps\": {"
-      local first=1; for k in "${!RC[@]}"; do if (( !first )); then echo ","; fi; first=0; printf '  "%s": %s' "$k" "${RC[$k]}"; done
-      echo "}}"; } > "$STATUS"
+    write_status
 }
 step verify "$PYTHON_BIN" scripts/verify_single_launch.py --out "$OUT/verify.json"
 step micro_3launch "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT/micro_3launch"
@@ -62,6 +65,7 @@ if [[ -d $V2/int2_oscar_torch && -d $V2/int2_oscar_fused && -d $M/int2_oscar_fus
 else
     echo "agreement skipped: missing run directories (113669 output or single-launch run)"
     RC[agreement]=99; FAILED=1
+    write_status
 fi
 echo "step exit codes: $(for k in "${!RC[@]}"; do printf '%s=%s ' "$k" "${RC[$k]}"; done)-> $STATUS"
 exit $FAILED

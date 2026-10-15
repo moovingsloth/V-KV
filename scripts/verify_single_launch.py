@@ -113,14 +113,16 @@ def main():
             q = torch.randn(1, HQ, sq, D, generator=g, device="cuda").half()
             o3, l3 = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=False)
             o1, l1 = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)
-            o1b, _ = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)  # counters reused
+            o1b, l1b = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)  # counters reused
             gc = fused_kv.FusedGraphCache()
             og, lg = gc.run("t", q, kv, scale, kf[None], vf[None])
+            og, lg = og.clone(), lg.clone()  # the replay below overwrites the graph's static output buffers
             og2, lg2 = gc.run("t", q, kv, scale, kf[None], vf[None])  # replay
             ref = reference(q, kh, vh, k_eff, kv, kf, vf, lens, scale)
             rec = dict(kmode=kmode, bits=bits, n=n, sq=sq, ragged=ragged,
                        single_bitwise_equal=bool(torch.equal(o1, o3)), single_lse_equal=bool(torch.equal(l1, l3)),
                        single_repeat_equal=bool(torch.equal(o1b, o3)),
+                       single_repeat_lse_equal=bool(torch.equal(l1b, l3)),
                        graph_equal=bool(torch.equal(og, o3)), graph_replay_equal=bool(torch.equal(og2, o3)),
                        graph_lse_equal=bool(torch.equal(lg, l3)), graph_replay_lse_equal=bool(torch.equal(lg2, l3)),
                        max_abs_single_vs_3launch=(o1.float() - o3.float()).abs().max().item(),
@@ -128,8 +130,8 @@ def main():
                        max_abs_single_vs_ref=(o1.float() - ref).abs().max().item())
             rec["ref_ok"] = max(rec["max_abs_3launch_vs_ref"], rec["max_abs_single_vs_ref"]) <= args.ref_tol
             rec["pass"] = all(rec[k] for k in ("single_bitwise_equal", "single_lse_equal", "single_repeat_equal",
-                                               "graph_equal", "graph_replay_equal", "graph_lse_equal",
-                                               "graph_replay_lse_equal", "ref_ok"))
+                                               "single_repeat_lse_equal", "graph_equal", "graph_replay_equal",
+                                               "graph_lse_equal", "graph_replay_lse_equal", "ref_ok"))
             ok &= rec["pass"]
             checks.append(rec); print(json.dumps(rec), flush=True)
             if sq == 1 and not ragged:
