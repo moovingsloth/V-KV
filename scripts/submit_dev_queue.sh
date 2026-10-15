@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Dev-subset queue: Video-MME (Qwen2-VL-7B, paper sampling, --tar_ratio 0.5 --query_ratio 0.125) on the videos of
+# EXTRA_ARGS="..." appends qwen_inference_ovu.py args to every run; TAG_SUFFIX is appended to EXP_TAG.
 # --video_list, one eval_ovu_slurm.sbatch job per run with --array=0 (4 x GPU, 4 shards, merged by the job).
 #
 #   bash scripts/submit_dev_queue.sh <run> [<run> ...]     (on the login node; prints "<jobid> <run>" per job)
@@ -86,13 +87,13 @@ echo "commit: $(git log --oneline -1 2>/dev/null || echo unknown)  video list: $
 for run in "$@"; do
     parse_run "$run"
     cmd=(sbatch --parsable --array=0 -J "ipv-dev-$run" --export=ALL scripts/eval_ovu_slurm.sbatch
-         "${args[@]}" "${PAPER[@]}" --video_list "$DEV_LIST")
+         "${args[@]}" "${PAPER[@]}" --video_list "$DEV_LIST" ${EXTRA_ARGS:-})
     vars=(MODEL=Qwen/Qwen2-VL-7B-Instruct DATASET=videomme METHOD=infinipot-v BLOCK_SIZE=$block
-          COMPRESS_FRAMES=$compress MAX_FRAMES=768 OUTPUT_DIR=results/ovu EXP_TAG=dev_$run)
+          COMPRESS_FRAMES=$compress MAX_FRAMES=768 OUTPUT_DIR=results/ovu EXP_TAG=dev_$run${TAG_SUFFIX:-})
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
         echo "${vars[*]} ${PYTHON_BIN:+PYTHON_BIN=$PYTHON_BIN }${cmd[*]}"
         continue
     fi
     jobid=$(env "${vars[@]}" "${cmd[@]}") || die "sbatch failed for $run"
-    echo "${jobid%%;*} $run"
+    echo "${jobid%%;*} $run${TAG_SUFFIX:-}"
 done
