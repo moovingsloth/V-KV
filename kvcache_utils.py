@@ -1,6 +1,8 @@
 import torch
 from typing import Tuple
 
+from quant_kv import profile_begin, profile_end
+
 def process_kv_cache(
     past_key_values,
     model,
@@ -62,6 +64,7 @@ def process_kv_cache(
     
     # Process each layer
     for layer_idx in range(num_layers):
+        region = profile_begin("score")  # --profile_eff only
 
         # Layer-Adaptive Pooling
         if adaptive_pooling:
@@ -214,6 +217,9 @@ def process_kv_cache(
         else:
             raise ValueError(f"Unknown compression method: {method}. Available methods: 'swa', 'uniform', 'tar', 'val_norm', 'tar_val'")
         
+        profile_end(region)
+        region = profile_begin("gather")
+
         # Apply compression using advanced indexing
         batch_indices = torch.zeros_like(all_indices)
         head_indices = torch.arange(num_heads, device=key_states.device).unsqueeze(1).expand(-1, all_indices.size(1))
@@ -232,5 +238,6 @@ def process_kv_cache(
 
         past_key_values.layers[layer_idx].keys = new_k
         past_key_values.layers[layer_idx].values = new_v
+        profile_end(region)
 
     return past_key_values, None
