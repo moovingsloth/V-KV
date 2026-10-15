@@ -22,6 +22,7 @@ from kvcache_utils import process_kv_cache
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
+from provenance import git_info
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -106,6 +107,7 @@ def summarize_results(results, dataset_name, experiment_config):
 def save_results(final_results, dataset_name, output_path):
     """Save results.json (everything), accuracy.json (compatible format) and efficiency.json"""
     os.makedirs(output_path, exist_ok=True)
+    final_results["provenance"] = git_info()
 
     # Save detailed results
     with open(os.path.join(output_path, "results.json"), 'w') as f:
@@ -122,9 +124,9 @@ def save_results(final_results, dataset_name, output_path):
         simple_results = {"acc": stats["overall_accuracy"]}
 
     with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
-        json.dump(simple_results, f, indent=2)
+        json.dump({**simple_results, "provenance": git_info()}, f, indent=2)
     with open(os.path.join(output_path, "efficiency.json"), 'w') as f:
-        json.dump(final_results["efficiency"], f, indent=2)
+        json.dump({**final_results["efficiency"], "provenance": git_info()}, f, indent=2)
 
     return output_path
 
@@ -326,6 +328,16 @@ class OfflineVideoEval:
         if fused_kv_attn and kv_bits == 16:
             raise ValueError("fused_kv_attn reads the INT KV storage; use it with kv_bits 4 / 2")
         self.fused_kv_attn, self.fused_max_q = fused_kv_attn, fused_max_q
+        self.fused_startup_time = None
+        if fused_kv_attn:
+            # Load (JIT-build check + import) the fused CUDA extension here, outside the per-question prefill /
+            # decode timers; the one-time cost is reported separately as fused_startup_s (needs CUDA + nvcc).
+            import fused_kv
+            t0 = time.time()
+            fused_kv.load_extension()
+            torch.cuda.synchronize()
+            self.fused_startup_time = time.time() - t0
+            print(f"fused KV extension loaded in {self.fused_startup_time:.2f} s (not counted in prefill / decode)")
         if adaptive_pooling and kv_bits < 16 and (not van or uniform_select):
             print("Note: adaptive pooling pools the VaN scores; with van off / uniform_select it has no effect")
         self.kept_kv_bits = kept_kv_bits
@@ -1141,7 +1153,8 @@ class OfflineVideoEval:
                 "adaptive_pooling_effective": self.adaptive_pooling and self.van and not self.uniform_select}
                if self.kv_bits < 16 else {}),
             # Only when on, so that the other configs stay as before
-            **({"fused_kv_attn": True, "fused_max_q": self.fused_max_q} if self.fused_kv_attn else {}),
+            **({"fused_kv_attn": True, "fused_max_q": self.fused_max_q, "fused_startup_s": self.fused_startup_time}
+               if self.fused_kv_attn else {}),
         }
 
     def selection_label(self):
@@ -1250,7 +1263,7 @@ class OfflineVideoEval:
                 self._dump_positions(output_path, data_item["video_name"], result)
             results.append(result)
             with open(partial_path, "a") as f:
-                f.write(json.dumps(result) + "\n")
+                f.write(json.dumps({**result, **git_info()}) + "\n")
 
             if idx % 100 == 0:
                 torch.cuda.empty_cache()

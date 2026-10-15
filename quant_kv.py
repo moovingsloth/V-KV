@@ -876,7 +876,9 @@ class QuantizedKVCache:
         tar, van: InfiniPot-V ranking components (ablations). tar=False: no TaR, the whole past budget by VaN;
             van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
         fused_attn: attend over the stored codes with the fused CUDA kernel (fused_kv.py) when a call has at most
-            fused_max_q queries; longer calls (video blocks) keep the tiled dequantize + FlashAttention path
+            fused_max_q queries; longer calls (video blocks) keep the tiled dequantize + FlashAttention path.
+            Requires CUDA and the extension build environment (scripts/fused_env.sh): the extension is loaded at
+            construction (a no-op if the caller already loaded it outside its timers, as qwen_inference_ovu does).
         """
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
         if not (tar or van):

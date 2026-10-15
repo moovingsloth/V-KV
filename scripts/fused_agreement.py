@@ -11,6 +11,11 @@ import argparse
 import glob
 import json
 import os
+import statistics
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from provenance import git_info  # noqa: E402
 
 
 def load(run_dir):
@@ -35,7 +40,8 @@ def main():
     args = ap.parse_args()
     base = os.path.join(args.dir, args.model)
     out, lines = {}, ["| mode | questions | same answer | same response | acc torch | acc fused | same kept tokens / "
-                      "KV bytes | decode s/question torch | fused |", "|---|---|---|---|---|---|---|---|---|"]
+                      "KV bytes | decode s/question mean torch | fused | median torch | fused |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
     for mode in args.modes:
         a, b = load(os.path.join(base, f"{mode}_torch")), load(os.path.join(base, f"{mode}_fused"))
         keys = sorted(set(a) & set(b))
@@ -49,7 +55,7 @@ def main():
         acc_b = sum(b[k]["is_correct"] for k in keys) / len(keys)
         dec_a = sum(a[k]["decode_time"] for k in keys) / len(keys)
         dec_b = sum(b[k]["decode_time"] for k in keys) / len(keys)
-        med = lambda xs: sorted(xs)[len(xs) // 2]
+        med = statistics.median
         dec_med_a, dec_med_b = med([a[k]["decode_time"] for k in keys]), med([b[k]["decode_time"] for k in keys])
         diff = [{"video": k[0], "question_id": k[1], "torch": a[k]["model_response"], "fused": b[k]["model_response"],
                  "ground_truth": a[k]["ground_truth"]} for k in keys if a[k]["model_response"] != b[k]["model_response"]]
@@ -60,9 +66,9 @@ def main():
                          decode_s_per_question_fused=dec_b, decode_s_median_torch=dec_med_a, decode_s_median_fused=dec_med_b, differing=diff)
         lines.append(f"| {mode} | {len(keys)} ({out[mode]['videos']} videos) | {same_ans} ({100 * same_ans / len(keys):.1f}%) "
                      f"| {same_resp} ({100 * same_resp / len(keys):.1f}%) | {100 * acc_a:.1f}% | {100 * acc_b:.1f}% "
-                     f"| {same_kv}/{len(keys)} | {dec_a:.3f} | {dec_b:.3f} |")
+                     f"| {same_kv}/{len(keys)} | {dec_a:.3f} | {dec_b:.3f} | {dec_med_a:.3f} | {dec_med_b:.3f} |")
     with open(os.path.join(args.dir, "agreement.json"), "w") as f:
-        json.dump(out, f, indent=1)
+        json.dump({**out, "provenance": git_info()}, f, indent=1)
     with open(os.path.join(args.dir, "agreement.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))

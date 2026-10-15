@@ -226,7 +226,10 @@ def _time(fn, iters=50, warmup=10):
 def run_micro(args):
     import fused_kv
     from quant_kv import QuantizedKVCache, attention_with_lse, kivi_quantize_keys, quantize_groups
+    t_load = time.time()
     fused_kv.load_extension()
+    torch.cuda.synchronize()
+    startup_s = time.time() - t_load
     H, Hq, D, T, sys_len = 4, 28, 128, 120, 15
     dtype = torch.bfloat16
     scale = 1 / math.sqrt(D)
@@ -289,7 +292,7 @@ def run_micro(args):
                 row["kivi_gemv_ms"] = _time(kivi_two_gemv)
             rows.append(row)
             print(json.dumps(row), flush=True)
-    return {"micro": rows, "gpu": gpu_info(), "dtype": str(dtype)}
+    return {"micro": rows, "gpu": gpu_info(), "dtype": str(dtype), "fused_startup_s": startup_s}
 
 
 def main():
@@ -311,6 +314,10 @@ def main():
         if args.setting is None:
             ap.error("--setting or --micro")
         res, name = run_e2e(args), args.setting
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from provenance import git_info
+    if isinstance(res, dict):
+        res["provenance"] = git_info()
     path = os.path.join(args.out, f"{name}.json")
     with open(path, "w") as f:
         json.dump(res, f, indent=1)
