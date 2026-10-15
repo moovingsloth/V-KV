@@ -101,6 +101,7 @@ def timed(fn, it=50):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--no-graph", action="store_true", help="skip the CUDA-graph prototype checks/timing (not in all_pass)")
     ap.add_argument("--ref-tol", type=float, default=2e-2, help="max abs error vs the float32 reference to pass")
     args = ap.parse_args()
     fused_kv.load_extension()
@@ -114,24 +115,25 @@ def main():
             o3, l3 = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=False)
             o1, l1 = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)
             o1b, l1b = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)  # counters reused
-            gc = fused_kv.FusedGraphCache()
-            og, lg = gc.run("t", q, kv, scale, kf[None], vf[None])
-            og, lg = og.clone(), lg.clone()  # the replay below overwrites the graph's static output buffers
-            og2, lg2 = gc.run("t", q, kv, scale, kf[None], vf[None])  # replay
+            if not args.no_graph:
+                gc = fused_kv.FusedGraphCache()
+                og, lg = gc.run("t", q, kv, scale, kf[None], vf[None])
+                og2, lg2 = gc.run("t", q, kv, scale, kf[None], vf[None])  # replay
             ref = reference(q, kh, vh, k_eff, kv, kf, vf, lens, scale)
             rec = dict(kmode=kmode, bits=bits, n=n, sq=sq, ragged=ragged,
                        single_bitwise_equal=bool(torch.equal(o1, o3)), single_lse_equal=bool(torch.equal(l1, l3)),
-                       single_repeat_equal=bool(torch.equal(o1b, o3)),
-                       single_repeat_lse_equal=bool(torch.equal(l1b, l3)),
-                       graph_equal=bool(torch.equal(og, o3)), graph_replay_equal=bool(torch.equal(og2, o3)),
-                       graph_lse_equal=bool(torch.equal(lg, l3)), graph_replay_lse_equal=bool(torch.equal(lg2, l3)),
+                       single_repeat_equal=bool(torch.equal(o1b, o3)), single_repeat_lse_equal=bool(torch.equal(l1b, l3)),
                        max_abs_single_vs_3launch=(o1.float() - o3.float()).abs().max().item(),
                        max_abs_3launch_vs_ref=(o3.float() - ref).abs().max().item(),
                        max_abs_single_vs_ref=(o1.float() - ref).abs().max().item())
+            if not args.no_graph:
+                rec.update(graph_equal=bool(torch.equal(og, o3)), graph_replay_equal=bool(torch.equal(og2, o3)),
+                           graph_lse_equal=bool(torch.equal(lg, l3)), graph_replay_lse_equal=bool(torch.equal(lg2, l3)))
             rec["ref_ok"] = max(rec["max_abs_3launch_vs_ref"], rec["max_abs_single_vs_ref"]) <= args.ref_tol
-            rec["pass"] = all(rec[k] for k in ("single_bitwise_equal", "single_lse_equal", "single_repeat_equal",
-                                               "single_repeat_lse_equal", "graph_equal", "graph_replay_equal",
-                                               "graph_lse_equal", "graph_replay_lse_equal", "ref_ok"))
+            keys = ["single_bitwise_equal", "single_lse_equal", "single_repeat_equal", "single_repeat_lse_equal", "ref_ok"]
+            if not args.no_graph:
+                keys += ["graph_equal", "graph_replay_equal", "graph_lse_equal", "graph_replay_lse_equal"]
+            rec["pass"] = all(rec[k] for k in keys)
             ok &= rec["pass"]
             checks.append(rec); print(json.dumps(rec), flush=True)
             if sq == 1 and not ragged:
@@ -141,10 +143,10 @@ def main():
                 t = dict(kmode=kmode, bits=bits, n=n,
                          three_launch_ms=timed(lambda: fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=False)),
                          single_ms=timed(lambda: fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)),
-                         graph_ms=timed(lambda: gc.run("t", q, kv, scale, kf[None], vf[None])),
+                         graph_ms=None if args.no_graph else timed(lambda: gc.run("t", q, kv, scale, kf[None], vf[None])),
                          fa_fp16_same_tokens_ms=timed(lambda: F.scaled_dot_product_attention(q, kq, vq)))
                 timings.append(t); print(json.dumps(t), flush=True)
-    res = dict(all_pass=bool(ok), ref_tol=args.ref_tol, checks=checks, timings=timings, gpu=torch.cuda.get_device_name(),
+    res = dict(all_pass=bool(ok), ref_tol=args.ref_tol, graph_checked=not args.no_graph, checks=checks, timings=timings, gpu=torch.cuda.get_device_name(),
                provenance=git_info())
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:

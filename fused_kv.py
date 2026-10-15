@@ -191,8 +191,7 @@ class FusedGraphCache:
     Only pays off where shapes repeat (e.g. the microbenchmark, or a decode loop with a fixed-size FP16 window);
     in the eval loop the FP16 part grows by one token per step, so every step is a new shape.
     The key covers every captured argument (KV tensor pointers / shapes / strides / dtypes, q / FP16 shapes and
-    dtypes, scale, bits, kmode, sys_len, group_shift, chunk) and the current CUDA stream, so different streams never
-    share an entry's static buffers or counters. Each entry owns its counters buffer (allocated before
+    dtypes, scale, bits, kmode, sys_len, group_shift, chunk). Each entry owns its counters buffer (allocated before
     capture, re-zeroed by the kernel on every replay) and holds the KV tensors, so their memory is never reused while
     the graph exists. Replays and eager calls on other streams never share counters with it.
     """
@@ -205,7 +204,7 @@ class FusedGraphCache:
             chunk = _default_chunk(q, kv, k_fp)
         kv_tensors = (kv.k_codes, kv.k_scale, kv.k_zero, kv.v_codes, kv.v_scale, kv.v_zero, kv.lens, kv.pos, kv.lut,
                       kv.key_map, kv.rot_v_t)
-        shape_key = (key, tuple(q.shape), q.dtype, q.device, torch.cuda.current_stream(q.device).cuda_stream,
+        shape_key = (key, tuple(q.shape), q.dtype, q.device,
                      None if k_fp is None else (tuple(k_fp.shape), k_fp.dtype),
                      None if v_fp is None else (tuple(v_fp.shape), v_fp.dtype),
                      tuple(_sig(t) for t in kv_tensors), float(scale), kv.bits, kv.kmode, kv.sys_len, kv.group_shift,

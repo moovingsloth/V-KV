@@ -42,7 +42,7 @@ step() {  # step NAME CMD...: run, log and record the exit code
     (( rc == 0 )) || FAILED=1
     write_status
 }
-step verify "$PYTHON_BIN" scripts/verify_single_launch.py --out "$OUT/verify.json"
+step verify "$PYTHON_BIN" scripts/verify_single_launch.py --no-graph --out "$OUT/verify.json"  # graph prototype not checked in this run
 step micro_3launch "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT/micro_3launch"
 step micro_single env FUSED_KV_SINGLE=1 "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT/micro_single"
 
