@@ -64,6 +64,20 @@ for _fused in (True, False):
     SETTINGS[f"int2_oscar_6k_{_tag}"] = _int(2, "oscar", 17, 11, _fused)
 
 
+# Accuracy-table setup (scripts/submit_dev_queue.sh): InfiniPot-V eviction (TaR + VaN + pooling) on the INT KV
+# cache, FP16-equivalent budgets 3k = block 23 / compress 17 and 6k = 46 / 34, recent FP16 frames at the default
+# int(query_ratio x block). These are the main efficiency settings; the ones above are the kernel-only appendix.
+ACC_BUDGETS = {"3k": (23, 17), "6k": (46, 34)}
+for _b, (_blk, _cmp) in ACC_BUDGETS.items():
+    SETTINGS[f"acc_fp16_{_b}"] = dict(kv_bits=16, block_size=_blk, compress_frame_num=_cmp, query_ratio=0.125)
+    for _fused in (True, False):
+        _tag = "fused" if _fused else "torch"
+        for _name, _bits, _q in (("int4_kivi", 4, "kivi"), ("int2_oscar", 2, "oscar")):
+            _kw = _int(_bits, _q, _blk, _cmp, _fused)
+            _kw.pop("recent_fp16_frames")
+            SETTINGS[f"acc_{_name}_{_b}_{_tag}"] = _kw
+
+
 def gpu_info():
     p = torch.cuda.get_device_properties(0)
     try:
@@ -76,13 +90,17 @@ def gpu_info():
             "nvidia_smi": smi, "host": platform.node(), "torch": torch.__version__, "cuda": torch.version.cuda}
 
 
-def pick_videos(n, duration):
-    """First question of the first n Video-MME videos of the given duration with a dumped input"""
+def pick_videos(n, duration, video_list=None):
+    """First question of the first n Video-MME videos of the given duration (any duration with video_list, restricted
+    to the listed videos)"""
     from dataset_utils import EvalDataset
     data = EvalDataset(data_path=DATA, dataset="videomme").data
+    if video_list:
+        from qwen_inference_ovu import filter_by_video_list, read_video_list
+        data, _ = filter_by_video_list(data, read_video_list(video_list))
     seen, out = set(), []
     for item in data:
-        if item["duration"] != duration or item["video"] in seen:
+        if (not video_list and item["duration"] != duration) or item["video"] in seen:
             continue
         seen.add(item["video"])
         out.append(item)
@@ -137,7 +155,7 @@ def run_e2e(args):
         fused_kv.load_extension()
 
     records = []
-    for item in pick_videos(args.videos, args.duration):
+    for item in pick_videos(args.videos, args.duration, args.video_list):
         rec = {"video": os.path.basename(item["video"]), "duration": item["duration"]}
         timings.clear()
         gc.collect()
@@ -281,6 +299,7 @@ def main():
     ap.add_argument("--model_path", default=MODEL)
     ap.add_argument("--videos", type=int, default=3)
     ap.add_argument("--duration", default="long", choices=["short", "medium", "long"])
+    ap.add_argument("--video_list", default=None, help="Only these Video-MME videos (e.g. the dev subset list)")
     ap.add_argument("--gen_tokens", type=int, default=96)
     ap.add_argument("--warmup", type=int, default=16)
     ap.add_argument("--out", required=True, help="Output directory (one JSON per setting)")

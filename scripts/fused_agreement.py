@@ -30,11 +30,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
     ap.add_argument("--model", default="Qwen2-VL-7B-Instruct")
+    ap.add_argument("--modes", nargs="+", default=["int4_kivi", "int2_oscar"],
+                    help="Run-name prefixes; <mode>_torch and <mode>_fused are compared")
     args = ap.parse_args()
     base = os.path.join(args.dir, args.model)
     out, lines = {}, ["| mode | questions | same answer | same response | acc torch | acc fused | same kept tokens / "
                       "KV bytes | decode s/question torch | fused |", "|---|---|---|---|---|---|---|---|---|"]
-    for mode in ("int4_kivi", "int2_oscar"):
+    for mode in args.modes:
         a, b = load(os.path.join(base, f"{mode}_torch")), load(os.path.join(base, f"{mode}_fused"))
         keys = sorted(set(a) & set(b))
         if not keys:

@@ -24,7 +24,11 @@ OUT=results/efficiency/fused
 mkdir -p "$OUT/e2e" "$OUT/logs"
 SETTINGS=("$@")
 if ((${#SETTINGS[@]} == 0)); then
-    SETTINGS=(fp16_6k int4_kivi_6k_fused int4_kivi_6k_torch int4_kivi_eqbudget_fused int4_kivi_eqbudget_torch
+    # Main: accuracy-table setup (InfiniPot-V eviction on INT4 KIVI / INT2 OSCAR, 3k and 6k) on dev-subset videos
+    SETTINGS=(acc_fp16_6k acc_int4_kivi_6k_fused acc_int4_kivi_6k_torch acc_int2_oscar_6k_fused acc_int2_oscar_6k_torch
+              acc_fp16_3k acc_int4_kivi_3k_fused acc_int4_kivi_3k_torch acc_int2_oscar_3k_fused acc_int2_oscar_3k_torch)
+    # Appendix (kernel-only comparison): KIVI_ONLY=1 runs the earlier uniform INT4 / INT2 settings instead
+    [[ "${KIVI_ONLY:-0}" == 1 ]] && SETTINGS=(fp16_6k int4_kivi_6k_fused int4_kivi_6k_torch int4_kivi_eqbudget_fused int4_kivi_eqbudget_torch
               int2_oscar_eqbudget_fused int2_oscar_eqbudget_torch int2_oscar_6k_fused int2_oscar_6k_torch fp16_17k)
     "$PYTHON_BIN" -m unittest tests.test_fused_kernel -v 2>&1 | tee "$OUT/logs/test_fused_kernel.log"
     "$PYTHON_BIN" scripts/bench_fused_decode.py --micro --out "$OUT" 2>&1 | tee "$OUT/logs/micro.log"
@@ -32,7 +36,8 @@ fi
 for s in "${SETTINGS[@]}"; do
     echo "=== $s ==="
     # A failing setting (e.g. a crash other than CUDA OOM, which is recorded) must not stop the others
-    "$PYTHON_BIN" scripts/bench_fused_decode.py --setting "$s" --out "$OUT/e2e" 2>&1 | tee "$OUT/logs/$s.log" || \
+    "$PYTHON_BIN" scripts/bench_fused_decode.py --setting "$s" --out "$OUT/e2e" \
+        ${BENCH_VIDEO_LIST:+--video_list "$BENCH_VIDEO_LIST" --videos "${BENCH_VIDEOS:-6}"} 2>&1 | tee "$OUT/logs/$s.log" || \
         echo "setting $s failed" | tee -a "$OUT/logs/failed.txt"
 done
 "$PYTHON_BIN" scripts/summarize_fused_bench.py --dir "$OUT"
