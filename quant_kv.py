@@ -927,6 +927,11 @@ class QuantizedKVCache:
         if fused_attn and head_dim != 128:
             raise ValueError(f"the fused KV kernel supports head_dim 128, got {head_dim}")
         self.fused_attn, self.fused_max_q = fused_attn, fused_max_q
+        if fused_attn:
+            # Load (JIT-build check + import) the CUDA extension now, not inside the first timed attend() call:
+            # in job 113644 the lazy load added ~6.3 s to the first int2_oscar question's decode_time.
+            import fused_kv
+            fused_kv.load_extension()
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
