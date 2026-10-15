@@ -101,6 +101,7 @@ def timed(fn, it=50):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--ref-tol", type=float, default=2e-2, help="max abs error vs the float32 reference to pass")
     args = ap.parse_args()
     fused_kv.load_extension()
     g = torch.Generator(device="cuda").manual_seed(0)
@@ -114,17 +115,22 @@ def main():
             o1, l1 = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)
             o1b, _ = fused_kv.fused_attention(q, kv, scale, kf[None], vf[None], single=True)  # counters reused
             gc = fused_kv.FusedGraphCache()
-            og, _ = gc.run("t", q, kv, scale, kf[None], vf[None])
-            og2, _ = gc.run("t", q, kv, scale, kf[None], vf[None])  # replay
+            og, lg = gc.run("t", q, kv, scale, kf[None], vf[None])
+            og2, lg2 = gc.run("t", q, kv, scale, kf[None], vf[None])  # replay
             ref = reference(q, kh, vh, k_eff, kv, kf, vf, lens, scale)
             rec = dict(kmode=kmode, bits=bits, n=n, sq=sq, ragged=ragged,
                        single_bitwise_equal=bool(torch.equal(o1, o3)), single_lse_equal=bool(torch.equal(l1, l3)),
                        single_repeat_equal=bool(torch.equal(o1b, o3)),
                        graph_equal=bool(torch.equal(og, o3)), graph_replay_equal=bool(torch.equal(og2, o3)),
+                       graph_lse_equal=bool(torch.equal(lg, l3)), graph_replay_lse_equal=bool(torch.equal(lg2, l3)),
                        max_abs_single_vs_3launch=(o1.float() - o3.float()).abs().max().item(),
                        max_abs_3launch_vs_ref=(o3.float() - ref).abs().max().item(),
                        max_abs_single_vs_ref=(o1.float() - ref).abs().max().item())
-            ok &= rec["single_bitwise_equal"] and rec["single_repeat_equal"] and rec["graph_replay_equal"]
+            rec["ref_ok"] = max(rec["max_abs_3launch_vs_ref"], rec["max_abs_single_vs_ref"]) <= args.ref_tol
+            rec["pass"] = all(rec[k] for k in ("single_bitwise_equal", "single_lse_equal", "single_repeat_equal",
+                                               "graph_equal", "graph_replay_equal", "graph_lse_equal",
+                                               "graph_replay_lse_equal", "ref_ok"))
+            ok &= rec["pass"]
             checks.append(rec); print(json.dumps(rec), flush=True)
             if sq == 1 and not ragged:
                 kfa = torch.cat([kh.half(), kf], 1)  # FP16 same tokens (values irrelevant for timing)
@@ -136,12 +142,12 @@ def main():
                          graph_ms=timed(lambda: gc.run("t", q, kv, scale, kf[None], vf[None])),
                          fa_fp16_same_tokens_ms=timed(lambda: F.scaled_dot_product_attention(q, kq, vq)))
                 timings.append(t); print(json.dumps(t), flush=True)
-    res = dict(all_bitwise_equal=bool(ok), checks=checks, timings=timings, gpu=torch.cuda.get_device_name(),
+    res = dict(all_pass=bool(ok), ref_tol=args.ref_tol, checks=checks, timings=timings, gpu=torch.cuda.get_device_name(),
                provenance=git_info())
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
         json.dump(res, f, indent=1)
-    print("ALL_BITWISE_EQUAL" if ok else "MISMATCH", args.out)
+    print("ALL_PASS" if ok else "MISMATCH", args.out)
     sys.exit(0 if ok else 1)
 
 
