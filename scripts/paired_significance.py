@@ -1,14 +1,18 @@
 """
-Paired significance of Video-MME accuracy differences between runs (same 2700 questions)
+Paired significance of Video-MME accuracy differences between runs (same 2700 questions, 900 videos x 3)
 
-    python3 scripts/paired_significance.py [--root ROOT] [--no-numpy]
+    python3 scripts/paired_significance.py [--root ROOT]
 
-Reads every run's shards/shard_*_of_*/partial.jsonl, deduplicates by question_id, or (video_name, question) for runs
-without it (last occurrence wins), checks
-n = 2700 and that accuracy matches the run's accuracy.json, then for each pair X vs Y (diff = X - Y), overall and per
-short / medium / long: accuracies, b (only X correct), c (only Y correct), exact two-sided McNemar p, and a 95% paired
-bootstrap CI of the difference (questions resampled jointly within the split, 10000 resamples, seed 0).
-Writes <root>/results/significance/paired_significance.{md,csv}. Standard library only; numpy is used if importable.
+Reads every run's shards/shard_*_of_*/partial.jsonl and deduplicates by question_id, or (video_name, question) for runs
+without it. Occurrences are ordered by (partial.jsonl mtime, line number) and the latest wins: a rerun shard rewrites or
+appends to its partial.jsonl after the original, so its file is newer and its rows come later. Duplicates whose
+predicted_answer differs are counted as conflicts. Checks n = 2700, 3 questions per video, and that the integer correct
+count equals round(fraction * n) from the run's accuracy.json (average_acc, short, medium, long), where fraction * n must
+itself be an integer. Then for each pair X vs Y (diff = X - Y), overall and per short / medium / long: accuracies,
+b (only X correct), c (only Y correct), exact two-sided McNemar p, its Holm-adjusted p (one family of the 7 pairs per
+split), and a 95% video-clustered paired bootstrap CI of the difference (videos resampled with replacement with all
+their questions, 10000 resamples, random.Random(0) per row).
+Writes <root>/results/significance/paired_significance.{md,csv}. Standard library only.
 """
 
 import argparse
@@ -21,7 +25,7 @@ import random
 import re
 
 N_QUESTIONS = 2700
-ACC_TOL_PP = 0.05
+Q_PER_VIDEO = 3
 N_BOOT = 10000
 SEED = 0
 SPLITS = ("overall", "short", "medium", "long")
@@ -65,37 +69,62 @@ def job_ids(run_dir):
     return ", ".join(f"{j} (shard {','.join(sorted(s))})" for j, s in sorted(jobs.items())) or "?"
 
 
+def check_count(name, split, n_correct, n, fraction):
+    """accuracy.json stores correct / n as a float; it must correspond to exactly n_correct"""
+    scaled = fraction * n
+    logged = round(scaled)
+    if abs(scaled - logged) > 1e-6:
+        raise ValueError(f"{name}: {split} accuracy.json {fraction!r} * n={n} = {scaled!r} is not an integer count")
+    if logged != n_correct:
+        raise ValueError(f"{name}: {split} correct = {n_correct}/{n}, accuracy.json implies {logged}/{n}")
+
+
 def load_run(name, run_dir):
-    paths = sorted(glob.glob(os.path.join(run_dir, "shards", "shard_*_of_*", "partial.jsonl")))
-    assert paths, f"{name}: no partial.jsonl under {run_dir}"
-    rows, n_lines = {}, 0
+    # Oldest file first, so rows from a rerun shard (newer partial.jsonl) come later and win
+    paths = sorted(glob.glob(os.path.join(run_dir, "shards", "shard_*_of_*", "partial.jsonl")),
+                   key=lambda p: (os.path.getmtime(p), p))
+    if not paths:
+        raise FileNotFoundError(f"{name}: no partial.jsonl under {run_dir}")
+    rows, answers, n_lines = {}, {}, 0
     for path in paths:
         with open(path) as f:
             for line in f:
                 if line.strip():
                     r = json.loads(line)
                     # cmp_* runs predate the question_id field; (video_name, question) is unique on Video-MME
-                    rows[r.get("question_id") or (r["video_name"], r["question"])] = r  # last occurrence wins
+                    q = r.get("question_id") or (r["video_name"], r["question"])
+                    rows[q] = r  # latest (file mtime, line) wins
+                    answers.setdefault(q, set()).add(r["predicted_answer"])
                     n_lines += 1
-    assert len(rows) == N_QUESTIONS, f"{name}: {len(rows)} unique questions, expected {N_QUESTIONS}"
+    if len(rows) != N_QUESTIONS:
+        raise ValueError(f"{name}: {len(rows)} unique questions, expected {N_QUESTIONS}")
+    conflicts = sum(len(a) > 1 for a in answers.values())
     # Same rule as qwen_inference_ovu.py: is_correct = pred_answer == ground_truth (no normalization)
     correct = {q: r["predicted_answer"] == r["ground_truth"] for q, r in rows.items()}
-    assert all(correct[q] == bool(r["is_correct"]) for q, r in rows.items()), f"{name}: is_correct disagrees"
+    if any(correct[q] != bool(r["is_correct"]) for q, r in rows.items()):
+        raise ValueError(f"{name}: is_correct disagrees with predicted_answer == ground_truth")
     duration = {q: r["duration"] for q, r in rows.items()}
-    assert set(duration.values()) == set(SPLITS[1:]), f"{name}: durations {set(duration.values())}"
+    if set(duration.values()) != set(SPLITS[1:]):
+        raise ValueError(f"{name}: durations {set(duration.values())}")
+    video = {q: r.get("videoID") or r["video_name"] for q, r in rows.items()}
+    per_video = {}
+    for q, v in video.items():
+        per_video.setdefault(v, []).append(q)
+    for v, qs in per_video.items():
+        if len(qs) != Q_PER_VIDEO or len({duration[q] for q in qs}) != 1:
+            raise ValueError(f"{name}: video {v} has {len(qs)} questions, durations {({duration[q] for q in qs})}")
 
     with open(os.path.join(run_dir, "accuracy.json")) as f:
         ref = json.load(f)  # fractions in [0, 1]: average_acc, short, medium, long
-    acc = {"overall": 100 * sum(correct.values()) / len(correct)}
-    for d in SPLITS[1:]:
-        qs = [q for q in correct if duration[q] == d]
-        acc[d] = 100 * sum(correct[q] for q in qs) / len(qs)
+    acc = {}
     for split, key in zip(SPLITS, ("average_acc",) + SPLITS[1:]):
-        assert abs(acc[split] - 100 * ref[key]) <= ACC_TOL_PP, \
-            f"{name}: {split} acc {acc[split]:.3f} vs accuracy.json {100 * ref[key]:.3f}"
+        qs = [q for q in correct if split == "overall" or duration[q] == split]
+        k = sum(correct[q] for q in qs)
+        check_count(name, split, k, len(qs), ref[key])
+        acc[split] = 100 * k / len(qs)
     return {"name": name, "dir": run_dir, "jobs": job_ids(run_dir), "shard_files": len(paths),
-            "lines": n_lines, "dups": n_lines - len(rows), "correct": correct, "duration": duration,
-            "acc": acc, "ref_acc": 100 * ref["average_acc"]}
+            "lines": n_lines, "dups": n_lines - len(rows), "conflicts": conflicts, "correct": correct,
+            "duration": duration, "video": video, "acc": acc, "ref_acc": 100 * ref["average_acc"]}
 
 
 def mcnemar_p(b, c):
@@ -106,6 +135,16 @@ def mcnemar_p(b, c):
     return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n)
 
 
+def holm(ps):
+    """Holm step-down adjusted p-values, in input order"""
+    m = len(ps)
+    adj, running = [0.0] * m, 0.0
+    for rank, i in enumerate(sorted(range(m), key=lambda i: ps[i])):
+        running = max(running, min(1.0, (m - rank) * ps[i]))
+        adj[i] = running
+    return adj
+
+
 def percentile(sorted_values, q):
     """Linear interpolation, same as numpy.percentile's default"""
     pos = q / 100 * (len(sorted_values) - 1)
@@ -114,25 +153,24 @@ def percentile(sorted_values, q):
     return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (pos - lo)
 
 
-def bootstrap_ci(d, np=None):
-    """95% percentile CI (pp) of mean(d) over N_BOOT resamples of the questions, d_i = correct_X - correct_Y"""
-    n = len(d)
-    if np is not None:
-        rng = np.random.default_rng(SEED)
-        darr = np.asarray(d, dtype=np.int64)
-        means = np.concatenate([darr[rng.integers(0, n, size=(1000, n))].mean(axis=1)
-                                for _ in range(N_BOOT // 1000)])
-        lo, hi = np.percentile(means, [2.5, 97.5])
-        return 100 * float(lo), 100 * float(hi)
+def cluster_bootstrap_ci(clusters):
+    """95% percentile CI (pp) of sum(d) / n over N_BOOT resamples of videos with replacement.
+    clusters: per video (sum of d_i, number of questions), d_i = correct_X - correct_Y."""
     rng = random.Random(SEED)
-    population = range(n)
-    means = sorted(sum(map(d.__getitem__, rng.choices(population, k=n))) / n for _ in range(N_BOOT))
+    k = len(clusters)
+    means = []
+    for _ in range(N_BOOT):
+        sample = rng.choices(clusters, k=k)
+        means.append(sum(s for s, _ in sample) / sum(n for _, n in sample))
+    means.sort()
     return 100 * percentile(means, 2.5), 100 * percentile(means, 97.5)
 
 
-def compare(x, y, np=None):
-    assert x["correct"].keys() == y["correct"].keys(), f"{x['name']} / {y['name']}: different question sets"
-    assert x["duration"] == y["duration"], f"{x['name']} / {y['name']}: durations disagree"
+def compare(x, y):
+    if x["correct"].keys() != y["correct"].keys():
+        raise ValueError(f"{x['name']} / {y['name']}: different question sets")
+    if x["duration"] != y["duration"] or x["video"] != y["video"]:
+        raise ValueError(f"{x['name']} / {y['name']}: durations or videos disagree")
     rows = []
     for split in SPLITS:
         qs = sorted(q for q in x["correct"] if split == "overall" or x["duration"][q] == split)
@@ -141,11 +179,17 @@ def compare(x, y, np=None):
         n = len(qs)
         b = sum(a and not o for a, o in zip(cx, cy))
         c = sum(o and not a for a, o in zip(cx, cy))
-        lo, hi = bootstrap_ci([int(a) - int(o) for a, o in zip(cx, cy)], np)
-        rows.append({"x": x["name"], "y": y["name"], "x_jobs": x["jobs"], "y_jobs": y["jobs"], "split": split,
-                     "n": n, "acc_x": 100 * sum(cx) / n, "acc_y": 100 * sum(cy) / n,
+        per_video = {}
+        for q, a, o in zip(qs, cx, cy):
+            s, m = per_video.get(x["video"][q], (0, 0))
+            per_video[x["video"][q]] = (s + int(a) - int(o), m + 1)
+        lo, hi = cluster_bootstrap_ci([per_video[v] for v in sorted(per_video)])
+        rows.append({"x": x["name"], "y": y["name"], "x_jobs": x["jobs"], "y_jobs": y["jobs"],
+                     "x_dups": x["dups"], "x_conflicts": x["conflicts"],
+                     "y_dups": y["dups"], "y_conflicts": y["conflicts"], "split": split,
+                     "n": n, "n_videos": len(per_video), "acc_x": 100 * sum(cx) / n, "acc_y": 100 * sum(cy) / n,
                      "diff_pp": 100 * (b - c) / n, "b": b, "c": c, "mcnemar_p": mcnemar_p(b, c),
-                     "ci_lo_pp": lo, "ci_hi_pp": hi})
+                     "holm_p": None, "ci_lo_pp": lo, "ci_hi_pp": hi})
     return rows
 
 
@@ -156,19 +200,14 @@ def fmt_p(p):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default="/data/dlehddnjs245/projects/InfiniPot-V")
-    parser.add_argument("--no-numpy", action="store_true", help="use the standard-library bootstrap")
     args = parser.parse_args()
 
-    np = None
-    if not args.no_numpy:
-        try:
-            import numpy as np
-        except ImportError:
-            pass
-    backend = f"numpy {np.__version__} default_rng" if np is not None else "stdlib random.Random"
-
     runs = {name: load_run(name, os.path.join(args.root, rel)) for name, rel in RUNS.items()}
-    results = [r for x, y in PAIRS for r in compare(runs[x], runs[y], np)]
+    results = [r for x, y in PAIRS for r in compare(runs[x], runs[y])]
+    for split in SPLITS:  # one Holm family per split: the McNemar p-values of all pairs
+        family = [r for r in results if r["split"] == split]
+        for r, p in zip(family, holm([r["mcnemar_p"] for r in family])):
+            r["holm_p"] = p
 
     out_dir = os.path.join(args.root, "results", "significance")
     os.makedirs(out_dir, exist_ok=True)
@@ -176,36 +215,46 @@ def main():
         writer = csv.DictWriter(f, fieldnames=list(results[0]))
         writer.writeheader()
         for r in results:
-            writer.writerow({k: f"{v:.4f}" if isinstance(v, float) and k != "mcnemar_p" else
-                             f"{v:.6g}" if k == "mcnemar_p" else v for k, v in r.items()})
+            writer.writerow({k: f"{v:.6g}" if k in ("mcnemar_p", "holm_p") else
+                             f"{v:.4f}" if isinstance(v, float) else v for k, v in r.items()})
 
     lines = [
         "# Paired significance, Video-MME (Qwen2-VL-7B-Instruct)",
         "",
-        f"diff = X − Y in pp. b = only X correct, c = only Y correct. p: exact two-sided McNemar "
-        f"(binomial on b vs c). 95% CI: paired bootstrap, {N_BOOT} resamples of questions within the split, "
-        f"seed {SEED} ({backend}). Correct = `predicted_answer == ground_truth` (as in accuracy.json). "
-        f"Questions are keyed by `question_id`, or by `(video_name, question)` in cmp_* runs that lack it; "
-        f"duplicates keep the last occurrence.",
+        f"diff = X − Y in pp. b = only X correct, c = only Y correct. Correct = `predicted_answer == ground_truth` "
+        f"(as in accuracy.json).",
+        "",
+        f"- McNemar p: exact two-sided McNemar test (binomial on b vs c), raw.",
+        f"- Holm p: Holm step-down correction of the McNemar p-values over the {len(PAIRS)} pairs, applied "
+        f"separately to each split (overall, short, medium, long are four families of {len(PAIRS)} tests).",
+        f"- 95% CI: video-clustered paired bootstrap percentile interval. Each resample draws the split's videos "
+        f"with replacement (taken from `video_name`) and keeps all {Q_PER_VIDEO} questions of each drawn video; "
+        f"{N_BOOT} resamples, Python `random.Random({SEED})` seeded per row.",
+        f"- Questions are keyed by `question_id`, or by `(video_name, question)` in cmp_* runs that lack it. Duplicate "
+        f"keys keep the occurrence from the newest partial.jsonl (file mtime; a rerun shard writes after the "
+        f"original), and the later line within one file. dup rows = rows dropped; conflicts = duplicated questions "
+        f"whose `predicted_answer` differs between occurrences.",
+        f"- Each run's integer correct count (overall and per split) equals `round(fraction × n)` from its "
+        f"accuracy.json exactly, and `fraction × n` is an integer to within 1e-6.",
         "",
         "## Runs",
         "",
-        "| Run | Slurm jobs | shard files | rows | dup rows | n | Acc (%) | accuracy.json (%) |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Run | Slurm jobs | shard files | rows | dup rows | conflicts | n | Acc (%) | accuracy.json (%) |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in runs.values():
         lines.append(f"| {r['name']} | {r['jobs']} | {r['shard_files']} | {r['lines']} | {r['dups']} | "
-                     f"{len(r['correct'])} | {r['acc']['overall']:.2f} | {r['ref_acc']:.2f} |")
+                     f"{r['conflicts']} | {len(r['correct'])} | {r['acc']['overall']:.2f} | {r['ref_acc']:.2f} |")
     lines += ["", f"Run directories are under `{args.root}`: abl_* = `{ABL}*`, cmp_* = `{CMP}cmp_*`.", ""]
     for x, y in PAIRS:
         lines += [f"## {x} vs {y}", "",
-                  "| Split | n | Acc X | Acc Y | diff (pp) | 95% CI (pp) | b | c | McNemar p |",
-                  "|---|---|---|---|---|---|---|---|---|"]
+                  "| Split | n | videos | Acc X | Acc Y | diff (pp) | 95% CI (pp) | b | c | McNemar p | Holm p |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in results:
             if r["x"] == x and r["y"] == y:
-                lines.append(f"| {r['split']} | {r['n']} | {r['acc_x']:.2f} | {r['acc_y']:.2f} | "
+                lines.append(f"| {r['split']} | {r['n']} | {r['n_videos']} | {r['acc_x']:.2f} | {r['acc_y']:.2f} | "
                              f"{r['diff_pp']:+.2f} | [{r['ci_lo_pp']:+.2f}, {r['ci_hi_pp']:+.2f}] | "
-                             f"{r['b']} | {r['c']} | {fmt_p(r['mcnemar_p'])} |")
+                             f"{r['b']} | {r['c']} | {fmt_p(r['mcnemar_p'])} | {fmt_p(r['holm_p'])} |")
         lines.append("")
     md = "\n".join(lines)
     with open(os.path.join(out_dir, "paired_significance.md"), "w") as f:
