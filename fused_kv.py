@@ -116,13 +116,22 @@ def kivi_token_pack(codes: torch.Tensor, bits: int) -> torch.Tensor:
     return out
 
 
+def _default_chunk(q: torch.Tensor, kv: FusedKV, k_fp: Optional[torch.Tensor]) -> int:
+    """fused_attention's split size for q [1, Hq, Sq, D] and the FP16 part k_fp [1, H, Lf, D] (or None)"""
+    H = kv.k_codes.shape[0]
+    return _pick_chunk(kv.n_max + (0 if k_fp is None else k_fp.shape[2]), H, q.shape[1] // H * q.shape[2])
+
+
 def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, k_fp: Optional[torch.Tensor] = None,
-                    v_fp: Optional[torch.Tensor] = None, chunk: Optional[int] = None, single: Optional[bool] = None):
+                    v_fp: Optional[torch.Tensor] = None, chunk: Optional[int] = None, single: Optional[bool] = None,
+                    counters: Optional[torch.Tensor] = None):
     """
     Attention of q [1, Hq, Sq, D] (model dtype) over the quantized tokens (no mask: every stored token precedes the
     queries) and the FP16 part k_fp / v_fp [1, H, Lf, D] if given (causal, bottom-right aligned like FlashAttention:
     query s sees FP16 tokens j <= Lf - Sq + s), in one kernel launch plus the merge.
     Returns out [1, Sq, Hq, D] in q's dtype and lse [Hq, Sq] fp32 (natural log, of everything attended).
+    counters (single launch only): zeroed int32 buffer of >= H * ceil(group * Sq / 8), owned by the caller (required
+    under CUDA-graph capture); default: one buffer per (device, current stream).
     """
     ext = load_extension()
     _, Hq, Sq, D = q.shape
@@ -138,9 +147,12 @@ def fused_attention(q: torch.Tensor, kv: FusedKV, scale: float, k_fp: Optional[t
     if chunk is None:
         chunk = _pick_chunk(kv.n_max + (k_fp.shape[1] if k_fp.dim() == 3 else 0), H, R)
     if single if single is not None else SINGLE_LAUNCH:
+        if counters is None:
+            assert not torch.cuda.is_current_stream_capturing(), "pass counters owned by the graph when capturing"
+            counters = _counters(q.device, H * -(-R // 8))
         args = (q, key_map, kv.k_codes, kv.k_scale, kv.k_zero, kv.pos if kv.kmode == 0 else kv.lens,
                 kv.lut if kv.kmode == 0 else kv.lens, kv.v_codes, kv.v_scale, kv.v_zero, kv.lens, k_fp, v_fp, kv.bits,
-                kv.kmode, kv.sys_len, kv.group_shift, chunk, scale, kv.rot_v_t, _counters(q.device, H * -(-R // 8)))
+                kv.kmode, kv.sys_len, kv.group_shift, chunk, scale, kv.rot_v_t, counters)
         out, lse = ext.fused_decode_single(*args)
         return out, lse
     o_part, m_part, l_part, n_qsplits = ext.fused_decode_partial(
@@ -155,40 +167,66 @@ _COUNTERS = {}
 
 
 def _counters(device, n: int) -> torch.Tensor:
-    """Zeroed int32 split counters for the single-launch kernel (the kernel leaves them zeroed; grown on demand)"""
-    buf = _COUNTERS.get(device)
+    """
+    Zeroed int32 split counters for an eager single-launch call (the kernel leaves them zeroed; grown on demand).
+    One buffer per (device, current stream): calls on one stream are ordered, so they can share it; calls on
+    different streams never do. Allocated on that stream, so a grown-out buffer is freed in stream order.
+    """
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    buf = _COUNTERS.get(key)
     if buf is None or buf.numel() < n:
         buf = torch.zeros(max(n, 1024), dtype=torch.int32, device=device)
-        _COUNTERS[device] = buf
+        _COUNTERS[key] = buf
     return buf
+
+
+def _sig(t: Optional[torch.Tensor]):
+    """Everything about a captured tensor argument the graph depends on"""
+    return None if t is None else (t.data_ptr(), tuple(t.shape), t.stride(), t.dtype, t.device)
 
 
 class FusedGraphCache:
     """
     Prototype CUDA-graph decode: capture fused_attention once per (key, shapes) on static input buffers and replay.
     Only pays off where shapes repeat (e.g. the microbenchmark, or a decode loop with a fixed-size FP16 window);
-    in the eval loop the FP16 part grows by one token per step, so every step is a new shape. The counters buffer
-    must be allocated before capture (it is, by _counters).
+    in the eval loop the FP16 part grows by one token per step, so every step is a new shape.
+    The key covers every captured argument (KV tensor pointers / shapes / strides / dtypes, q / FP16 shapes and
+    dtypes, scale, bits, kmode, sys_len, group_shift, chunk). Each entry owns its counters buffer (allocated before
+    capture, re-zeroed by the kernel on every replay) and holds the KV tensors, so their memory is never reused while
+    the graph exists. Replays and eager calls on other streams never share counters with it.
     """
 
     def __init__(self):
         self.graphs = {}
 
-    def run(self, key, q, kv, scale, k_fp=None, v_fp=None):
-        shape_key = (key, tuple(q.shape), kv.n_max, None if k_fp is None else tuple(k_fp.shape))
+    def run(self, key, q, kv, scale, k_fp=None, v_fp=None, chunk=None):
+        if chunk is None:
+            chunk = _default_chunk(q, kv, k_fp)
+        kv_tensors = (kv.k_codes, kv.k_scale, kv.k_zero, kv.v_codes, kv.v_scale, kv.v_zero, kv.lens, kv.pos, kv.lut,
+                      kv.key_map, kv.rot_v_t)
+        shape_key = (key, tuple(q.shape), q.dtype, q.device,
+                     None if k_fp is None else (tuple(k_fp.shape), k_fp.dtype),
+                     None if v_fp is None else (tuple(v_fp.shape), v_fp.dtype),
+                     tuple(_sig(t) for t in kv_tensors), float(scale), kv.bits, kv.kmode, kv.sys_len, kv.group_shift,
+                     chunk)
         entry = self.graphs.get(shape_key)
         if entry is None:
             static_q = q.clone()
             static_kf = None if k_fp is None else k_fp.clone()
             static_vf = None if v_fp is None else v_fp.clone()
-            fused_attention(static_q, kv, scale, static_kf, static_vf, single=True)  # warm up (allocator, counters)
+            H = kv.k_codes.shape[0]
+            counters = torch.zeros(H * -(-(q.shape[1] // H * q.shape[2]) // 8), dtype=torch.int32, device=q.device)
+            # warm up (allocator); the kernel leaves counters zeroed
+            fused_attention(static_q, kv, scale, static_kf, static_vf, chunk=chunk, single=True, counters=counters)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                out, lse = fused_attention(static_q, kv, scale, static_kf, static_vf, single=True)
-            entry = (graph, static_q, static_kf, static_vf, out, lse)
+                out, lse = fused_attention(static_q, kv, scale, static_kf, static_vf, chunk=chunk, single=True,
+                                           counters=counters)
+            refs = (kv, kv_tensors, counters)  # keep the captured buffers alive (and their addresses unreused)
+            entry = (graph, static_q, static_kf, static_vf, out, lse, refs)
             self.graphs[shape_key] = entry
-        graph, static_q, static_kf, static_vf, out, lse = entry
+        graph, static_q, static_kf, static_vf, out, lse, _ = entry
         static_q.copy_(q)
         if static_kf is not None:
             static_kf.copy_(k_fp)
