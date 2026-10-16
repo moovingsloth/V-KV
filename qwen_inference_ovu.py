@@ -38,6 +38,20 @@ def git_repo_state(path=None):
 
 
 GIB = 2 ** 30
+
+
+def gpu_memory_info():
+    """Peak torch CUDA memory (GB = 2**30 bytes) of this process and GPU 0 name / total memory; {} without CUDA"""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return {}
+        props = torch.cuda.get_device_properties(0)
+        return {"peak_mem_allocated_gb": torch.cuda.max_memory_allocated() / GIB,
+                "peak_mem_reserved_gb": torch.cuda.max_memory_reserved() / GIB,
+                "gpu_name": props.name, "gpu_total_mem_gb": props.total_memory / GIB}
+    except Exception:
+        return {}
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
@@ -125,6 +139,8 @@ def save_results(final_results, dataset_name, output_path, args=None):
     if args is not None:
         detailed["args"] = {k: v if isinstance(v, (str, int, float, bool, type(None))) else str(v)
                             for k, v in args.items()}
+    gpu = gpu_memory_info()
+    detailed.update(gpu)
     with open(os.path.join(output_path, "results.json"), 'w') as f:
         json.dump(detailed, f, indent=2)
 
@@ -140,6 +156,7 @@ def save_results(final_results, dataset_name, output_path, args=None):
 
     simple_results["git_commit"] = repo["commit"]
     simple_results["git_dirty"] = repo["dirty"]
+    simple_results.update(gpu)
     with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
         json.dump(simple_results, f, indent=2)
     with open(os.path.join(output_path, "efficiency.json"), 'w') as f:
