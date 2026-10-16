@@ -59,6 +59,7 @@ parse_run() {
                        args=(--kv_bits 4 --kv_quantizer kivi --kivi_residual "${mode#int4_kivi_r}") ;;
         int4_oscar)    args=(--kv_bits 4 --kv_quantizer oscar --oscar_rotation_dir "$ROT_DIR") ;;
         int4_minmax)   args=(--kv_bits 4 --kv_quantizer minmax) ;;
+        int2_oscar)    args=(--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir "$ROT_DIR") ;;
         *) die "unknown run mode in $run" ;;
     esac
 }
@@ -67,7 +68,7 @@ parse_run() {
 needs_rot=0
 for run in "$@"; do
     parse_run "$run"
-    [[ "$run" == int4_oscar_* ]] && needs_rot=1
+    [[ "$run" == int4_oscar_* || "$run" == int2_oscar_* ]] && needs_rot=1
 done
 
 if [[ "${DRY_RUN:-0}" != 1 ]]; then
