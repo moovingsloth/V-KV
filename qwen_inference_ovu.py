@@ -40,7 +40,7 @@ def git_repo_state(path=None):
 GIB = 2 ** 30
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
-                   "kv_bytes_if_fp16", "kv_bytes_if_quantized"]
+                   "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
 
 
 def _compute_accuracy(stats_dict):
@@ -229,7 +229,8 @@ class OfflineVideoEval:
                  coverage_time_bin=1, coverage_space_block=2, dump_positions=0,
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
-                 tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP):
+                 tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
+                 compress_timer=True):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -286,6 +287,8 @@ class OfflineVideoEval:
                 adaptive_pooling); van=False: the whole past budget by TaR (adaptive_pooling has no VaN to pool)
             uniform_select: INT KV path: keep the same byte budget of past tokens uniformly spaced over the candidates,
                 without scores (quant_kv method "uniform"; adaptive_pooling has no effect)
+            compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
+                torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -353,6 +356,8 @@ class OfflineVideoEval:
         self.attn_k_tile = attn_k_tile
         self.last_stats = {}
         self.last_block_log = []
+        self.compress_timer = compress_timer
+        self.compress_time_s = 0.0
         self.model_path = model_path
         self.max_frames_num = max_frames_num
         self.block_size = block_size
@@ -733,7 +738,8 @@ class OfflineVideoEval:
                 
                 # Apply KV cache compression
                 n_vis_before = past_key_values.get_seq_length() - system_size
-                past_key_values, kept_indices = process_kv_cache(
+                past_key_values, kept_indices = self._timed_compress(
+                    process_kv_cache,
                     past_key_values=past_key_values,
                     model=self.model,
                     system_size=system_size,
@@ -750,7 +756,8 @@ class OfflineVideoEval:
                     quantizer=quantizer
                 )
                 if self.fake_quant is not None and kept_indices is not None:
-                    self.fake_quant.apply(past_key_values, kept_indices, n_vis_before, token_per_frame)
+                    self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
+                                         token_per_frame)
             
             # Move to next block
             cur_frame = frame_end
@@ -853,7 +860,8 @@ class OfflineVideoEval:
                     target = max(budget_post, budget_pre - remaining * frame_bytes)
                     target_frames = (target / token_bytes - system_size) / T
                     compress_start = time.time()
-                    entry["compressed"] = cache.compress(
+                    entry["compressed"] = self._timed_compress(
+                        cache.compress,
                         target_bytes=target,
                         token_per_frame=T,
                         recent_frames=R,
@@ -991,6 +999,7 @@ class OfflineVideoEval:
                     f"kept KV bits: {self.kept_kv_bits}")
 
         # Step 1: Block-wise Prefill with integrated vision encoding
+        self.compress_time_s = 0.0
         self._sync()
         prefill_start = time.time()
         if self.kv_bits == 16:
@@ -1008,7 +1017,7 @@ class OfflineVideoEval:
             if quantizer is None:
                 kv_stats = dynamic_cache_stats(past_key_values, system_size)
             else:
-                quantizer.finalize(past_key_values, system_size)
+                self._timed_compress(quantizer.finalize, past_key_values, system_size)
                 kv_stats = quantizer.stats(past_key_values, system_size)
             if self.fake_quant is not None:
                 kv_stats.update(self.fake_quant.stats(past_key_values))
@@ -1034,6 +1043,11 @@ class OfflineVideoEval:
             "token_per_frame": token_per_frame,
             **kv_stats,
         }
+        if self.compress_timer:
+            self.last_stats.update(
+                compress_time_s=self.compress_time_s,
+                compress_overhead_pct=self.compress_time_s / self.last_stats["prefill_time"] * 100,
+            )
         if self.kv_bits < 16:
             log = self.last_block_log
             self.last_stats.update(
@@ -1056,6 +1070,17 @@ class OfflineVideoEval:
     def _sync(self):
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+
+    def _timed_compress(self, fn, *args, **kwargs):
+        """fn(*args, **kwargs); with compress_timer, its time between GPU synchronizations adds to compress_time_s"""
+        if not self.compress_timer:
+            return fn(*args, **kwargs)
+        self._sync()
+        start = time.perf_counter()
+        out = fn(*args, **kwargs)
+        self._sync()
+        self.compress_time_s += time.perf_counter() - start
+        return out
     
     def output_path(self, output_dir, exp_tag, shard_tag=None):
         """<output_dir>/<model name>/<exp_tag>[/shards/<shard_tag>]"""
@@ -1373,6 +1398,9 @@ def build_parser():
     parser.add_argument("--dump_positions", type=int, default=0,
                         help="With --kv_bits 4/2: save the kept token positions of this many videos to "
                              "<output>/positions for scripts/kv_coverage.py")
+    parser.add_argument("--no_compress_timer", action="store_true",
+                        help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
+                             "their torch.cuda.synchronize() calls")
 
     # Paper-matched sampling and memory budget
     parser.add_argument("--video_max_pixels", type=int, default=OfflineVideoEval.DEFAULT_MAX_PIXELS,
@@ -1440,6 +1468,7 @@ def main():
         tar=args.tar == "on",
         van=args.van == "on",
         uniform_select=args.uniform_select,
+        compress_timer=not args.no_compress_timer,
     )
 
     # Load dataset
