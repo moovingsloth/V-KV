@@ -51,8 +51,10 @@ class DecodeBench(OfflineVideoEval):
     def _generation_stage(self, inputs, past_key_values, position_ids_full):
         # Peak of the prefill, then of the decode alone
         self._sync()
-        self.bench_gen = {"prefill_peak_mem_allocated_gib": torch.cuda.max_memory_allocated() / GIB,
-                          "prefill_peak_mem_reserved_gib": torch.cuda.max_memory_reserved() / GIB}
+        # The vision intervals restart the counters: the question peak keeps the max over those windows
+        prefill_alloc, prefill_reserved = self.question_peak_mem()
+        self.bench_gen = {"prefill_peak_mem_allocated_gib": prefill_alloc,
+                          "prefill_peak_mem_reserved_gib": prefill_reserved}
         torch.cuda.reset_peak_memory_stats()
 
         input_ids = inputs["input_ids"]
@@ -181,7 +183,7 @@ def main():
             model, processor = bench.model, bench.processor
             run_rows = []
             for i, item in enumerate(items):
-                torch.cuda.reset_peak_memory_stats()
+                bench.reset_question_peak_mem()
                 inputs = bench.prepare_video_input(item["video"], format_question(item, "videomme"), i == 0)
                 bench.last_stats = {}
                 response = bench.block_process(inputs)

@@ -25,6 +25,7 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 from vision_chunk import check_chunk_frames, chunk_temporal_patches, encode_video_chunked, temporal_patch_size
+from prefill_chunk import check_prefill_chunk_tokens, prefill_forward
 
 
 def git_repo_state(path=None):
@@ -193,6 +194,17 @@ def save_results(final_results, dataset_name, output_path, args=None):
     return output_path
 
 
+def block_path_enabled(block_size, compress_frame_num, compression_method, kv_budget=0):
+    """
+    Whether evaluate_dataset takes the block path (block_process) rather than model.generate(): a block size and
+    a compression target, or compression_method "none". kv_budget > 0 sets both per video (always the block path).
+    --use_block_processing itself does not choose the path.
+    """
+    if kv_budget > 0:
+        return True
+    return block_size > 0 and (compress_frame_num > 0 or compression_method == "none")
+
+
 def shard_by_video(data, num_shards, shard_index):
     """Deal whole videos round-robin, so all questions of a video (and its dump file) land in one shard"""
     video_order = {}
@@ -279,7 +291,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, vision_chunk_frames=0):
+                 compress_timer=True, vision_chunk_frames=0, prefill_chunk_tokens=0):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -341,10 +353,14 @@ class OfflineVideoEval:
             vision_chunk_frames: Block path: run the vision tower on chunks of this many raw frames of a block
                 (even, a multiple of temporal_patch_size; 0: the whole block in one call). Same embeddings, lower
                 vision activation peak (vision_chunk.py)
+            prefill_chunk_tokens: Block path: run each block's LLM forward in causal chunks of this many tokens
+                appended to the same cache (0: the whole block in one call). Same cache, lower activation peak
+                (prefill_chunk.py)
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
         check_chunk_frames(vision_chunk_frames)
+        check_prefill_chunk_tokens(prefill_chunk_tokens)
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
         if kv_bits < 16 and kv_budget:
@@ -411,7 +427,11 @@ class OfflineVideoEval:
         self.last_block_log = []
         self.compress_timer = compress_timer
         self.vision_chunk_frames = vision_chunk_frames
+        self.prefill_chunk_tokens = prefill_chunk_tokens
         self.stage_peak_mem = {}
+        # Per-question peaks (bytes) folded in before every stage reset_peak_memory_stats() (reset_question_peak_mem)
+        self.question_peak = {"allocated": 0, "reserved": 0}
+        self.last_prefill_hidden = None
         self.compress_time_s = 0.0
         self.model_path = model_path
         self.max_frames_num = max_frames_num
@@ -666,16 +686,18 @@ class OfflineVideoEval:
         
         # Run vision tower on this block, vision_chunk_t temporal patches at a time (0: the whole block). Only the
         # chunk being encoded is uploaded (the full video stays on CPU with low_mem) and converted to model dtype.
+        # The peak counters restart here (folded into the question peak first), so that peak_vision_alloc_gib is the
+        # max over every block's vision interval of everything allocated then (weights, cache, inputs, vision tower).
+        self._fold_peak_mem(reset=True)
         with torch.inference_mode():
             video_embeds = encode_video_chunked(
                 lambda pixels, grid: self.model.get_video_features(pixels, video_grid_thw=grid),
                 block_pixel_values, block_video_grid_thw, self.vision_chunk_t,
                 device=self.model.device, dtype=self.model.dtype,
             )
-        # First block: no LLM forward of this question yet, so the peak since the per-question reset is the
-        # vision stage's (input upload + vision tower); later blocks have no more frames
-        if frame_start == 0 and torch.cuda.is_available():
-            self.stage_peak_mem["peak_vision_alloc_gib"] = torch.cuda.max_memory_allocated() / GIB
+        if torch.cuda.is_available():
+            self.stage_peak_mem["peak_vision_alloc_gib"] = max(self.stage_peak_mem.get("peak_vision_alloc_gib", 0.0),
+                                                               torch.cuda.max_memory_allocated() / GIB)
         
         return video_embeds
     
@@ -771,19 +793,11 @@ class OfflineVideoEval:
             # Get position_ids for this block from the full position_ids
             position_ids = position_ids_full[:, :, token_start:token_end]
             
-            # Step 3: LLM forward for this block
+            # Step 3: LLM forward for this block (in chunks of prefill_chunk_tokens, prefill_chunk.py)
             # The language model alone: prefill logits are unused, and Qwen2-VL in transformers 4.57 has no
             # logits_to_keep, so the LM head would materialize block_tokens x vocab logits.
-            with torch.inference_mode():
-                outputs = self.model.model(
-                    position_ids=position_ids,
-                    past_key_values=past_key_values,
-                    inputs_embeds=block_inputs_embeds,
-                    use_cache=True
-                )
-
-            # Update cache
-            past_key_values = outputs.past_key_values
+            past_key_values = self._prefill_block(block_inputs_embeds, position_ids, past_key_values)
+            del block_video_embeds, block_inputs_embeds
             
             # Step 4: KV cache compression for non-last blocks ("none": chunked full-KV prefill)
             if not is_last_block and self.compression_method != "none":
@@ -824,6 +838,41 @@ class OfflineVideoEval:
         
         # Return the last position for generation stage
         return past_key_values, position_ids_full
+
+    def _prefill_block(self, inputs_embeds, position_ids, past_key_values):
+        """
+        One block's language-model forward appended to past_key_values, in causal chunks of prefill_chunk_tokens
+        (prefill_chunk.prefill_forward). Exact for both caches: the compressions (process_kv_cache, QuantizedKVCache
+        .compress, KeptKVQuantizer, FakeQuantEviction) read the cache after the block, not the forward's queries or
+        attention, and QuantKVLayer.attend aligns each chunk's queries bottom-right to the FP16 part like the mask
+        of a DynamicCache forward. Keeps the block's last-token last-layer hidden state in last_prefill_hidden.
+        """
+        with torch.inference_mode():
+            past_key_values, self.last_prefill_hidden = prefill_forward(
+                self.model.model, inputs_embeds, position_ids, past_key_values, self.prefill_chunk_tokens)
+        return past_key_values
+
+    def reset_question_peak_mem(self):
+        """Start a question's peak memory window (the run max keeps the previous windows)"""
+        if torch.cuda.is_available():
+            update_run_peak_mem()
+            torch.cuda.reset_peak_memory_stats()
+        self.question_peak = {"allocated": 0, "reserved": 0}
+
+    def _fold_peak_mem(self, reset=False):
+        """Fold the torch peak counters into the question (and run) peak; reset=True restarts them for a stage window"""
+        if not torch.cuda.is_available():
+            return
+        update_run_peak_mem()
+        self.question_peak["allocated"] = max(self.question_peak["allocated"], torch.cuda.max_memory_allocated())
+        self.question_peak["reserved"] = max(self.question_peak["reserved"], torch.cuda.max_memory_reserved())
+        if reset:
+            torch.cuda.reset_peak_memory_stats()
+
+    def question_peak_mem(self):
+        """(allocated, reserved) GiB peaks since reset_question_peak_mem(), across the stage resets"""
+        self._fold_peak_mem()
+        return self.question_peak["allocated"] / GIB, self.question_peak["reserved"] / GIB
 
     def _kv_shape(self):
         """(layers, KV heads, head_dim) of the language model"""
@@ -955,13 +1004,9 @@ class OfflineVideoEval:
                     token_start = system_size + cur_frame * T
                 token_end = system_size + frame_end * T
 
-                # Language model only: Qwen2-VL ignores logits_to_keep in transformers 4.57
-                self.model.model(
-                    position_ids=position_ids_full[:, :, token_start:token_end],
-                    past_key_values=cache,
-                    inputs_embeds=block_inputs_embeds,
-                    use_cache=True,
-                )
+                # Language model only: Qwen2-VL ignores logits_to_keep in transformers 4.57. In chunks of
+                # prefill_chunk_tokens: compression only happens before a block, never between its chunks
+                cache = self._prefill_block(block_inputs_embeds, position_ids_full[:, :, token_start:token_end], cache)
                 del block_video_embeds, block_inputs_embeds
 
                 entry.update(frame_end=frame_end, bytes_after_insert=cache.nbytes(),
@@ -1094,7 +1139,7 @@ class OfflineVideoEval:
         decode_start = time.time()
         if torch.cuda.is_available():
             # Peak through the whole prefill (vision + LLM + compression), before decoding
-            self.stage_peak_mem["peak_prefill_alloc_gib"] = torch.cuda.max_memory_allocated() / GIB
+            self.stage_peak_mem["peak_prefill_alloc_gib"] = self.question_peak_mem()[0]
 
         # Step 2: Generation Stage
         response = self._generation_stage(inputs, past_key_values, position_ids_full)
@@ -1213,6 +1258,7 @@ class OfflineVideoEval:
             "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 or self.fake_quant_bits else None,
             "low_mem_prefill": self.low_mem,
             "vision_chunk_frames": self.vision_chunk_frames,
+            "prefill_chunk_tokens": self.prefill_chunk_tokens,
             "kv_quantizer": self.kv_quantizer if quantized else None,
             "key_channel_norm": self.key_channel_norm and self.kv_quantizer == "minmax" if quantized else None,
             "oscar_rotation_dir": self.oscar_rotation_dir if self.kv_quantizer == "oscar" else None,
@@ -1240,6 +1286,13 @@ class OfflineVideoEval:
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
+
+    def apply_kv_budget(self, token_per_frame):
+        """kv_budget > 0: this video's block_size / compress_frame_num (no-op otherwise)"""
+        if self.kv_budget > 0:
+            # Memory threshold M in tokens: frames per block follow this video's tokens per frame
+            self.block_size = max(2, self.kv_budget // token_per_frame)
+            self.compress_frame_num = max(1, round(self.block_size * self.compress_ratio))
 
     def selection_label(self):
         """INT KV past-token selection: "tar+van" (InfiniPot-V), "tar", "van" or "uniform", "+pool" if pooled"""
@@ -1281,25 +1334,20 @@ class OfflineVideoEval:
                 continue
             is_first_sample = (idx == 0)
             question_text = format_question(data_item, dataset_name)
-            if torch.cuda.is_available():
-                update_run_peak_mem()
-                torch.cuda.reset_peak_memory_stats()
+            self.reset_question_peak_mem()
             inputs = self.prepare_video_input(data_item["video"], question_text, is_first_sample)
 
             # Choose and run inference method
             start_time = time.time()
             frame_count = inputs["video_grid_thw"][0, 0].item()
             token_per_frame = int(inputs["video_grid_thw"][0, 1:].prod().item()) // 4  # patch merger
-            if self.kv_budget > 0:
-                # Memory threshold M in tokens: frames per block follow this video's tokens per frame
-                self.block_size = max(2, self.kv_budget // token_per_frame)
-                self.compress_frame_num = max(1, round(self.block_size * self.compress_ratio))
+            self.apply_kv_budget(token_per_frame)
             # With a block size, every video goes through the block path; one that fits in a block is prefilled
             # without compression. model.generate() would materialize logits for every prompt token (33K tokens
             # for a 46-frame short video with paper sampling), which does not fit 24 GB. Qwen2-VL's generation
             # config is greedy (top_k=1, repetition_penalty=1.0), like the block path's decoding.
-            use_block_processing = self.block_size > 0 and (
-                self.compress_frame_num > 0 or self.compression_method == "none")
+            use_block_processing = block_path_enabled(self.block_size, self.compress_frame_num,
+                                                      self.compression_method)
 
             if is_first_sample:
                 print(f"Frame count: {frame_count}, Block size: {self.block_size}, Compress frames: {self.compress_frame_num}")
@@ -1339,9 +1387,9 @@ class OfflineVideoEval:
                 **self.last_stats,
             }
             if torch.cuda.is_available():
-                # Everything PyTorch allocated on the GPU: weights, inputs, KV cache and metadata, temporaries
-                result["peak_mem_allocated_gib"] = torch.cuda.max_memory_allocated() / GIB
-                result["peak_mem_reserved_gib"] = torch.cuda.max_memory_reserved() / GIB
+                # Everything PyTorch allocated on the GPU: weights, inputs, KV cache and metadata, temporaries; max
+                # over the stage windows (the vision intervals restart the counters)
+                result["peak_mem_allocated_gib"], result["peak_mem_reserved_gib"] = self.question_peak_mem()
             if dataset_name == "videomme":
                 result["duration"] = data_item.get("duration")
             if self.last_positions is not None:
@@ -1456,6 +1504,9 @@ def build_parser():
                         help="Block path: run the vision tower on chunks of this many raw frames of each block "
                              "(even, a multiple of temporal_patch_size; same embeddings, lower activation peak; "
                              "0: off)")
+    parser.add_argument("--prefill_chunk_tokens", type=int, default=0,
+                        help="Block path: run each block's LLM forward in causal chunks of this many tokens appended "
+                             "to the same KV cache (same cache and hidden states, lower activation peak; 0: off)")
     parser.add_argument("--no_key_channel_norm", action="store_true",
                         help="Quantize raw keys instead of per-channel normalized keys")
     parser.add_argument("--attn_q_chunk", type=int, default=1024,
@@ -1495,14 +1546,23 @@ def build_parser():
     return parser
 
 
-def main():
-    parser = build_parser()
-    args = parser.parse_args()
+def validate_args(parser, args):
+    """parser.error() on argument combinations OfflineVideoEval would not catch"""
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
+    if args.prefill_chunk_tokens < 0:
+        parser.error(f"--prefill_chunk_tokens must be >= 0 (0: off), got {args.prefill_chunk_tokens}")
+    # Both chunkings live in the block path only; model.generate() would silently ignore them
+    if (args.vision_chunk_frames or args.prefill_chunk_tokens) and not block_path_enabled(
+            args.block_size, args.compress_frame_num, args.compression_method, args.kv_budget):
+        parser.error("--vision_chunk_frames / --prefill_chunk_tokens only act in the block path, which these "
+                     "arguments do not take (they run model.generate()): use --use_block_processing with "
+                     "--block_size > 0 and --compress_frame_num > 0 (or --compression_method none), or --kv_budget > 0")
 
-    # Initialize evaluator
-    evaluator = OfflineVideoEval(
+
+def evaluator_kwargs(args):
+    """OfflineVideoEval keyword arguments from build_parser() args"""
+    return dict(
         model_path=args.model_path,
         max_frames_num=args.max_frames_num,
         block_size=args.block_size,
@@ -1541,18 +1601,34 @@ def main():
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
         vision_chunk_frames=args.vision_chunk_frames,
+        prefill_chunk_tokens=args.prefill_chunk_tokens,
     )
+
+
+def apply_video_list(dataset, args):
+    """Keep only the samples of the --video_list videos (no-op without it); SystemExit if none match"""
+    if not args.video_list:
+        return
+    total = len(dataset)
+    dataset.data, missing = filter_by_video_list(dataset.data, read_video_list(args.video_list))
+    print(f"Video list {args.video_list}: {len(dataset)} of {total} samples "
+          f"({len({item['video_name'] for item in dataset.data})} videos; {len(missing)} listed videos not in "
+          f"the dataset{': ' + ', '.join(missing[:10]) if missing else ''})")
+    if not dataset.data:
+        raise SystemExit(f"--video_list {args.video_list} matches no sample of {args.dataset}")
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    validate_args(parser, args)
+
+    # Initialize evaluator
+    evaluator = OfflineVideoEval(**evaluator_kwargs(args))
 
     # Load dataset
     dataset = evaluator.load_dataset(args.dataset, args.data_path)
-    if args.video_list:
-        total = len(dataset)
-        dataset.data, missing = filter_by_video_list(dataset.data, read_video_list(args.video_list))
-        print(f"Video list {args.video_list}: {len(dataset)} of {total} samples "
-              f"({len({item['video_name'] for item in dataset.data})} videos; {len(missing)} listed videos not in "
-              f"the dataset{': ' + ', '.join(missing[:10]) if missing else ''})")
-        if not dataset.data:
-            raise SystemExit(f"--video_list {args.video_list} matches no sample of {args.dataset}")
+    apply_video_list(dataset, args)
     shard_tag = None
     if args.num_shards > 1:
         total = len(dataset)

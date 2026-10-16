@@ -69,7 +69,7 @@ def encode_video_chunked(encode, pixel_values, grid_thw, chunk_t, device=None, d
         chunk_grid[0, 0] = stop - start
         embeds = encode(chunk_pixels, chunk_grid)
         if isinstance(embeds, (list, tuple)):
-            embeds = torch.cat(list(embeds), dim=0)
+            embeds = embeds[0] if len(embeds) == 1 else torch.cat(list(embeds), dim=0)
         outputs.append(embeds)
         del chunk_pixels, chunk_grid, embeds
     if len(outputs) == 1:
