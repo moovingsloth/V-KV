@@ -154,6 +154,31 @@ class TestRetainedTokens(unittest.TestCase):
             with open(summarize_run(run_dir, per_head=True)) as f:
                 self.assertEqual(len(list(csv.DictReader(f))), 4)
 
+    def test_retained_path(self):
+        a = {"question_id": None, "video_name": "v", "video": "/x/v.mp4", "questions": "q", "choices": ["A", "B"]}
+        b = dict(a, choices=["A", "C"])  # MLVU repeats question text with other candidates
+        self.assertNotEqual(self.Eval.retained_path("o", a), self.Eval.retained_path("o", b))
+        self.assertEqual(self.Eval.retained_path("o", dict(a, question_id="001-1")),
+                         os.path.join("o", "retained_tokens", "001-1.npz"))
+
+    def test_resume_needs_dumps(self):
+        import json
+        ev = self._evaluator(dump_retained_tokens=True)
+        with tempfile.TemporaryDirectory() as out:
+            run = ev.output_path(out, "tag")
+            os.makedirs(run)
+            row = {"question_id": "001-1", "video_name": "v", "video_path": "/x/v.mp4", "question": "q",
+                   "choices": None, "block_processing": True, "task_type": "t", "is_correct": True,
+                   "duration": "short"}
+            with open(os.path.join(run, "partial.jsonl"), "w") as f:
+                f.write(json.dumps(row) + "\n")
+            with self.assertRaises(SystemExit):
+                ev.evaluate_dataset([], "videomme", out, "tag")
+            os.makedirs(os.path.join(run, "retained_tokens"))
+            open(os.path.join(run, "retained_tokens", "001-1.npz"), "w").close()
+            final = ev.evaluate_dataset([], "videomme", out, "tag", provenance={"git_commit": "x"})
+            self.assertEqual(final["provenance"], {"git_commit": "x"})
+
     def test_invalid(self):
         with self.assertRaises(NotImplementedError):
             self._evaluator(dump_retained_tokens=True, kept_kv_bits=4)
