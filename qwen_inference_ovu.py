@@ -17,6 +17,7 @@ from transformers import Qwen2VLForConditionalGeneration, AutoProcessor, Qwen2_5
 from transformers import DynamicCache
 from qwen_vl_utils import process_vision_info
 import argparse
+import hashlib
 import subprocess
 
 # Import utilities
@@ -382,6 +383,7 @@ class OfflineVideoEval:
                                       "kept_kv_bits and fake_quant_bits are not supported")
         self.dump_retained_tokens = dump_retained_tokens
         self.retained_snapshot = None  # kept token positions at the end of prefill (dump_retained_tokens)
+        self.retained_pending = None  # (snapshot, position ids, ...) for _retained_tokens after the timings
         self.last_retained = None
         if adaptive_pooling and kv_bits < 16 and (not van or uniform_select):
             print("Note: adaptive pooling pools the VaN scores; with van off / uniform_select it has no effect")
@@ -1141,10 +1143,10 @@ class OfflineVideoEval:
             )
             if self.equal_bytes:
                 self.last_stats["fp16_fill_frames"] = max(e.get("fp16_fill_frames", 0) for e in log)
-        # After the timings: the CPU copies are not part of prefill / decoding
         if self.retained_snapshot is not None:
-            self.last_retained = self._retained_tokens(self.retained_snapshot, position_ids_full, system_size,
-                                                       token_per_frame, total_frames)
+            # Converted by evaluate_dataset after inference_time: the CPU copies are not part of any timing
+            self.retained_pending = (self.retained_snapshot, position_ids_full, system_size, token_per_frame,
+                                     total_frames)
             self.retained_snapshot = None
         self._print(f"KV stats: {kv_stats}")
 
@@ -1184,13 +1186,22 @@ class OfflineVideoEval:
                         out[f"L{l}_H{h}_{split}_{name}"] = grid[vis].numpy().astype(np.int16)
         return out
 
-    def _dump_retained(self, output_path, data_item, result):
-        """<output>/retained_tokens/<question_id>.npz of this question's last_retained"""
-        out_dir = os.path.join(output_path, "retained_tokens")
-        os.makedirs(out_dir, exist_ok=True)
+    @staticmethod
+    def retained_path(output_path, data_item):
+        """<output>/retained_tokens/<question_id>.npz; without a question_id, <video_name>_<hash of the resume key>"""
         qid = data_item.get("question_id")
-        name = str(qid if qid is not None else f"{data_item['video_name']}_{data_item['questions']}")[:200]
-        path = os.path.join(out_dir, name.replace(os.sep, "_") + ".npz")
+        if qid is None:
+            key = hashlib.sha1(repr(item_resume_key(data_item)).encode()).hexdigest()[:16]
+            name = f"{str(data_item['video_name'])[:100]}_{key}"
+        else:
+            name = str(qid)
+        return os.path.join(output_path, "retained_tokens", name.replace(os.sep, "_") + ".npz")
+
+    def _dump_retained(self, output_path, data_item, result):
+        """retained_path() of this question's last_retained"""
+        qid = data_item.get("question_id")
+        path = self.retained_path(output_path, data_item)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         meta = {
             "question_id": str(qid), "video_name": str(data_item["video_name"]),
             "duration": str(result.get("duration") or data_item.get("duration") or ""),
@@ -1344,6 +1355,15 @@ class OfflineVideoEval:
                 results = [json.loads(line) for line in f if line.strip()]
             print(f"Resuming: {len(results)} samples already done in {partial_path}")
         done, legacy = finished_keys(results)
+        if self.dump_retained_tokens:
+            # A resumed question is not rerun, so its dump must already exist
+            undumped = [r.get("question_id") for r in results if r.get("block_processing") and not os.path.exists(
+                self.retained_path(output_path, {"question_id": r.get("question_id"), "video_name": r["video_name"],
+                                                 "video": r["video_path"], "questions": r["question"],
+                                                 "choices": r.get("choices")}))]
+            if undumped:
+                raise SystemExit(f"--dump_retained_tokens: {len(undumped)} finished questions in {partial_path} have "
+                                 f"no retained token dump (e.g. {undumped[:5]}); use a new --exp_tag")
         last_question, last_response = None, None
 
         print(f"Starting evaluation on {dataset_name} with {len(dataset)} samples...")
@@ -1380,10 +1400,13 @@ class OfflineVideoEval:
 
             self.last_stats = {}
             self.last_positions = None
-            self.last_retained = None
+            self.last_retained = self.retained_pending = None
             response = self.block_process(inputs) if use_block_processing else self.generate(inputs)
             self._sync()
             inference_time = time.time() - start_time
+            if self.retained_pending is not None:
+                self.last_retained = self._retained_tokens(*self.retained_pending)
+                self.retained_pending = None
             last_question, last_response = question_text, response
 
             # Evaluate result
