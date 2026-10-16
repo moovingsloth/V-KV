@@ -40,16 +40,29 @@ def git_repo_state(path=None):
 GIB = 2 ** 30
 
 
+# Running max (bytes) of torch peak allocated / reserved over the whole process; the per-question
+# reset_peak_memory_stats() would otherwise leave only the last question's window in the counters
+_RUN_PEAK_MEM = {"allocated": 0, "reserved": 0}
+
+
+def update_run_peak_mem():
+    """Fold the current torch peak counters into the run max; call before every reset_peak_memory_stats()"""
+    if torch.cuda.is_available():
+        _RUN_PEAK_MEM["allocated"] = max(_RUN_PEAK_MEM["allocated"], torch.cuda.max_memory_allocated())
+        _RUN_PEAK_MEM["reserved"] = max(_RUN_PEAK_MEM["reserved"], torch.cuda.max_memory_reserved())
+
+
 def gpu_memory_info():
-    """Peak torch CUDA memory (GB = 2**30 bytes) of this process and GPU 0 name / total memory; {} without CUDA"""
+    """Run max of torch CUDA peak memory of this process (GiB = 2**30 bytes, max over all per-question windows
+    and the current counters) and GPU 0 name / total memory; {} without CUDA"""
     try:
-        import torch
         if not torch.cuda.is_available():
             return {}
+        update_run_peak_mem()
         props = torch.cuda.get_device_properties(0)
-        return {"peak_mem_allocated_gb": torch.cuda.max_memory_allocated() / GIB,
-                "peak_mem_reserved_gb": torch.cuda.max_memory_reserved() / GIB,
-                "gpu_name": props.name, "gpu_total_mem_gb": props.total_memory / GIB}
+        return {"peak_mem_allocated_gib": _RUN_PEAK_MEM["allocated"] / GIB,
+                "peak_mem_reserved_gib": _RUN_PEAK_MEM["reserved"] / GIB,
+                "gpu_name": props.name, "gpu_total_mem_gib": props.total_memory / GIB}
     except Exception:
         return {}
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
@@ -140,6 +153,19 @@ def save_results(final_results, dataset_name, output_path, args=None):
         detailed["args"] = {k: v if isinstance(v, (str, int, float, bool, type(None))) else str(v)
                             for k, v in args.items()}
     gpu = gpu_memory_info()
+    # Resumed / merged runs: per-sample peaks of earlier processes live only in the efficiency summary
+    overall = final_results.get("efficiency", {}).get("overall", {})
+    # Earlier processes of a resumed run may have saved a higher top-level peak (e.g. model load)
+    prev = {}
+    try:
+        with open(os.path.join(output_path, "results.json")) as f:
+            prev = json.load(f)
+    except Exception:
+        pass
+    for key in ("peak_mem_allocated_gib", "peak_mem_reserved_gib"):
+        values = [v for v in (gpu.get(key), overall.get(key), prev.get(key)) if isinstance(v, (int, float))]
+        if values:
+            gpu[key] = max(values)
     detailed.update(gpu)
     with open(os.path.join(output_path, "results.json"), 'w') as f:
         json.dump(detailed, f, indent=2)
@@ -1237,6 +1263,7 @@ class OfflineVideoEval:
             is_first_sample = (idx == 0)
             question_text = format_question(data_item, dataset_name)
             if torch.cuda.is_available():
+                update_run_peak_mem()
                 torch.cuda.reset_peak_memory_stats()
             inputs = self.prepare_video_input(data_item["video"], question_text, is_first_sample)
 
