@@ -24,6 +24,7 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
+from vision_chunk import check_chunk_frames, chunk_temporal_patches, encode_video_chunked, temporal_patch_size
 
 
 def git_repo_state(path=None):
@@ -65,7 +66,8 @@ def gpu_memory_info():
                 "gpu_name": props.name, "gpu_total_mem_gib": props.total_memory / GIB}
     except Exception:
         return {}
-EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
+EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "peak_vision_alloc_gib",
+                   "peak_prefill_alloc_gib", "prefill_time", "decode_time",
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
 
@@ -95,7 +97,7 @@ def _efficiency_summary(results):
         values = [r[key] for r in results if r.get(key) is not None]
         if not values:
             continue
-        summary[key] = max(values) if key.startswith("peak_mem") else sum(values) / len(values)
+        summary[key] = max(values) if key.startswith("peak_") else sum(values) / len(values)
     return summary
 
 
@@ -277,7 +279,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True):
+                 compress_timer=True, vision_chunk_frames=0):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -336,9 +338,13 @@ class OfflineVideoEval:
                 without scores (quant_kv method "uniform"; adaptive_pooling has no effect)
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
+            vision_chunk_frames: Block path: run the vision tower on chunks of this many raw frames of a block
+                (even, a multiple of temporal_patch_size; 0: the whole block in one call). Same embeddings, lower
+                vision activation peak (vision_chunk.py)
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
+        check_chunk_frames(vision_chunk_frames)
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
         if kv_bits < 16 and kv_budget:
@@ -404,6 +410,8 @@ class OfflineVideoEval:
         self.last_stats = {}
         self.last_block_log = []
         self.compress_timer = compress_timer
+        self.vision_chunk_frames = vision_chunk_frames
+        self.stage_peak_mem = {}
         self.compress_time_s = 0.0
         self.model_path = model_path
         self.max_frames_num = max_frames_num
@@ -426,6 +434,9 @@ class OfflineVideoEval:
         # Initialize model
         if self.model is None:
             self._initialize_model()
+        # Block loop and grid t count temporal patches; vision_chunk_frames counts raw frames
+        self.vision_chunk_t = chunk_temporal_patches(vision_chunk_frames,
+                                                     temporal_patch_size(self.model, self.processor))
         if self.kv_bits < 16:
             install_quant_attention()
         self.oscar_rot_k = self.oscar_rot_v = None
@@ -632,6 +643,7 @@ class OfflineVideoEval:
             frame_start: Starting frame index for this block
             frame_end: Ending frame index for this block (exclusive)
             total_frames: Total number of frames in the video
+            "Frames" here are temporal patches (grid t, temporal_patch_size raw frames each).
             
         Returns:
             video_embeds: Vision embeddings for this block of frames
@@ -652,17 +664,18 @@ class OfflineVideoEval:
         block_video_grid_thw = video_grid_thw.clone()
         block_video_grid_thw[0, 0] = block_frame_num  # Update frame count
         
-        # Upload this block only (the full video stays on CPU with low_mem) and convert to model dtype
-        block_pixel_values = block_pixel_values.to(self.model.device).type(self.model.dtype)
-        
-        # Run vision tower on this block
+        # Run vision tower on this block, vision_chunk_t temporal patches at a time (0: the whole block). Only the
+        # chunk being encoded is uploaded (the full video stays on CPU with low_mem) and converted to model dtype.
         with torch.inference_mode():
-            video_embeds = self.model.get_video_features(
-                block_pixel_values,
-                video_grid_thw=block_video_grid_thw
+            video_embeds = encode_video_chunked(
+                lambda pixels, grid: self.model.get_video_features(pixels, video_grid_thw=grid),
+                block_pixel_values, block_video_grid_thw, self.vision_chunk_t,
+                device=self.model.device, dtype=self.model.dtype,
             )
-            # get_video_features returns a list, concatenate
-            video_embeds = torch.cat(video_embeds, dim=0)
+        # First block: no LLM forward of this question yet, so the peak since the per-question reset is the
+        # vision stage's (input upload + vision tower); later blocks have no more frames
+        if frame_start == 0 and torch.cuda.is_available():
+            self.stage_peak_mem["peak_vision_alloc_gib"] = torch.cuda.max_memory_allocated() / GIB
         
         return video_embeds
     
@@ -1047,6 +1060,7 @@ class OfflineVideoEval:
 
         # Step 1: Block-wise Prefill with integrated vision encoding
         self.compress_time_s = 0.0
+        self.stage_peak_mem = {}
         self._sync()
         prefill_start = time.time()
         if self.kv_bits == 16:
@@ -1078,6 +1092,9 @@ class OfflineVideoEval:
                                            token_per_frame=token_per_frame)
         self._sync()
         decode_start = time.time()
+        if torch.cuda.is_available():
+            # Peak through the whole prefill (vision + LLM + compression), before decoding
+            self.stage_peak_mem["peak_prefill_alloc_gib"] = torch.cuda.max_memory_allocated() / GIB
 
         # Step 2: Generation Stage
         response = self._generation_stage(inputs, past_key_values, position_ids_full)
@@ -1089,6 +1106,7 @@ class OfflineVideoEval:
             "total_frames": total_frames,
             "token_per_frame": token_per_frame,
             **kv_stats,
+            **self.stage_peak_mem,
         }
         if self.compress_timer:
             self.last_stats.update(
@@ -1194,6 +1212,7 @@ class OfflineVideoEval:
             "fake_quant_bits": self.fake_quant_bits,
             "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 or self.fake_quant_bits else None,
             "low_mem_prefill": self.low_mem,
+            "vision_chunk_frames": self.vision_chunk_frames,
             "kv_quantizer": self.kv_quantizer if quantized else None,
             "key_channel_norm": self.key_channel_norm and self.kv_quantizer == "minmax" if quantized else None,
             "oscar_rotation_dir": self.oscar_rotation_dir if self.kv_quantizer == "oscar" else None,
@@ -1433,6 +1452,10 @@ def build_parser():
     parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
                         help="Upload video pixels block by block "
                              "(auto: on iff kv_bits < 16)")
+    parser.add_argument("--vision_chunk_frames", type=int, default=0,
+                        help="Block path: run the vision tower on chunks of this many raw frames of each block "
+                             "(even, a multiple of temporal_patch_size; same embeddings, lower activation peak; "
+                             "0: off)")
     parser.add_argument("--no_key_channel_norm", action="store_true",
                         help="Quantize raw keys instead of per-channel normalized keys")
     parser.add_argument("--attn_q_chunk", type=int, default=1024,
@@ -1517,6 +1540,7 @@ def main():
         van=args.van == "on",
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
+        vision_chunk_frames=args.vision_chunk_frames,
     )
 
     # Load dataset
