@@ -569,6 +569,31 @@ class QuantKVLayer:
                 f"kivi_residual / recent_fp16_frames")
         return R, n_old, n_new, carry, fp_bytes
 
+    def kept_all_bytes(self, token_per_frame: int, recent_frames: int) -> int:
+        """
+        Bytes of this layer after a compression with `recent_frames` recent FP16 frames ("kivi": at least its
+        residual) that keeps every candidate. compress() keeps every candidate iff this is <= its per-layer target.
+        nbytes() if there is nothing to compress.
+        """
+        cache = self.cache
+        sys_len, T = cache.sys_len, token_per_frame
+        R = cache.fp16_recent_frames(T, recent_frames)
+        n_frames = (self.num_fp() - sys_len - self.fp_carry) // T
+        if n_frames <= R:
+            return self.nbytes()
+        _, H, _, D = self.fp_k.shape
+        fp_token = 2 * H * D * self.fp_k.element_size()
+        n_old = self.fp_carry + (n_frames - R) * T
+        if cache.quantizer == "kivi":
+            n_new = n_old // cache.group_size * cache.group_size
+            n_groups = (0 if self.k_groups is None else self.k_groups.numel()) + n_new // cache.group_size
+            return (fp_token * (sys_len + n_old - n_new + R * T) + (self.num_quant() + n_new) * H *
+                    cache.quant_token_bytes + n_groups * cache.kivi_group_bytes)
+        stat_bytes = sum(t.numel() * t.element_size() for t in (self.k_mean, self.k_std) if t is not None)
+        if cache.needs_key_stats and self.k_mean is None:  # fixed by this compression (_fix_key_stats)
+            stat_bytes = (2 if cache.key_channel_norm else 1) * H * D * torch.finfo(STAT_DTYPE).bits // 8
+        return fp_token * (sys_len + R * T) + stat_bytes + (self.num_quant() + n_old) * H * cache.quant_token_bytes
+
     def _compress_kivi(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str,
                        tar_share: float) -> bool:
         """
@@ -954,6 +979,28 @@ class QuantizedKVCache:
         done = [layer.compress(per_layer, token_per_frame, recent_frames, method, tar_share)
                 for layer in self.layers]
         return any(done)
+
+    def fill_recent_frames(self, fill_bytes: int, token_per_frame: int, recent_frames: int) -> int:
+        """
+        Equal bytes: recent frames for compress() to keep FP16 so that the cache fills up to `fill_bytes` (split over
+        the layers like compress) without evicting a token. If keeping every candidate with the usual recent frames
+        fits, the frames right before them stay FP16 instead of being quantized, as many as fit in every layer;
+        otherwise (the compression evicts and fills its target with INT tokens) `recent_frames` unchanged.
+        """
+        T, per_layer = token_per_frame, fill_bytes // len(self.layers)
+
+        def fits(r):
+            return all(layer.kept_all_bytes(T, r) <= per_layer for layer in self.layers)
+
+        r = self.fp16_recent_frames(T, recent_frames)
+        if not fits(r):
+            return recent_frames
+        layer = self.layers[0]
+        n_frames = (layer.num_fp() - self.sys_len - layer.fp_carry) // T
+        extra = 0
+        while r + extra < n_frames and fits(r + extra + 1):
+            extra += 1
+        return r + extra if extra else recent_frames
 
     def positions(self) -> dict:
         """Global positions of the kept tokens per layer, on the CPU (for scripts/kv_coverage.py)"""

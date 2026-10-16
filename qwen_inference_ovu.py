@@ -230,7 +230,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True):
+                 compress_timer=True, equal_bytes=False):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -287,6 +287,11 @@ class OfflineVideoEval:
                 adaptive_pooling); van=False: the whole past budget by TaR (adaptive_pooling has no VaN to pool)
             uniform_select: INT KV path: keep the same byte budget of past tokens uniformly spaced over the candidates,
                 without scores (quant_kv method "uniform"; adaptive_pooling has no effect)
+            equal_bytes: INT KV path (kv_bits 4 / 2): when the last compression before the final block keeps every
+                candidate and leaves bytes of the budget unused (tokens evicted earlier cannot come back), keep the
+                frames before the recent ones FP16 instead of quantizing them, as many as the final block leaves room
+                for (QuantizedKVCache.fill_recent_frames). The cache then ends near budget_pre like FP16 eviction
+                instead of below it. Changes no selection: it only applies where nothing is evicted
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
         """
@@ -294,6 +299,9 @@ class OfflineVideoEval:
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
+        if equal_bytes and kv_bits == 16:
+            raise ValueError("equal_bytes fills the INT KV path's byte budget; use it with kv_bits 4 or 2")
+        self.equal_bytes = equal_bytes
         if kv_bits < 16 and kv_budget:
             raise NotImplementedError("kv_budget sets block_size per video; it is not supported with kv_bits < 16")
         if kv_bits == 16 and (compression_method in CORE_METHODS or dump_positions):
@@ -860,11 +868,16 @@ class OfflineVideoEval:
                     target = max(budget_post, budget_pre - remaining * frame_bytes)
                     target_frames = (target / token_bytes - system_size) / T
                     compress_start = time.time()
+                    recent = R
+                    if self.equal_bytes:
+                        # Room the final block leaves: only a compression right before it can fill (<= target)
+                        recent = cache.fill_recent_frames(budget_pre - remaining * frame_bytes, T, R)
+                        entry["fp16_fill_frames"] = recent - R_fp16 if recent != R else 0
                     entry["compressed"] = self._timed_compress(
                         cache.compress,
                         target_bytes=target,
                         token_per_frame=T,
-                        recent_frames=R,
+                        recent_frames=recent,
                         method="uniform" if self.uniform_select else self.compression_method,
                         tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
                     )
@@ -1063,6 +1076,8 @@ class OfflineVideoEval:
                                  and (not e["compressed"] or e["bytes_after_compress"] <= e["target_bytes"])
                                  for e in log),
             )
+            if self.equal_bytes:
+                self.last_stats["fp16_fill_frames"] = max(e.get("fp16_fill_frames", 0) for e in log)
         self._print(f"KV stats: {kv_stats}")
 
         return response
@@ -1171,6 +1186,8 @@ class OfflineVideoEval:
                 "uniform_select": self.uniform_select, "selection": self.selection_label(),
                 "adaptive_pooling_effective": self.adaptive_pooling and self.van and not self.uniform_select}
                if self.kv_bits < 16 else {}),
+            # Only when on, so that the configs without it stay as before
+            **({"equal_bytes": True} if self.equal_bytes else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -1380,6 +1397,11 @@ def build_parser():
     parser.add_argument("--uniform_select", action="store_true",
                         help="With --kv_bits 4/2 and infinipot-v: keep the same byte budget of past tokens uniformly "
                              "spaced, without scores (--adaptive_pooling then has no effect)")
+    parser.add_argument("--equal_bytes", action="store_true",
+                        help="With --kv_bits 4/2: when the compression before the final block keeps every candidate "
+                             "and leaves budget unused, keep the frames before the recent ones FP16 instead of "
+                             "quantizing them, as many as fit, so the cache ends near the FP16 budget like FP16 "
+                             "eviction (no selection changes)")
     parser.add_argument("--recent_fp16_frames", type=int, default=None,
                         help="Recent frames kept in FP16 with --kv_bits 4/2 (default: int(query_ratio * block_size))")
     parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
@@ -1469,6 +1491,7 @@ def main():
         van=args.van == "on",
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
+        equal_bytes=args.equal_bytes,
     )
 
     # Load dataset
