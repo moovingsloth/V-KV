@@ -115,13 +115,18 @@ def summarize_results(results, dataset_name, experiment_config):
     return final_results
 
 
-def save_results(final_results, dataset_name, output_path):
+def save_results(final_results, dataset_name, output_path, args=None):
     """Save results.json (everything), accuracy.json (compatible format) and efficiency.json"""
     os.makedirs(output_path, exist_ok=True)
 
     # Save detailed results
+    repo = git_repo_state()
+    detailed = {**final_results, "git_commit": repo["commit"], "git_dirty": repo["dirty"]}
+    if args is not None:
+        detailed["args"] = {k: v if isinstance(v, (str, int, float, bool, type(None))) else str(v)
+                            for k, v in args.items()}
     with open(os.path.join(output_path, "results.json"), 'w') as f:
-        json.dump(final_results, f, indent=2)
+        json.dump(detailed, f, indent=2)
 
     # Save simple accuracy results (compatible format)
     stats = final_results["accuracy_statistics"]
@@ -133,7 +138,6 @@ def save_results(final_results, dataset_name, output_path):
     else:
         simple_results = {"acc": stats["overall_accuracy"]}
 
-    repo = git_repo_state()
     simple_results["git_commit"] = repo["commit"]
     simple_results["git_dirty"] = repo["dirty"]
     with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
@@ -1182,7 +1186,7 @@ class OfflineVideoEval:
         label = "+".join(name for name, on in (("tar", self.tar), ("van", self.van)) if on)
         return label + "+pool" if self.adaptive_pooling and self.van else label
 
-    def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
+    def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None, args=None):
         """
         Run evaluation on the loaded dataset
 
@@ -1292,7 +1296,7 @@ class OfflineVideoEval:
         final_results = summarize_results(results, dataset_name, experiment_config)
 
         # Save and print results
-        save_results(final_results, dataset_name, output_path)
+        save_results(final_results, dataset_name, output_path, args=args)
         self._print_summary(final_results, dataset_name, output_path, last_question, last_response)
 
         return final_results
@@ -1506,7 +1510,8 @@ def main():
         dataset_name=args.dataset,
         output_dir=args.output_dir,
         exp_tag=args.exp_tag,
-        shard_tag=shard_tag
+        shard_tag=shard_tag,
+        args=vars(args)
     )
     peak = results["efficiency"]["overall"].get("peak_mem_allocated_gib")
     if peak is not None:
