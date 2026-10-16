@@ -9,6 +9,7 @@ This module integrates vision encoding and LLM block processing:
 import os
 import json
 from collections import Counter
+import numpy as np
 import torch
 import time
 from tqdm import tqdm
@@ -41,6 +42,25 @@ GIB = 2 ** 30
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
+
+
+def retained_dump_layers(num_layers):
+    """Layers whose kept tokens --dump_retained_tokens saves: first, middle, last"""
+    return sorted({0, num_layers // 2, num_layers - 1})
+
+
+def vision_token_grid(mrope, token_per_frame):
+    """(frame, row, col) [n_vis] of every vision token from its M-RoPE position ids mrope [3, n_vis] (t, h, w):
+    frame = rank of t among the video's temporal positions, row / col = h / w minus their minimum. Raises if that
+    disagrees with the token order (frame-major, then row-major within the frame)"""
+    t, h, w = (mrope[i].long() for i in range(3))
+    frame = torch.searchsorted(torch.unique(t), t)
+    row, col = h - h.min(), w - w.min()
+    grid_w = int(col.max()) + 1
+    order = frame * token_per_frame + row * grid_w + col
+    if not torch.equal(order, torch.arange(mrope.shape[1], device=mrope.device)):
+        raise RuntimeError("M-RoPE positions of the vision tokens do not follow frame-major, row-major order")
+    return frame, row, col
 
 
 def _compute_accuracy(stats_dict):
@@ -167,6 +187,14 @@ def filter_by_video_list(data, names):
     return kept, [name for name in names if name not in found]
 
 
+def filter_by_question_list(data, question_ids):
+    """(samples whose str(question_id) is in question_ids, listed ids without a sample)"""
+    wanted = set(question_ids)
+    kept = [item for item in data if str(item.get("question_id")) in wanted]
+    found = {str(item.get("question_id")) for item in kept}
+    return kept, [qid for qid in question_ids if qid not in found]
+
+
 def resume_key(video_path, question, question_id=None, choices=None):
     """Identity of a question for resuming: its question_id, else its candidates (MLVU repeats question text on a
     video with other candidates, e.g. ego Q950 / Q937)"""
@@ -230,7 +258,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True):
+                 compress_timer=True, dump_retained_tokens=False):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -289,6 +317,10 @@ class OfflineVideoEval:
                 without scores (quant_kv method "uniform"; adaptive_pooling has no effect)
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
+            dump_retained_tokens: Save the (frame, row, col) of the vision tokens kept after prefill, per question,
+                for retained_dump_layers() x every KV head, split FP16 / quantized, to
+                <output>/retained_tokens/<question_id>.npz (scripts/retained_token_summary.py). Block path only;
+                not with kept_kv_bits / fake_quant_bits
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -337,6 +369,12 @@ class OfflineVideoEval:
             if uniform_select and not (tar and van):
                 raise ValueError("uniform_select does not score tokens; leave tar and van on with it")
         self.tar, self.van, self.uniform_select = tar, van, uniform_select
+        if dump_retained_tokens and (kept_kv_bits < 16 or fake_quant_bits):
+            raise NotImplementedError("dump_retained_tokens splits FP16 / INT storage of kv_bits 16 / 4 / 2; "
+                                      "kept_kv_bits and fake_quant_bits are not supported")
+        self.dump_retained_tokens = dump_retained_tokens
+        self.retained_snapshot = None  # kept token positions at the end of prefill (dump_retained_tokens)
+        self.last_retained = None
         if adaptive_pooling and kv_bits < 16 and (not van or uniform_select):
             print("Note: adaptive pooling pools the VaN scores; with van off / uniform_select it has no effect")
         self.kept_kv_bits = kept_kv_bits
@@ -663,6 +701,13 @@ class OfflineVideoEval:
         
         self.fake_quant = (FakeQuantEviction(self._new_quant_cache(system_size, self.fake_quant_bits),
                                              self.recent_fp16_frames) if self.fake_quant_bits else None)
+        # dump_retained_tokens: global positions [KV heads, cached vision tokens] of the dumped layers' cache, in
+        # cache order (process_kv_cache's kept_indices index the same vision part)
+        track = None
+        if self.dump_retained_tokens:
+            num_layers, num_kv_heads, _ = self._kv_shape()
+            track = {l: torch.empty(num_kv_heads, 0, dtype=torch.long, device=position_ids_full.device)
+                     for l in retained_dump_layers(num_layers)}
 
         # Calculate how many frames to process per block
         # Considering compression: actual new frames = block_size - compress_frame_num (except first block)
@@ -724,7 +769,12 @@ class OfflineVideoEval:
 
             # Update cache
             past_key_values = outputs.past_key_values
-            
+            if track is not None:
+                block_pos = torch.arange(system_size + frame_start * token_per_frame,
+                                         system_size + frame_end * token_per_frame, device=position_ids_full.device)
+                for l in track:
+                    track[l] = torch.cat([track[l], block_pos.expand(track[l].shape[0], -1)], dim=1)
+
             # Step 4: KV cache compression for non-last blocks ("none": chunked full-KV prefill)
             if not is_last_block and self.compression_method != "none":
                 # Calculate remaining frames
@@ -758,10 +808,20 @@ class OfflineVideoEval:
                 if self.fake_quant is not None and kept_indices is not None:
                     self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
                                          token_per_frame)
-            
+                if track is not None and kept_indices is not None:
+                    for l in track:
+                        track[l] = track[l].gather(1, kept_indices[l].to(track[l].device))
+
             # Move to next block
             cur_frame = frame_end
-        
+
+        if track is not None:
+            for l, pos in track.items():
+                if pos.shape[1] != past_key_values.layers[l].keys.shape[2] - system_size:
+                    raise RuntimeError(f"layer {l}: {pos.shape[1]} tracked positions for "
+                                       f"{past_key_values.layers[l].keys.shape[2] - system_size} cached vision tokens")
+            self.retained_snapshot = {l: (pos, None) for l, pos in track.items()}
+
         # Return the last position for generation stage
         return past_key_values, position_ids_full
 
@@ -999,6 +1059,7 @@ class OfflineVideoEval:
                     f"kept KV bits: {self.kept_kv_bits}")
 
         # Step 1: Block-wise Prefill with integrated vision encoding
+        self.retained_snapshot = None
         self.compress_time_s = 0.0
         self._sync()
         prefill_start = time.time()
@@ -1029,6 +1090,8 @@ class OfflineVideoEval:
             if self.dump_positions:
                 self.last_positions = dict(past_key_values.positions(), total_frames=total_frames,
                                            token_per_frame=token_per_frame)
+            if self.dump_retained_tokens:
+                self.retained_snapshot = self.quant_retained_snapshot(past_key_values)
         self._sync()
         decode_start = time.time()
 
@@ -1063,9 +1126,66 @@ class OfflineVideoEval:
                                  and (not e["compressed"] or e["bytes_after_compress"] <= e["target_bytes"])
                                  for e in log),
             )
+        # After the timings: the CPU copies are not part of prefill / decoding
+        if self.retained_snapshot is not None:
+            self.last_retained = self._retained_tokens(self.retained_snapshot, position_ids_full, system_size,
+                                                       token_per_frame, total_frames)
+            self.retained_snapshot = None
         self._print(f"KV stats: {kv_stats}")
 
         return response
+
+    @staticmethod
+    def quant_retained_snapshot(cache):
+        """{layer: (FP16 positions [H, n], quantized positions [1, H, m] or None)} of a QuantizedKVCache's dumped
+        layers. Taken before decoding: generation appends to the FP16 part (fp_positions would then include the
+        question) but never replaces pos; the CPU copies wait until after decoding"""
+        return {l: (cache.layers[l].fp_positions().unsqueeze(0).expand(cache.num_kv_heads, -1), cache.layers[l].pos)
+                for l in retained_dump_layers(len(cache.layers))}
+
+    def _retained_tokens(self, snapshot, position_ids_full, system_size, token_per_frame, total_frames):
+        """
+        Arrays of the vision tokens kept after prefill, from snapshot {layer: (FP16 positions [H, n], quantized
+        positions [1, H, m] or None)} of global token positions: per layer l and KV head h, int16
+        L{l}_H{h}_{fp,quant}_{frame,row,col} from the tokens' M-RoPE position ids (vision_token_grid). System
+        tokens are dropped; at the end of prefill every other cached token is a vision token.
+        """
+        n_vis = total_frames * token_per_frame
+        frame, row, col = vision_token_grid(position_ids_full[:, 0, system_size:system_size + n_vis].cpu(),
+                                            token_per_frame)
+        out = {"layers": np.array(sorted(snapshot), dtype=np.int16), "grid_h": int(row.max()) + 1,
+               "grid_w": int(col.max()) + 1}
+        for l, (fp, quant) in sorted(snapshot.items()):
+            heads = fp.shape[0]
+            parts = {"fp": fp.cpu().long(),
+                     "quant": quant[0].cpu().long() if quant is not None else torch.empty(heads, 0, dtype=torch.long)}
+            for split, pos in parts.items():
+                for h in range(heads):
+                    vis = pos[h][pos[h] >= system_size] - system_size
+                    if vis.numel() and int(vis.max()) >= n_vis:
+                        raise RuntimeError(f"layer {l} head {h}: kept position {int(vis.max()) + system_size} is "
+                                           f"past the {n_vis} vision tokens")
+                    for name, grid in (("frame", frame), ("row", row), ("col", col)):
+                        out[f"L{l}_H{h}_{split}_{name}"] = grid[vis].numpy().astype(np.int16)
+        return out
+
+    def _dump_retained(self, output_path, data_item, result):
+        """<output>/retained_tokens/<question_id>.npz of this question's last_retained"""
+        out_dir = os.path.join(output_path, "retained_tokens")
+        os.makedirs(out_dir, exist_ok=True)
+        qid = data_item.get("question_id")
+        name = str(qid if qid is not None else f"{data_item['video_name']}_{data_item['questions']}")[:200]
+        path = os.path.join(out_dir, name.replace(os.sep, "_") + ".npz")
+        meta = {
+            "question_id": str(qid), "video_name": str(data_item["video_name"]),
+            "duration": str(result.get("duration") or data_item.get("duration") or ""),
+            "correct": bool(result["is_correct"]), "total_frames": int(result["frame_count"]),
+            "token_per_frame": int(result["token_per_frame"]), "kv_bits": self.kv_bits,
+            "num_kv_heads": self._kv_shape()[1],
+        }
+        tmp_path = f"{path}.tmp{os.getpid()}.npz"
+        np.savez_compressed(tmp_path, **meta, **self.last_retained)
+        os.replace(tmp_path, path)
 
     def _sync(self):
         if torch.cuda.is_available():
@@ -1182,7 +1302,7 @@ class OfflineVideoEval:
         label = "+".join(name for name, on in (("tar", self.tar), ("van", self.van)) if on)
         return label + "+pool" if self.adaptive_pooling and self.van else label
 
-    def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
+    def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None, provenance=None):
         """
         Run evaluation on the loaded dataset
 
@@ -1192,6 +1312,7 @@ class OfflineVideoEval:
             output_dir: Directory to save results
             exp_tag: Experiment tag for output naming
             shard_tag: Results go to <exp_tag>/shards/<shard_tag> (merge with scripts/merge_shards.py)
+            provenance: Saved as the top-level "provenance" of results.json (main(): git commit, dirty, args)
 
         Returns:
             Dictionary containing results and accuracy statistics
@@ -1237,9 +1358,12 @@ class OfflineVideoEval:
             if is_first_sample:
                 print(f"Frame count: {frame_count}, Block size: {self.block_size}, Compress frames: {self.compress_frame_num}")
                 print(f"Using {'Block Processing' if use_block_processing else 'Standard Generation'}")
+            if self.dump_retained_tokens and not use_block_processing:
+                print(f"Note: no retained token dump for {data_item.get('question_id')} (standard generation)")
 
             self.last_stats = {}
             self.last_positions = None
+            self.last_retained = None
             response = self.block_process(inputs) if use_block_processing else self.generate(inputs)
             self._sync()
             inference_time = time.time() - start_time
@@ -1279,6 +1403,8 @@ class OfflineVideoEval:
                 result["duration"] = data_item.get("duration")
             if self.last_positions is not None:
                 self._dump_positions(output_path, data_item["video_name"], result)
+            if self.last_retained is not None:
+                self._dump_retained(output_path, data_item, result)
             results.append(result)
             with open(partial_path, "a") as f:
                 f.write(json.dumps(result) + "\n")
@@ -1290,6 +1416,8 @@ class OfflineVideoEval:
         experiment_config = self.experiment_config(dataset_name)
         experiment_config["weights_mem_gib"] = self.weights_mem_gib
         final_results = summarize_results(results, dataset_name, experiment_config)
+        if provenance is not None:
+            final_results = {"provenance": provenance, **final_results}
 
         # Save and print results
         save_results(final_results, dataset_name, output_path)
@@ -1398,6 +1526,10 @@ def build_parser():
     parser.add_argument("--dump_positions", type=int, default=0,
                         help="With --kv_bits 4/2: save the kept token positions of this many videos to "
                              "<output>/positions for scripts/kv_coverage.py")
+    parser.add_argument("--dump_retained_tokens", action="store_true",
+                        help="Save the (frame, row, col) of the vision tokens kept after prefill, per question, for "
+                             "layers 0, L//2, L-1 x every KV head (FP16 / quantized apart) to "
+                             "<output>/retained_tokens/<question_id>.npz; scripts/retained_token_summary.py")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
                              "their torch.cuda.synchronize() calls")
@@ -1417,6 +1549,9 @@ def build_parser():
     parser.add_argument("--video_list", type=str, default=None,
                         help="File with one video_name (Video-MME: YouTube id) per line; only those videos' samples "
                              "are evaluated (applied before sharding)")
+    parser.add_argument("--question_list", type=str, default=None,
+                        help="File with one question_id per line; only those questions are evaluated (after "
+                             "--video_list, before sharding)")
     parser.add_argument("--num_shards", type=int, default=1,
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
@@ -1429,6 +1564,9 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
+    # At start: the code that runs, not the tree when results are saved
+    repo = git_repo_state()
+    provenance = {"git_commit": repo["commit"], "git_dirty": repo["dirty"], "args": vars(args)}
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1469,6 +1607,7 @@ def main():
         van=args.van == "on",
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
+        dump_retained_tokens=args.dump_retained_tokens,
     )
 
     # Load dataset
@@ -1481,6 +1620,13 @@ def main():
               f"the dataset{': ' + ', '.join(missing[:10]) if missing else ''})")
         if not dataset.data:
             raise SystemExit(f"--video_list {args.video_list} matches no sample of {args.dataset}")
+    if args.question_list:
+        total = len(dataset)
+        dataset.data, missing = filter_by_question_list(dataset.data, read_video_list(args.question_list))
+        print(f"Question list {args.question_list}: {len(dataset)} of {total} samples ({len(missing)} listed "
+              f"questions not found{': ' + ', '.join(missing[:10]) if missing else ''})")
+        if not dataset.data:
+            raise SystemExit(f"--question_list {args.question_list} matches no sample of {args.dataset}")
     shard_tag = None
     if args.num_shards > 1:
         total = len(dataset)
@@ -1506,7 +1652,8 @@ def main():
         dataset_name=args.dataset,
         output_dir=args.output_dir,
         exp_tag=args.exp_tag,
-        shard_tag=shard_tag
+        shard_tag=shard_tag,
+        provenance=provenance,
     )
     peak = results["efficiency"]["overall"].get("peak_mem_allocated_gib")
     if peak is not None:
