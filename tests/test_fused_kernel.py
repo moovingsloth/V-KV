@@ -316,10 +316,10 @@ class TestFusedKernel(unittest.TestCase):
 class TestFusedLayer(unittest.TestCase):
     """QuantKVLayer.attend with fused_attn on vs off after real compressions"""
 
-    def _cache(self, quantizer, bits, fused, dtype):
-        kw = {}
+    def _cache(self, quantizer, bits, fused, dtype, **extra):
+        kw = dict(extra)
         if quantizer == "oscar":
-            kw = dict(oscar_rot_k=torch.stack([_random_rotation(1), _random_rotation(2)]),
+            kw.update(oscar_rot_k=torch.stack([_random_rotation(1), _random_rotation(2)]),
                       oscar_rot_v=torch.stack([_random_rotation(3), _random_rotation(4)]))
         cache = QuantizedKVCache(2, H, D, bits, sys_len=9, quantizer=quantizer, fused_attn=fused,
                                  fp_elem_bytes=torch.finfo(dtype).bits // 8, kivi_residual=24, **kw)
@@ -359,6 +359,49 @@ class TestFusedLayer(unittest.TestCase):
                         tol = BF16_TOL if dtype == torch.bfloat16 else ATOL
                         self.assertLessEqual(e[0], tol, tag)
                         self.assertLessEqual(e[1], tol, tag)
+
+    def test_kivi_g64_and_equal_bytes(self):
+        # --kivi_group_size 64 (2 value groups per row, key group shift 6) and the extra FP16 frames that
+        # --equal_bytes keeps at the last compression (fill_recent_frames), fused vs the PyTorch path
+        T = 24
+        for quantizer, bits, extra in (("kivi", 4, dict(kivi_group_size=64)), ("kivi", 2, dict(kivi_group_size=64)),
+                                       ("oscar", 2, {}), ("oscar", 4, {})):
+            outs, fills = [], []
+            for fused in (False, True):
+                torch.manual_seed(0)
+                cache = self._cache(quantizer, bits, fused, torch.float16, **extra)
+                g = torch.Generator().manual_seed(12)
+                for block in range(3):
+                    n = (9 if block == 0 else 0) + 40 * T
+                    k = (torch.randn(1, H, n, D, generator=g) * 2 + 1).half().cuda()
+                    v = torch.randn(1, H, n, D, generator=g).half().cuda()
+                    for l in range(2):
+                        cache.update(k, v, l)
+                    if block < 2:
+                        cache.compress(cache.nbytes() // 2, T, 2, "infinipot-v", 0.4)
+                    else:  # room left: equal bytes keeps frames before the recent ones FP16 (18-25 of 42 here),
+                        # the older new frames are quantized without eviction
+                        fill = cache.nbytes() * 3 // 4
+                        recent = cache.fill_recent_frames(fill, T, 2)
+                        fills.append(recent)
+                        cache.compress(fill, T, recent, "infinipot-v", 0.4)
+                res = []
+                for sq in (13, 1, 1):
+                    k = torch.randn(1, H, sq, D, generator=g).half().cuda()
+                    q = torch.randn(1, H * GROUP, sq, D, generator=g).half().cuda()
+                    cache.update(k, k, 0)
+                    res.append(cache.layers[0].attend(q, 1 / math.sqrt(D)))
+                outs.append((res, cache.nbytes(), cache.layers[0].num_quant(), cache.layers[0].num_fp()))
+                self.assertGreater(cache.layers[0].num_quant(), 0)
+            tag = f"{quantizer} INT{bits} {extra} recent frames {fills}"
+            self.assertGreater(fills[0], 2, tag)  # equal bytes added FP16 frames
+            self.assertEqual(fills[0], fills[1], tag)
+            self.assertEqual(outs[0][1:], outs[1][1:], tag)  # same bytes, quantized / FP16 tokens
+            for a, b in zip(outs[0][0], outs[1][0]):
+                e = _err(b, a)
+                print(f"FUSED_ERR eqb {tag} sq={a.shape[1]}: fused-torch abs {e[0]:.2e} rel {e[1]:.2e}", flush=True)
+                self.assertLessEqual(e[0], ATOL, tag)
+                self.assertLessEqual(e[1], ATOL, tag)
 
     def test_long_calls_keep_tiled_path(self):
         cache = self._cache("kivi", 4, True, torch.float16)

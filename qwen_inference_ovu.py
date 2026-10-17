@@ -1459,9 +1459,11 @@ def build_parser():
     parser.add_argument("--compress_ratio", type=float, default=0.75,
                         help="|C| / |M| with --kv_budget")
 
-    parser.add_argument("--fused_kv_attn", action="store_true",
+    parser.add_argument("--fused_kv_attn", "--fused", action="store_true",
                         help="With --kv_bits 4/2: attend over the INT codes with the fused CUDA kernel (fused_kv.py) in "
-                             "calls of at most --fused_max_q queries (question prefill, decode); same kept tokens")
+                             "calls of at most --fused_max_q queries (question prefill, decode); same kept tokens and "
+                             "kv_bytes. Off by default. Needs the JIT build environment (scripts/fused_env.sh; "
+                             "eval_ovu_slurm.sbatch sources it when --fused / --fused_kv_attn is among its args)")
     parser.add_argument("--fused_max_q", type=int, default=512,
                         help="Longest attention call (queries) that uses the fused kernel; longer ones (video blocks) "
                              "keep the tiled dequantize + FlashAttention path")

@@ -27,6 +27,21 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
     echo "Python not found: $PYTHON_BIN. Run bash scripts/setup_env.sh." >&2
     exit 1
 fi
+# --fused / --fused_kv_attn: toolchain of the fused KV kernel's JIT build (scripts/fused_env.sh keeps the PYTHON_BIN
+# exported above). One build dir per worktree (FUSED_EXT_DIR, default kivi-build/ext-<worktree dir name>), so
+# checkouts with other kernel sources never load or overwrite each other's .so.
+for arg in "$@"; do
+    if [[ "$arg" == --fused || "$arg" == --fused_kv_attn ]]; then
+        export FUSED_EXT_DIR="${FUSED_EXT_DIR:-/data/dlehddnjs245/cache/kivi-build/ext-$(basename "$PWD")}"
+        case "$FUSED_EXT_DIR" in
+            /data/dlehddnjs245/*) ;;
+            *) echo "FUSED_EXT_DIR must be under /data/dlehddnjs245: $FUSED_EXT_DIR" >&2; exit 1 ;;
+        esac
+        source scripts/fused_env.sh
+        echo "fused KV kernel: CUDA_HOME=$CUDA_HOME FUSED_EXT_DIR=$FUSED_EXT_DIR"
+        break
+    fi
+done
 
 MODEL="${MODEL:-Qwen/Qwen2.5-VL-7B-Instruct}"
 DATASET="${DATASET:-videomme}"
