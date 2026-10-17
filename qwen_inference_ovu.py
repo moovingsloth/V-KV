@@ -11,6 +11,7 @@ import json
 from collections import Counter
 import torch
 import time
+from contextlib import nullcontext
 from tqdm import tqdm
 from transformers import Qwen2VLForConditionalGeneration, AutoProcessor, Qwen2_5_VLForConditionalGeneration
 from transformers import DynamicCache
@@ -25,6 +26,7 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from provenance import git_info
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
+from profile_eff import DEFAULT_FLOPS_Q_CHUNK, EffProfiler
 
 
 def git_repo_state(path=None):
@@ -206,6 +208,15 @@ def is_finished(data_item, done, legacy):
         legacy[pair] -= 1
         return True
     return False
+
+
+def select_videos_per_duration(data, videos_per_duration):
+    """First `videos_per_duration` videos (by Video-MME video_id, else video name) of each duration, all questions"""
+    videos = {}
+    for item in data:
+        videos.setdefault(item.get("duration"), set()).add(item.get("video_id") or item["video_name"])
+    keep = {(duration, video) for duration, ids in videos.items() for video in sorted(ids)[:videos_per_duration]}
+    return [item for item in data if (item.get("duration"), item.get("video_id") or item["video_name"]) in keep]
 
 
 class OfflineVideoEval:
@@ -406,6 +417,7 @@ class OfflineVideoEval:
         self.model = model
         self.processor = processor
         self.verbose = verbose
+        self.profiler = None  # EffProfiler with --profile_eff (enable_profiling)
 
         # Initialize model
         if self.model is None:
@@ -421,6 +433,18 @@ class OfflineVideoEval:
                                                     num_layers, head_dim)
         self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
+    def enable_profiling(self, out_dir, torch_videos=3, flops_samples=3, meta=None,
+                         flops_q_chunk=DEFAULT_FLOPS_Q_CHUNK):
+        """--profile_eff: efficiency instrumentation (profile_eff.py) for every following question"""
+        weights = int(self.weights_mem_gib * GIB) if self.weights_mem_gib is not None else None
+        self.profiler = EffProfiler(self.model, out_dir, weights, torch_videos, flops_samples, meta,
+                                    flops_q_chunk).install()
+        return self.profiler
+
+    def _profile(self, name, *args):
+        """Profiling context EffProfiler.<name>(*args) with --profile_eff; a no-op otherwise"""
+        return nullcontext() if self.profiler is None else getattr(self.profiler, name)(*args)
+
     def _print(self, message):
         if self.verbose:
             print(f">>> {message}", flush=True)
@@ -719,10 +743,11 @@ class OfflineVideoEval:
             is_last_block = (frame_end >= total_frames)
             
             # Step 1: Vision encoding for this block of frames
-            block_video_embeds = self._visual_encoding_block(
-                pixel_values_videos, video_grid_thw, 
-                frame_start, frame_end, total_frames
-            )
+            with self._profile("phase", "vision", past_key_values):
+                block_video_embeds = self._visual_encoding_block(
+                    pixel_values_videos, video_grid_thw, 
+                    frame_start, frame_end, total_frames
+                )
             block_video_embeds = block_video_embeds.to(system_embeds.device, system_embeds.dtype)
             
             # Step 2: Prepare inputs_embeds for this block
@@ -745,7 +770,8 @@ class OfflineVideoEval:
             # Step 3: LLM forward for this block
             # The language model alone: prefill logits are unused, and Qwen2-VL in transformers 4.57 has no
             # logits_to_keep, so the LM head would materialize block_tokens x vocab logits.
-            with torch.inference_mode():
+            with torch.inference_mode(), self._profile("phase", "lm_block", past_key_values), \
+                    self._profile("flops", "block", True, past_key_values, block_inputs_embeds.shape[1]):
                 outputs = self.model.model(
                     position_ids=position_ids,
                     past_key_values=past_key_values,
@@ -769,26 +795,27 @@ class OfflineVideoEval:
                 
                 # Apply KV cache compression
                 n_vis_before = past_key_values.get_seq_length() - system_size
-                past_key_values, kept_indices = self._timed_compress(
-                    process_kv_cache,
-                    past_key_values=past_key_values,
-                    model=self.model,
-                    system_size=system_size,
-                    inst_size=inst_size,
-                    token_per_frame=token_per_frame,
-                    compress_frame_num=compress_frame_num,
-                    method=self.compression_method,
-                    tar_ratio=self.tar_ratio,
-                    query_ratio=self.query_ratio,
-                    adaptive_pooling=self.adaptive_pooling,
-                    is_first_block=is_first_block,
-                    is_last_block=is_last_block,
-                    per_frame=self.per_frame,
-                    quantizer=quantizer
-                )
-                if self.fake_quant is not None and kept_indices is not None:
-                    self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
-                                         token_per_frame)
+                with self._profile("phase", "compress", past_key_values):
+                    past_key_values, kept_indices = self._timed_compress(
+                        process_kv_cache,
+                        past_key_values=past_key_values,
+                        model=self.model,
+                        system_size=system_size,
+                        inst_size=inst_size,
+                        token_per_frame=token_per_frame,
+                        compress_frame_num=compress_frame_num,
+                        method=self.compression_method,
+                        tar_ratio=self.tar_ratio,
+                        query_ratio=self.query_ratio,
+                        adaptive_pooling=self.adaptive_pooling,
+                        is_first_block=is_first_block,
+                        is_last_block=is_last_block,
+                        per_frame=self.per_frame,
+                        quantizer=quantizer
+                    )
+                    if self.fake_quant is not None and kept_indices is not None:
+                        self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
+                                             token_per_frame)
             
             # Move to next block
             cur_frame = frame_end
@@ -898,14 +925,15 @@ class OfflineVideoEval:
                         # Room the final block leaves: only a compression right before it can fill (<= target)
                         recent = cache.fill_recent_frames(budget_pre - remaining * frame_bytes, T, R)
                         entry["fp16_fill_frames"] = recent - R_fp16 if recent != R else 0
-                    entry["compressed"] = self._timed_compress(
-                        cache.compress,
-                        target_bytes=target,
-                        token_per_frame=T,
-                        recent_frames=recent,
-                        method="uniform" if self.uniform_select else self.compression_method,
-                        tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
-                    )
+                    with self._profile("phase", "compress", cache):
+                        entry["compressed"] = self._timed_compress(
+                            cache.compress,
+                            target_bytes=target,
+                            token_per_frame=T,
+                            recent_frames=recent,
+                            method="uniform" if self.uniform_select else self.compression_method,
+                            tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
+                        )
                     used = cache.nbytes()
                     if entry["compressed"] and used > target:
                         raise RuntimeError(f"KV cache {used} B after compression exceeds the target {target} B")
@@ -922,9 +950,10 @@ class OfflineVideoEval:
                         f"kv_bits={self.kv_bits})")
                 frame_end = cur_frame + frames_in_block
 
-                block_video_embeds = self._visual_encoding_block(
-                    pixel_values_videos, video_grid_thw, cur_frame, frame_end, total_frames
-                ).to(system_embeds.device, system_embeds.dtype)
+                with self._profile("phase", "vision", cache):
+                    block_video_embeds = self._visual_encoding_block(
+                        pixel_values_videos, video_grid_thw, cur_frame, frame_end, total_frames
+                    ).to(system_embeds.device, system_embeds.dtype)
                 if cur_frame == 0:
                     block_inputs_embeds = torch.cat([system_embeds, block_video_embeds.unsqueeze(0)], dim=1)
                     token_start = 0
@@ -934,12 +963,14 @@ class OfflineVideoEval:
                 token_end = system_size + frame_end * T
 
                 # Language model only: Qwen2-VL ignores logits_to_keep in transformers 4.57
-                self.model.model(
-                    position_ids=position_ids_full[:, :, token_start:token_end],
-                    past_key_values=cache,
-                    inputs_embeds=block_inputs_embeds,
-                    use_cache=True,
-                )
+                with self._profile("phase", "lm_block", cache), \
+                        self._profile("flops", "block", True, cache, block_inputs_embeds.shape[1]):
+                    self.model.model(
+                        position_ids=position_ids_full[:, :, token_start:token_end],
+                        past_key_values=cache,
+                        inputs_embeds=block_inputs_embeds,
+                        use_cache=True,
+                    )
                 del block_video_embeds, block_inputs_embeds
 
                 entry.update(frame_end=frame_end, bytes_after_insert=cache.nbytes(),
@@ -984,8 +1015,10 @@ class OfflineVideoEval:
         eos_token_id = getattr(self.processor.tokenizer, 'eos_token_id', self.DEFAULT_EOS_TOKEN_ID)
         
         # Generation loop
-        for _ in range(self.MAX_GEN_TOKENS):
-            with torch.no_grad():
+        for step in range(self.MAX_GEN_TOKENS):
+            # --profile_eff counts the FLOPs of the second step, the first single-token one
+            with torch.no_grad(), self._profile("flops", "decode", step == 1, past_key_values,
+                                                input_ids_current.shape[1]):
                 outputs = self.model(input_ids_current, past_key_values=past_key_values, position_ids=position_ids)
             
             past_key_values = outputs[1]
@@ -1069,9 +1102,12 @@ class OfflineVideoEval:
                                            token_per_frame=token_per_frame)
         self._sync()
         decode_start = time.time()
+        if self.profiler is not None:
+            self.profiler.kv_snapshot(past_key_values)
 
         # Step 2: Generation Stage
-        response = self._generation_stage(inputs, past_key_values, position_ids_full)
+        with self._profile("phase", "decode", past_key_values):
+            response = self._generation_stage(inputs, past_key_values, position_ids_full)
         self._sync()
 
         self.last_stats = {
@@ -1262,6 +1298,8 @@ class OfflineVideoEval:
             question_text = format_question(data_item, dataset_name)
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
+            if self.profiler is not None:
+                self.profiler.begin_sample(data_item)
             inputs = self.prepare_video_input(data_item["video"], question_text, is_first_sample)
 
             # Choose and run inference method
@@ -1324,6 +1362,8 @@ class OfflineVideoEval:
                 result["duration"] = data_item.get("duration")
             if self.last_positions is not None:
                 self._dump_positions(output_path, data_item["video_name"], result)
+            if self.profiler is not None:
+                self.profiler.end_sample(result)
             results.append(result)
             with open(partial_path, "a") as f:
                 result.update(git_info())
@@ -1339,6 +1379,8 @@ class OfflineVideoEval:
 
         # Save and print results
         save_results(final_results, dataset_name, output_path)
+        if self.profiler is not None:
+            print(f"Efficiency profile: {self.profiler.write_summary()}")
         self._print_summary(final_results, dataset_name, output_path, last_question, last_response)
 
         return final_results
@@ -1480,6 +1522,25 @@ def build_parser():
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
                         help="Shard evaluated by this process")
+
+    # Efficiency profiling (profile_eff.py)
+    parser.add_argument("--profile_eff", action="store_true",
+                        help="Record per-question time / memory / FLOPs / kernel profiles in result['profile'] and "
+                             "<profile_out>/profile_eff.jsonl")
+    parser.add_argument("--profile_videos_per_duration", type=int, default=0,
+                        help="Keep only the first N videos (by video id) of each duration, all their questions "
+                             "(0: all; applied before sharding)")
+    parser.add_argument("--profile_torch_videos", type=int, default=3,
+                        help="Run torch.profiler on one question of each of the first N videos (--profile_eff)")
+    parser.add_argument("--profile_flops_samples", type=int, default=3,
+                        help="Count FLOPs of one prefill block and one decode step in the first N questions "
+                             "(--profile_eff)")
+    parser.add_argument("--profile_flops_q_chunk", type=int, default=DEFAULT_FLOPS_Q_CHUNK,
+                        help="Queries per step of the math attention that runs while FLOPs are counted (fp32 scores "
+                             "[heads, chunk, k_len]); lower it if FLOP counting runs out of memory. The counted FLOPs "
+                             "do not depend on it (--profile_eff)")
+    parser.add_argument("--profile_out", type=str, default=None,
+                        help="Directory of profile_eff.jsonl and the summary (default: the run's output directory)")
     return parser
 
 
@@ -1488,6 +1549,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
+    if args.profile_flops_q_chunk < 1:
+        parser.error("--profile_flops_q_chunk must be >= 1")
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1543,12 +1606,25 @@ def main():
               f"the dataset{': ' + ', '.join(missing[:10]) if missing else ''})")
         if not dataset.data:
             raise SystemExit(f"--video_list {args.video_list} matches no sample of {args.dataset}")
+    if args.profile_videos_per_duration > 0:
+        total = len(dataset)
+        dataset.data = select_videos_per_duration(dataset.data, args.profile_videos_per_duration)
+        print(f"First {args.profile_videos_per_duration} videos per duration: {len(dataset)} of {total} samples")
     shard_tag = None
     if args.num_shards > 1:
         total = len(dataset)
         dataset.data = shard_by_video(dataset.data, args.num_shards, args.shard_index)
         shard_tag = f"shard_{args.shard_index:02d}_of_{args.num_shards:02d}"
         print(f"Shard {args.shard_index}/{args.num_shards}: {len(dataset)} of {total} samples")
+    if args.profile_eff:
+        evaluator.enable_profiling(
+            args.profile_out or evaluator.output_path(args.output_dir, args.exp_tag, shard_tag),
+            torch_videos=args.profile_torch_videos, flops_samples=args.profile_flops_samples,
+            flops_q_chunk=args.profile_flops_q_chunk,
+            meta={"setting": args.exp_tag, "model": args.model_path.rstrip("/").split("/")[-1],
+                  "kv_bits": args.kv_bits, "kv_quantizer": args.kv_quantizer, "fake_quant_bits": args.fake_quant_bits,
+                  "compression_method": args.compression_method,
+                  "block_size": args.block_size, "compress_frame_num": args.compress_frame_num})
 
     if args.verbose:
         print(f"Dataset: {args.dataset}")

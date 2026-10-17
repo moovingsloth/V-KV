@@ -64,6 +64,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
                 "video": video_path,
                 "subtitle": os.path.join(self.data_path, "subtitle", f"{video_ytid}.srt"),
                 "video_name": video_ytid,
+                "video_id": item.get("video_id"),  # "001".."900", the benchmark's video order
                 "answer": item["answer"],
                 "duration": item["duration"],
                 "task_type": item["task_type"],

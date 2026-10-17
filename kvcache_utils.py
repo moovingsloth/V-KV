@@ -181,6 +181,9 @@ def process_kv_cache(
             indices into the vision tokens before compression, or None if nothing was compressed
     """
     
+    # Imported here: quant_kv imports this module (pooling helpers), so a module-level import would be circular
+    from quant_kv import profile_begin, profile_end
+
     if compress_frame_num <= 0:
         return past_key_values, None
     
@@ -203,6 +206,7 @@ def process_kv_cache(
     kept_indices = []
     # Process each layer
     for layer_idx in range(num_layers):
+        region = profile_begin("score")  # --profile_eff only
 
         # Layer-Adaptive Pooling
         if adaptive_pooling:
@@ -301,6 +305,9 @@ def process_kv_cache(
         else:
             raise ValueError(f"Unknown compression method: {method}. Available methods: 'swa', 'uniform', 'tar', 'val_norm', 'tar_val'")
         
+        profile_end(region)
+        region = profile_begin("gather")
+
         # Apply compression using advanced indexing
         batch_indices = torch.zeros_like(all_indices)
         head_indices = torch.arange(num_heads, device=key_states.device).unsqueeze(1).expand(-1, all_indices.size(1))
@@ -324,5 +331,6 @@ def process_kv_cache(
         past_key_values.layers[layer_idx].keys = new_k
         past_key_values.layers[layer_idx].values = new_v
         kept_indices.append(all_indices)
+        profile_end(region)
 
     return past_key_values, kept_indices
