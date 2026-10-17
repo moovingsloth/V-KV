@@ -178,8 +178,9 @@ class TestKeptKVEndToEnd(unittest.TestCase):
             self._evaluator(kept_kv_bits=4, kv_bits=4)
         with self.assertRaises(ValueError):  # both quantize the FP16 eviction path
             self._evaluator(kept_kv_bits=4, fake_quant_bits=2)
-        with self.assertRaises(NotImplementedError):  # KeptKVQuantizer is minmax only
-            self._evaluator(kept_kv_bits=4, kv_quantizer="oscar", oscar_rotation_dir="unused")
+        with self.assertRaises(NotImplementedError):  # KeptKVQuantizer is minmax only (oscar: real storage)
+            self._evaluator(kept_kv_bits=4, kv_quantizer="oscar", oscar_rotation_dir="unused",
+                            kept_kv_storage="simulated")
         self.assertEqual(self._evaluator(kept_kv_bits=4).experiment_config("videomme")["kv_quantizer"], "minmax")
         self._evaluator(kept_kv_bits=4, adaptive_pooling=True)  # pooling works: the FP16 selection is unchanged
 

@@ -52,9 +52,15 @@ scores is method "uniform".
 
 FakeQuantEviction applies either quantizer to the FP16 eviction path without changing what it keeps (equal-token
 control: the same tokens as FP16 InfiniPot-V, but the older ones go through quantize -> dequantize once).
+
+KeptKVCache (--kept_kv_bits with --kv_bits 16, docs/kept_kv_real.md) stores the tokens FP16 eviction keeps as real
+INT codes with any quantizer: kvcache_utils.process_kv_cache selects on its dequantized FP16 view, the kept tokens are
+quantized once (KIVI: key groups of consecutive kept tokens per head, kivi_quantize_keys_ragged) and attention is
+QuantKVLayer.attend. KeptKVQuantizer simulates the same for minmax on a DynamicCache.
 """
 
 import math
+import types
 import weakref
 from typing import Optional
 
@@ -1186,6 +1192,288 @@ class KeptKVQuantizer:
             kv_bytes=fp_bytes + q_bytes + stat_bytes,
             kv_bytes_if_fp16=stats["kv_bytes"],
         )
+        return stats
+
+
+def kivi_quantize_keys_ragged(k: torch.Tensor, start: torch.Tensor, end: torch.Tensor, bits: int, group_size: int):
+    """
+    kivi_quantize_keys over a different range of slots in every head: head h quantizes slots start[h] .. end[h] - 1
+    of k [1, H, n, D] in groups of `group_size` consecutive slots from start[h]; its last group may be shorter, and
+    every group's statistics cover only its own slots. Full groups get exactly kivi_quantize_keys' codes and stats.
+
+    Returns packed [1, H, n, D * bits / 8] (0 outside the ranges), scale / zero [1, H, n_groups, D] (STAT_DTYPE),
+    lengths [H, n_groups] (tokens of each group; 0 = the head has no such group) and the group of each slot
+    [1, H, n] (n_groups outside the ranges).
+    """
+    _, H, n, D = k.shape
+    qmax = (1 << bits) - 1
+    slot = torch.arange(n, device=k.device).view(1, -1)
+    rel = slot - start.view(-1, 1)
+    valid = (rel >= 0) & (slot < end.view(-1, 1))
+    span = (end - start).clamp_min(0)
+    n_groups = -(-int(span.max()) // group_size) if H else 0
+    group = torch.where(valid, rel.div(group_size, rounding_mode="floor"), n_groups).unsqueeze(0)  # [1, H, n]
+    idx = group.unsqueeze(-1).expand(-1, -1, -1, D)
+    kf = k.float()
+    stat_max = torch.finfo(STAT_DTYPE).max
+    # One extra row collects the slots outside the ranges
+    lo = kf.new_full((1, H, n_groups + 1, D), float("inf")).scatter_reduce_(2, idx, kf, "amin")
+    hi = kf.new_full((1, H, n_groups + 1, D), float("-inf")).scatter_reduce_(2, idx, kf, "amax")
+    lo, hi = lo.clamp(-stat_max, stat_max), hi.clamp(-stat_max, stat_max)
+    zero = lo.to(STAT_DTYPE)
+    scale = ((hi - zero.float()) / qmax).clamp(max=stat_max).to(STAT_DTYPE)
+    codes = ((kf - zero.float().gather(2, idx)) / scale.float().gather(2, idx).clamp_min(1e-12)).round_().clamp_(0, qmax)
+    codes = codes.masked_fill_(~valid.view(1, H, n, 1), 0).to(torch.uint8)
+    g = torch.arange(n_groups, device=k.device).view(1, -1)
+    lengths = (span.view(-1, 1) - g * group_size).clamp(0, group_size)
+    return pack_codes(codes, bits), scale[:, :, :n_groups], zero[:, :, :n_groups], lengths, group
+
+
+class _KeptFP16ViewLayer:
+    """
+    One layer of KeptKVCache.fp16_view(): keys / values are the FP16 cache of InfiniPot-V's eviction path, dequantized
+    on first access; the compressed tensors process_kv_cache assigns back are dropped (KeptKVCache.keep applies its
+    kept indices to the real storage), so only one layer's view is alive at a time.
+    """
+
+    def __init__(self, layer: "KeptKVLayer"):
+        self._layer, self._kv = layer, None
+
+    def _get(self, i):
+        if self._kv is None:
+            self._kv = self._layer.fp16_kv()
+        return self._kv[i]
+
+    def _drop(self, _):
+        self._kv = None
+
+    keys = property(lambda self: self._get(0), _drop)
+    values = property(lambda self: self._get(1), _drop)
+
+
+class KeptKVLayer(QuantKVLayer):
+    """
+    One layer of KeptKVCache. Per head, in temporal order like the FP16 eviction cache (no positions are stored):
+        fp_k / fp_v [1, H, L_fp, D]: system tokens, then the vision tokens not quantized yet (the block appended since
+            the last compression; after finalize the KIVI leftover of < kivi_group_size tokens), then text
+        k_codes / v_codes [1, H, N, D * bits / 8] uint8: the N quantized vision tokens kept, before the FP16 ones
+    "minmax" / "oscar": per-token scale / zero point [1, H, N, groups] as in QuantKVLayer (k_mean / k_std: the key
+    channel statistics, fixed at the first compression). "kivi": v_scale / v_zero per token [1, H, N, D / G]; the key
+    groups are flat over the heads, head 0's first, each head's in temporal order: k_scale / k_zero [n_groups, D]
+    (STAT_DTYPE) and k_glen [n_groups] int32, the live tokens of each group (a group's tokens are consecutive in its
+    head's sequence and its statistics stay while one of them is live).
+    """
+
+    def __init__(self, cache: "KeptKVCache", layer_idx: int = 0):
+        super().__init__(cache, layer_idx)
+        self.k_glen = None
+
+    def num_quant(self) -> int:
+        return 0 if self.k_codes is None else self.k_codes.shape[2]
+
+    def _tensors(self):
+        return super()._tensors() + [self.k_glen]
+
+    def dequant_range(self, start: int, end: int, dtype):
+        if self.cache.quantizer != "kivi":
+            return super().dequant_range(start, end, dtype)
+        cache = self.cache
+        rows = self._kivi_group_rows(start, end)
+        k = kivi_dequantize_keys(self.k_codes[:, :, start:end], self.k_scale[rows], self.k_zero[rows], cache.bits,
+                                 dtype)
+        v = dequantize_groups(self.v_codes[:, :, start:end], self.v_scale[:, :, start:end],
+                              self.v_zero[:, :, start:end], cache.bits, dtype, cache.group_size)
+        return k, v
+
+    def _kivi_group_rows(self, start: int, end: int):
+        """Row in k_scale / k_zero of stored tokens [start, end) of every head -> [1, H, end - start] long"""
+        H, N = self.k_codes.shape[1], self.num_quant()
+        flat = (torch.arange(H, device=self.k_codes.device).view(1, -1, 1) * N
+                + torch.arange(start, end, device=self.k_codes.device).view(1, 1, -1))
+        return torch.searchsorted(self.k_glen.long().cumsum(0), flat, right=True)
+
+    def fp16_kv(self, dtype=None):
+        """[system | stored tokens dequantized | FP16 tokens] keys, values [1, H, L, D] in the model dtype"""
+        dtype = self.fp_k.dtype if dtype is None else dtype
+        s = min(self.cache.sys_len, self.num_fp())
+        if self.num_quant() == 0:
+            return self.fp_k.to(dtype), self.fp_v.to(dtype)
+        k, v = self.dequant_range(0, self.num_quant(), dtype)
+        return (torch.cat([self.fp_k[:, :, :s].to(dtype), k, self.fp_k[:, :, s:].to(dtype)], dim=2),
+                torch.cat([self.fp_v[:, :, :s].to(dtype), v, self.fp_v[:, :, s:].to(dtype)], dim=2))
+
+    def keep(self, idx: torch.Tensor, n_tail: int = 0):
+        """
+        Apply FP16 eviction's selection. idx [H, K] (sorted per head): kept slots of the vision sequence [stored
+        tokens | FP16 vision tokens except the last n_tail]. Stored tokens are only gathered; kept FP16 tokens are
+        quantized (once) and appended in order; the others are dropped. The last n_tail FP16 vision tokens stay FP16.
+        """
+        cache = self.cache
+        s, N = cache.sys_len, self.num_quant()
+        fp_k, fp_v = self.fp_k[:, :, s:], self.fp_v[:, :, s:]
+        D = self.fp_k.shape[3]
+        idx = idx.unsqueeze(0).long()
+        stored = idx < N  # a prefix of every head's row
+        n_stored = stored.sum(dim=2)[0]
+        new_idx = (idx - N).clamp_min(0).unsqueeze(-1).expand(-1, -1, -1, D)
+        new_k, new_v = fp_k.gather(2, new_idx), fp_v.gather(2, new_idx)
+        if cache.needs_key_stats and self.k_mean is None and fp_k.shape[2] > 1:
+            # From every FP16 candidate of the first compression (KeptKVQuantizer._new_tokens, QuantKVLayer.compress)
+            self._fix_key_stats(fp_k)
+
+        names = ("k_codes", "k_scale", "k_zero", "v_codes", "v_scale", "v_zero")
+        per_token = (0, 3, 4, 5) if cache.quantizer == "kivi" else range(6)
+        if cache.quantizer == "kivi":
+            K = idx.shape[2]
+            k_codes, k_scale, k_zero, lengths, _ = kivi_quantize_keys_ragged(
+                new_k, n_stored, torch.full_like(n_stored, K), cache.bits, cache.group_size)
+            new = (k_codes, None, None) + quantize_groups(new_v, cache.bits, cache.group_size)
+        else:
+            new = self._quantize(new_k, new_v)
+        keep_idx = idx.clamp(max=max(N - 1, 0))
+        out = {}
+        for i in per_token:
+            t_new = new[i]
+            if N > 0:
+                t_old = getattr(self, names[i]).gather(2, keep_idx.unsqueeze(-1).expand(-1, -1, -1, t_new.shape[-1]))
+                t_new = torch.where(stored.unsqueeze(-1), t_old, t_new)
+            out[names[i]] = t_new.contiguous()
+        if cache.quantizer == "kivi":
+            self._keep_kivi_groups(idx, stored, k_scale, k_zero, lengths)
+        for name, t in out.items():
+            setattr(self, name, t)
+
+        tail_k, tail_v = fp_k[:, :, fp_k.shape[2] - n_tail:], fp_v[:, :, fp_v.shape[2] - n_tail:]
+        self.fp_k = torch.cat([self.fp_k[:, :, :s], tail_k], dim=2)
+        self.fp_v = torch.cat([self.fp_v[:, :, :s], tail_v], dim=2)
+
+    def _keep_kivi_groups(self, idx, stored, new_scale, new_zero, new_len):
+        """
+        Key groups after keep(): every old group that a kept stored token belongs to (its live count updated), then
+        the new groups of each head; flat over the heads in head order
+        """
+        H, N = idx.shape[1], self.num_quant()
+        device = idx.device
+        heads, lens, scales, zeros = [], [], [], []
+        if N > 0:
+            rows = self._kivi_group_rows(0, N).gather(2, idx.clamp(max=N - 1))[stored]
+            count = torch.zeros(self.k_glen.numel(), dtype=torch.long, device=device).scatter_add_(
+                0, rows, torch.ones_like(rows))
+            live = count > 0
+            first = self.k_glen.long().cumsum(0) - self.k_glen.long()  # flat index of each group's first token
+            heads.append((first // N)[live])
+            lens.append(count[live])
+            scales.append(self.k_scale[live])
+            zeros.append(self.k_zero[live])
+        valid = new_len > 0  # [H, n_groups]
+        heads.append(torch.arange(H, device=device).view(-1, 1).expand_as(new_len)[valid])
+        lens.append(new_len[valid])
+        scales.append(new_scale[0][valid])
+        zeros.append(new_zero[0][valid])
+        order = torch.cat(heads).argsort(stable=True)
+        self.k_glen = torch.cat(lens)[order].to(KIVI_GROUP_ID_DTYPE).contiguous()
+        self.k_scale = torch.cat(scales)[order].contiguous()
+        self.k_zero = torch.cat(zeros)[order].contiguous()
+
+    def finalize(self):
+        """
+        Quantize the vision tokens no compression saw (the last block): "minmax" / "oscar" all of them, "kivi" the
+        whole key groups of kivi_group_size; the leftover (< group size, the same in every head) stays FP16
+        """
+        cache = self.cache
+        s = cache.sys_len
+        n_fp = self.num_fp() - s
+        n_new = n_fp // cache.group_size * cache.group_size if cache.quantizer == "kivi" else n_fp
+        if n_new == 0:
+            return
+        H = self.fp_k.shape[1]
+        idx = torch.arange(self.num_quant() + n_new, device=self.fp_k.device).view(1, -1).expand(H, -1)
+        self.keep(idx, n_tail=n_fp - n_new)
+
+
+class KeptKVCache(QuantizedKVCache):
+    """
+    Real INT4 / INT2 storage of the tokens InfiniPot-V's FP16 eviction keeps (--kept_kv_bits with --kv_bits 16):
+    the eviction (block sizes, budget, kvcache_utils.process_kv_cache's TaR + VaN + pooling) is the FP16 run's,
+    only the precision of the kept vision tokens changes. KeptKVQuantizer simulates the same on a DynamicCache.
+
+    The model writes and attends through QuantizedKVCache's interface (update / QuantKVLayer.attend: the FP16 part
+    with causal attention, the quantized part dequantized tile by tile). At each compression process_kv_cache runs
+    unchanged on fp16_view() = [system | stored tokens dequantized | FP16 vision tokens], per layer; keep() then
+    gathers the kept stored tokens (never re-quantized), quantizes the kept FP16 ones once and drops the others.
+    After a compression every kept vision token is quantized; finalize() quantizes the last block before the
+    question (KIVI: whole groups; the leftover stays FP16). System and text tokens stay FP16.
+
+    Differences from the FP16 run: stored tokens are scored on their dequantized values at later compressions (the
+    FP16 originals are gone), and blocks after the first are computed attending to the quantized cache, so their keys
+    and values (and hence the scores) differ by the quantization error. The kept token count per head is the same.
+
+    KIVI groups G = kivi_group_size consecutive tokens of each head's kept sequence (heads keep different stored
+    tokens, so the groups differ per head). The tokens a compression quantizes in a head form groups from its first
+    one; its last group may be shorter than G (heads keep different numbers of stored tokens, so they cannot all
+    end on whole groups while keeping equal token counts). Group statistics cover only the kept tokens of the group.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.layers = [KeptKVLayer(self, i) for i in range(len(self.layers))]
+
+    def compress(self, *args, **kwargs):
+        raise NotImplementedError("KeptKVCache follows FP16 eviction: use compress_fp16(process_kv_cache, ...)")
+
+    def fp16_view(self):
+        """A DynamicCache stand-in for kvcache_utils.process_kv_cache (layers[i].keys / .values, get_seq_length)"""
+        layers = [_KeptFP16ViewLayer(layer) for layer in self.layers]
+        seq_len = self.get_seq_length()
+        return types.SimpleNamespace(layers=layers, get_seq_length=lambda layer_idx=0: seq_len)
+
+    def compress_fp16(self, select_fn, **kwargs):
+        """
+        select_fn(past_key_values=fp16_view(), **kwargs) -> (_, kept_indices) like process_kv_cache; applies the
+        kept indices (keep) and returns them (None: nothing compressed)
+        """
+        _, kept_indices = select_fn(past_key_values=self.fp16_view(), **kwargs)
+        if kept_indices is not None:
+            self.keep(kept_indices)
+        return kept_indices
+
+    def keep(self, kept_indices):
+        """kept_indices: per layer [H, K] sorted indices into the vision tokens (what process_kv_cache returns)"""
+        for layer, idx in zip(self.layers, kept_indices):
+            layer.keep(idx)
+
+    def finalize(self):
+        for layer in self.layers:
+            layer.finalize()
+
+    def fp16_bytes(self) -> int:
+        """Bytes the same tokens take in the model dtype (the FP16 run's kv_bytes)"""
+        return sum(2 * self.num_kv_heads * self.head_dim * self.fp_elem_bytes * (l.num_fp() + l.num_quant())
+                   for l in self.layers)
+
+    def stats(self) -> dict:
+        layer = self.layers[0]
+        n_fp, n_q = layer.num_fp(), layer.num_quant()
+        sys_tokens = min(self.sys_len, n_fp)
+        stats = {
+            "kv_bits": 16,
+            "kept_kv_bits": self.bits,
+            "kept_kv_storage": "real",
+            "kv_quantizer": self.quantizer,
+            "system_tokens": sys_tokens,
+            "fp16_tokens": n_fp,
+            "quant_tokens_per_head": n_q,
+            "retained_tokens_per_head": n_fp + n_q,
+            "retained_vision_tokens_per_head": n_fp - sys_tokens + n_q,
+            "kv_bytes": self.nbytes(),
+            "kv_bytes_if_fp16": self.fp16_bytes(),
+        }
+        if self.quantizer == "oscar":
+            stats["oscar_center_keys"] = self.oscar_center_keys
+        if self.quantizer == "kivi":
+            stats.update(kivi_group_size=self.group_size,
+                         kivi_key_groups_per_layer=[0 if l.k_glen is None else l.k_glen.numel() for l in self.layers],
+                         kivi_fp16_leftover_tokens=n_fp - sys_tokens)
         return stats
 
 

@@ -498,8 +498,8 @@ class TestKiviEndToEnd(unittest.TestCase):
             self.assertTrue(torch.equal(a.values, b.values))
 
     def test_invalid_combinations(self):
-        with self.assertRaises(NotImplementedError):
-            self._evaluator(16, kv_quantizer="kivi", kept_kv_bits=4)
+        with self.assertRaises(NotImplementedError):  # kept_kv_bits with kivi is real storage only
+            self._evaluator(16, kv_quantizer="kivi", kept_kv_bits=4, kept_kv_storage="simulated")
         with self.assertRaises(NotImplementedError):
             self._evaluator(16, kv_quantizer="kivi", fake_quant_bits=4)
         with self.assertRaises(ValueError):

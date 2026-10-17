@@ -20,7 +20,7 @@ import subprocess
 
 # Import utilities
 from kvcache_utils import process_kv_cache
-from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
+from quant_kv import (QuantizedKVCache, KeptKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
@@ -230,7 +230,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False):
+                 compress_timer=True, equal_bytes=False, kept_kv_storage="auto"):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -266,11 +266,16 @@ class OfflineVideoEval:
             dump_positions: Save the kept token positions after prefill for this many videos (kv_bits < 16) to
                 <output>/positions/<video>.pt, for scripts/kv_coverage.py
             kept_kv_bits: 16 = FP16 (original); 4 / 2 = FP16 eviction unchanged (same tokens kept), but every kept
-                vision token is stored in INT4 / INT2, the last block too before the question (kv_bits must be 16)
+                vision token is stored in INT4 / INT2, the last block too before the question (kv_bits must be 16;
+                docs/kept_kv_real.md)
+            kept_kv_storage: kept_kv_bits < 16: "simulated" (quant_kv.KeptKVQuantizer: the dequantized values in a
+                DynamicCache, minmax only), "real" (quant_kv.KeptKVCache: INT codes + scales in memory, attention
+                dequantizes tile by tile) or "auto" = simulated for minmax (its earlier results stay reproducible),
+                real for kivi / oscar
             kv_quantizer: "minmax" (groups of 64, key channel normalization), "oscar" (OSCAR rotation + clipping,
                 quant_kv.oscar_quantize) or "kivi" (KIVI: keys per channel over groups of 32 tokens, values per token
-                in groups of 32, >= 128 most recent tokens FP16; docs/kivi_int4.md) for the INT storage (kv_bits < 16)
-                or the fake quantization (kept_kv_bits supports "minmax" only, fake_quant_bits not "kivi")
+                in groups of 32, >= 128 most recent tokens FP16; docs/kivi_int4.md) for the INT storage (kv_bits < 16),
+                kept_kv_bits or the fake quantization (fake_quant_bits not "kivi")
             oscar_rotation_dir: Directory with the OSCAR rotations (k_rotation_qqt_r_h_pbr.pt,
                 v_rotation_sst_r_h_pbr.pt from scripts/oscar_calibrate.py)
             oscar_clip_k, oscar_clip_v: OSCAR per-row clip ratios (quantile of |x|) for keys / values
@@ -323,16 +328,21 @@ class OfflineVideoEval:
             raise ValueError("fake_quant_bits and kept_kv_bits both quantize the FP16 eviction path; use one")
         if kv_quantizer not in QUANTIZERS:
             raise ValueError(f"kv_quantizer must be one of {', '.join(QUANTIZERS)}, got {kv_quantizer}")
-        if kv_quantizer == "kivi" and (kept_kv_bits < 16 or fake_quant_bits):
-            raise NotImplementedError("kv_quantizer kivi supports the INT storage (kv_bits 4 / 2) only")
+        if kv_quantizer == "kivi" and fake_quant_bits:
+            raise NotImplementedError("kv_quantizer kivi supports the INT storage (kv_bits 4 / 2, kept_kv_bits) only")
         if kivi_group_size != KIVI_GROUP and kv_quantizer != "kivi":
             raise ValueError(f"kivi_group_size applies to kv_quantizer kivi only, got {kv_quantizer}")
         if kivi_group_size < 1:
             raise ValueError(f"kivi_group_size must be positive, got {kivi_group_size}")
         if kv_quantizer == "oscar" and not oscar_rotation_dir:
             raise ValueError("kv_quantizer oscar needs oscar_rotation_dir")
-        if kv_quantizer == "oscar" and kept_kv_bits < 16:
-            raise NotImplementedError("kept_kv_bits (KeptKVQuantizer) supports kv_quantizer minmax only")
+        if kept_kv_storage not in ("auto", "simulated", "real"):
+            raise ValueError(f"kept_kv_storage must be auto, simulated or real, got {kept_kv_storage}")
+        if kept_kv_storage == "auto":
+            kept_kv_storage = "simulated" if kv_quantizer == "minmax" else "real"
+        if kept_kv_bits < 16 and kept_kv_storage == "simulated" and kv_quantizer != "minmax":
+            raise NotImplementedError("kept_kv_storage simulated (KeptKVQuantizer) supports kv_quantizer minmax only")
+        self.kept_kv_storage = kept_kv_storage if kept_kv_bits < 16 else None
         if not (tar and van) or uniform_select:
             if kv_bits == 16:
                 raise NotImplementedError("tar / van / uniform_select apply to the INT KV path (kv_bits 4 / 2); "
@@ -387,7 +397,7 @@ class OfflineVideoEval:
         # Initialize model
         if self.model is None:
             self._initialize_model()
-        if self.kv_bits < 16:
+        if self.kv_bits < 16 or self.kept_kv_storage == "real":
             install_quant_attention()
         self.oscar_rot_k = self.oscar_rot_v = None
         if self.kv_quantizer == "oscar":
@@ -645,7 +655,8 @@ class OfflineVideoEval:
             token_per_frame: Number of tokens per frame (after patch merger)
             vision_length: Total vision token length
             total_frames: Total number of frames in the video
-            quantizer: KeptKVQuantizer storing the kept vision tokens in INT (None: FP16)
+            quantizer: KeptKVQuantizer storing the kept vision tokens in INT (None: FP16). With a KeptKVCache as
+                past_key_values (real INT storage), process_kv_cache selects on its FP16 view instead
             
         Returns:
             tuple: (past_key_values, position_ids_full) - Updated KV cache and position IDs for generation
@@ -746,9 +757,7 @@ class OfflineVideoEval:
                 
                 # Apply KV cache compression
                 n_vis_before = past_key_values.get_seq_length() - system_size
-                past_key_values, kept_indices = self._timed_compress(
-                    process_kv_cache,
-                    past_key_values=past_key_values,
+                compress_kwargs = dict(
                     model=self.model,
                     system_size=system_size,
                     inst_size=inst_size,
@@ -763,6 +772,13 @@ class OfflineVideoEval:
                     per_frame=self.per_frame,
                     quantizer=quantizer
                 )
+                if isinstance(past_key_values, KeptKVCache):
+                    # The same selection on the FP16 view of the real INT cache, then applied to its storage
+                    kept_indices = self._timed_compress(past_key_values.compress_fp16, process_kv_cache,
+                                                        **compress_kwargs)
+                else:
+                    past_key_values, kept_indices = self._timed_compress(
+                        process_kv_cache, past_key_values=past_key_values, **compress_kwargs)
                 if self.fake_quant is not None and kept_indices is not None:
                     self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
                                          token_per_frame)
@@ -805,6 +821,28 @@ class OfflineVideoEval:
             kivi_group_size=self.kivi_group_size,
             tar=self.tar,
             van=self.van,
+        )
+
+    def _new_kept_cache(self, system_size):
+        """Real INT storage of the tokens FP16 eviction keeps (kept_kv_bits, kept_kv_storage real)"""
+        num_layers, num_kv_heads, head_dim = self._kv_shape()
+        return KeptKVCache(
+            num_layers=num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            bits=self.kept_kv_bits,
+            sys_len=system_size,
+            key_channel_norm=self.key_channel_norm,
+            q_chunk=self.attn_q_chunk,
+            k_tile=self.attn_k_tile,
+            fp_elem_bytes=torch.finfo(self.model.dtype).bits // 8,
+            quantizer=self.kv_quantizer,
+            oscar_rot_k=self.oscar_rot_k,
+            oscar_rot_v=self.oscar_rot_v,
+            oscar_clip_k=self.oscar_clip_k,
+            oscar_clip_v=self.oscar_clip_v,
+            oscar_center_keys=self.oscar_center_keys,
+            kivi_group_size=self.kivi_group_size,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1019,7 +1057,9 @@ class OfflineVideoEval:
             # Initialize past_key_values for caching
             past_key_values = DynamicCache()
             quantizer = None
-            if self.kept_kv_bits < 16:
+            if self.kept_kv_storage == "real":
+                past_key_values = self._new_kept_cache(system_size)
+            elif self.kept_kv_bits < 16:
                 quantizer = KeptKVQuantizer(len(self.model.model.language_model.layers), self.kept_kv_bits,
                                             key_channel_norm=self.key_channel_norm)
             past_key_values, position_ids_full = self._block_wise_prefill(
@@ -1027,7 +1067,10 @@ class OfflineVideoEval:
                 system_size, inst_size, token_per_frame, vision_length,
                 total_frames, quantizer=quantizer
             )
-            if quantizer is None:
+            if isinstance(past_key_values, KeptKVCache):
+                self._timed_compress(past_key_values.finalize)
+                kv_stats = past_key_values.stats()
+            elif quantizer is None:
                 kv_stats = dynamic_cache_stats(past_key_values, system_size)
             else:
                 self._timed_compress(quantizer.finalize, past_key_values, system_size)
@@ -1178,9 +1221,12 @@ class OfflineVideoEval:
             "compress_ratio": self.compress_ratio,
             "coverage_time_bin": self.coverage_time_bin if self.compression_method in CORE_METHODS else None,
             "coverage_space_block": self.coverage_space_block if self.compression_method in CORE_METHODS else None,
-            # Only with kivi, so that the minmax / oscar configs stay as before
-            **({"kivi_group_size": self.kivi_group_size, "kivi_residual": self.kivi_residual}
+            # Only with kivi, so that the minmax / oscar configs stay as before; the residual is the INT path's
+            **({"kivi_group_size": self.kivi_group_size,
+                **({"kivi_residual": self.kivi_residual} if self.kv_bits < 16 else {})}
                if quantized and self.kv_quantizer == "kivi" else {}),
+            # Only with real storage, so that the simulated kept_kv_bits configs stay as before
+            **({"kept_kv_storage": "real"} if self.kept_kv_storage == "real" else {}),
             # INT KV selection ablations (ABLATION_NOTES.md); kv_bits 4 / 2 only, so FP16 configs stay as before
             **({"tar": "on" if self.tar else "off", "van": "on" if self.van else "off",
                 "uniform_select": self.uniform_select, "selection": self.selection_label(),
@@ -1363,8 +1409,12 @@ def build_parser():
                              "byte budgets before / after compression")
     parser.add_argument("--kept_kv_bits", type=int, default=16, choices=[16, 4, 2],
                         help="16: FP16 (original). 4 / 2: InfiniPot-V's FP16 eviction keeps the same tokens, but "
-                             "they are stored in INT4 / INT2 (the last block too, before the question); "
-                             "use with --kv_bits 16")
+                             "they are stored in INT4 / INT2 with --kv_quantizer (the last block too, before the "
+                             "question); use with --kv_bits 16. docs/kept_kv_real.md")
+    parser.add_argument("--kept_kv_storage", type=str, default="auto", choices=["auto", "simulated", "real"],
+                        help="--kept_kv_bits 4 / 2: simulated (dequantized values in the FP16 cache, minmax only), "
+                             "real (INT codes + scales in memory) or auto = simulated for minmax, real for kivi / "
+                             "oscar")
     parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=list(QUANTIZERS),
                         help="INT format: minmax (groups of 64, key channel norm), oscar (OSCAR rotation + clip) or "
                              "kivi (KIVI: K per channel / V per token, groups of --kivi_group_size, "
@@ -1492,6 +1542,7 @@ def main():
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
+        kept_kv_storage=args.kept_kv_storage,
     )
 
     # Load dataset
