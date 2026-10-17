@@ -215,7 +215,7 @@ class TestFlopsQChunk(unittest.TestCase):
                 torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
                 self.assertEqual(flops, ref_flops, (chunk, q_chunk))
 
-    def _int_layer(self, quantizer, bits, compress):
+    def _int_cache(self, quantizer, bits, compress):
         kw = {}
         if quantizer == "oscar":
             kw = dict(oscar_rot_k=_random_rotations(1, 64), oscar_rot_v=_random_rotations(1, 64, 1))
@@ -227,13 +227,14 @@ class TestFlopsQChunk(unittest.TestCase):
             self.assertGreater(cache.layers[0].num_quant(), 0)
         g = torch.Generator().manual_seed(2)
         cache.update(torch.randn(1, 2, 40, 64, generator=g), torch.randn(1, 2, 40, 64, generator=g), 0)
-        return cache.layers[0], torch.randn(1, 4, 40, 64, generator=g)
+        return cache, torch.randn(1, 4, 40, 64, generator=g)
 
     def test_int_paths(self):
         for quantizer, bits in (("minmax", 4), ("minmax", 2), ("oscar", 2)):
             # Before the first compression (FP16 part only, one unchunked call) and after it (FP16 + quantized tiles)
             for compress in (False, True):
-                layer, query = self._int_layer(quantizer, bits, compress)
+                cache, query = self._int_cache(quantizer, bits, compress)  # the layer only holds a weakref to it
+                layer = cache.layers[0]
                 quant_kv.FORCE_MATH_ATTENTION = True
                 ref, ref_flops = _counted(lambda: layer.attend(query, 0.125))
                 for chunk in (1024, 7):
