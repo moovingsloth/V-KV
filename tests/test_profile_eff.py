@@ -338,6 +338,7 @@ class TestProfilerEndToEnd(unittest.TestCase):
                 self.assertEqual(summary["n"], 1)
                 self.assertEqual(summary["block_flops_n"], 1)
                 self.assertEqual(summary["compression_count"], p["num_compressions"])
+                self.assertEqual(summary["block_count"], p["phases"]["lm_block"]["count"])
                 self.assertEqual(summary["tokens_per_head"], p["tokens_per_head"])
                 self.assertEqual(summary["flops_basis"], "analytic_full_rectangle")
 
@@ -373,6 +374,7 @@ class TestProfilerEndToEnd(unittest.TestCase):
             self.assertEqual(summary["block_flops_analytic"], f["analytic"])
             self.assertEqual(summary["block_flops_measured"], f["measured"])
             self.assertEqual(summary["compression_count"], p["num_compressions"])
+            self.assertEqual(summary["block_count"], p["phases"]["lm_block"]["count"])
             self.assertEqual(summary["tokens_per_head"], p["tokens_per_head"])
             self.assertEqual(summary["flops_basis"], "analytic_full_rectangle")
 

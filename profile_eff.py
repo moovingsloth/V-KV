@@ -484,7 +484,7 @@ def summarize_records(records) -> dict:
     """
     Per setting (record["setting"]): mean / max of memory in GiB, mean times (over unperturbed questions when there
     are any), kernel bucket shares (torch.profiler questions), measured vs analytic FLOPs (block: whole prefill),
-    accuracy; compression_count and tokens_per_head are means over all questions
+    accuracy; block_count (prefill LM blocks), compression_count and tokens_per_head are means over all questions
     """
     groups = {}
     for r in records:
@@ -503,6 +503,7 @@ def summarize_records(records) -> dict:
         for key in ("prefill", "decode", "vision", "lm_block", "compress", "score", "quantize", "gather"):
             row[f"{key}_s"] = _mean([p["time_s"].get(key) for p in timed])
         row["num_compressions"] = _mean([p.get("num_compressions") for p in timed])
+        row["block_count"] = _mean([p["phases"].get("lm_block", {}).get("count") for p in profs])
         row["compression_count"] = _mean([p.get("num_compressions") for p in profs])
         row["tokens_per_head"] = _mean([p.get("tokens_per_head") for p in profs])
         torch_profs = [p["torch_profile"] for p in profs if p.get("torch_profile")]
