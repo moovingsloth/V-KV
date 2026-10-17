@@ -317,6 +317,22 @@ class TestSubmitDevQueue(unittest.TestCase):
         self.assertIn("BLOCK_SIZE=46 COMPRESS_FRAMES=34", res.stdout)
         self.assertEqual(self._calls(), [])
 
+    def test_kept_overlap_dry_run(self):
+        runs = ["kept_int4_kivi_g64_3k", "kept_int4_kivi_g64_12k", "kept_int2_oscar_3k", "kept_int2_oscar_12k"]
+        video_list = ROOT / "scripts" / "kept_overlap_videos.txt"
+        self.assertEqual(video_list.read_text().splitlines(), ["InHaW59CmDw", "xKiRmesHWIA"])
+        res = self._run(*runs, DRY_RUN="1", DEV_LIST=str(video_list), EXTRA_ARGS="--kept_overlap_diag",
+                        TAG_SUFFIX="_overlap", NTASKS="1", JOB_PREFIX="ipv-ovl1g")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        commands = res.stdout.splitlines()
+        self.assertEqual(len(commands), 4)
+        for run, command in zip(runs, commands):
+            self.assertIn(f"EXP_TAG=dev_{run}_overlap ", command)
+            self.assertIn(f"--video_list {video_list} --kept_overlap_diag", command)
+            self.assertIn(f"-J ipv-ovl1g-{run} ", command)
+            self.assertIn("--ntasks=1 ", command)
+        self.assertEqual(self._calls(), [])
+
     def test_budgets_proportional(self):
         """Budgets are 3k x {1, 1.5, 2, 3, 4} (= frames at 130 tokens per frame), 4.5k rounded half up"""
         import math

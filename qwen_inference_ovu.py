@@ -20,6 +20,7 @@ import subprocess
 
 # Import utilities
 from kvcache_utils import process_kv_cache
+from kept_overlap import KeptOverlapDiagnostic, overlap_summary
 from quant_kv import (QuantizedKVCache, KeptKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, kv_cache_nbytes, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
@@ -151,6 +152,10 @@ def save_results(final_results, dataset_name, output_path):
     with open(os.path.join(output_path, "efficiency.json"), 'w') as f:
         json.dump(final_results["efficiency"], f, indent=2)
 
+    if final_results["experiment_config"].get("kept_overlap_diag"):
+        with open(os.path.join(output_path, "kept_overlap.json"), "w") as f:
+            json.dump(overlap_summary(final_results["results"]), f, indent=2)
+
     return output_path
 
 
@@ -240,7 +245,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False, kept_kv_storage="auto"):
+                 compress_timer=True, equal_bytes=False, kept_kv_storage="auto", kept_overlap_diag=False):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -309,7 +314,18 @@ class OfflineVideoEval:
                 instead of below it. Changes no selection: it only applies where nothing is evicted
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
+            kept_overlap_diag: Run a separate FP16 reference stream and log kept-token set Jaccard. Only for
+                real kept storage without adaptive pooling. Diagnostic prefill time / GPU peaks include both streams.
         """
+        if kept_overlap_diag:
+            real_storage = kept_kv_storage == "real" or (kept_kv_storage == "auto" and kv_quantizer in ("kivi", "oscar"))
+            if kv_bits != 16 or kept_kv_bits not in (4, 2) or not real_storage:
+                raise ValueError("kept_overlap_diag requires kv_bits 16, kept_kv_bits 4 or 2, kept_kv_storage real")
+            if adaptive_pooling:
+                raise ValueError("kept_overlap_diag cannot identify tokens merged by adaptive_pooling")
+            if compression_method == "none":
+                raise ValueError("kept_overlap_diag requires compression_method other than none")
+        self.kept_overlap_diag = kept_overlap_diag
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
         if low_mem_prefill not in ("auto", "on", "off"):
@@ -737,6 +753,8 @@ class OfflineVideoEval:
         # KV bytes after each block's insert / after each compression (max), like the INT path's block log
         self.last_kv_peak = {"before_compress": 0, "after_compress": None}
 
+        overlap = KeptOverlapDiagnostic(*self._kv_shape()[:2], self._sync) if self.kept_overlap_diag else None
+
         # Calculate how many frames to process per block
         # Considering compression: actual new frames = block_size - compress_frame_num (except first block)
         
@@ -799,6 +817,10 @@ class OfflineVideoEval:
             past_key_values = outputs.past_key_values
             peak = self.last_kv_peak
             peak["before_compress"] = max(peak["before_compress"], kv_cache_nbytes(past_key_values))
+
+            if overlap is not None:
+                overlap.forward(self.model, block_inputs_embeds, position_ids,
+                                frame_start * token_per_frame, frame_end * token_per_frame, past_key_values)
             
             # Step 4: KV cache compression for non-last blocks ("none": chunked full-KV prefill)
             if not is_last_block and self.compression_method != "none":
@@ -840,11 +862,16 @@ class OfflineVideoEval:
                                          token_per_frame)
                 if kept_indices is not None:
                     peak["after_compress"] = max(peak["after_compress"] or 0, kv_cache_nbytes(past_key_values))
+
+                if overlap is not None:
+                    overlap.compress(kept_indices, process_kv_cache, compress_kwargs)
             
             # Move to next block
             cur_frame = frame_end
         
         # Return the last position for generation stage
+        if overlap is not None:
+            self._kept_overlap_stats = overlap.stats()
         return past_key_values, position_ids_full
 
     def _kv_shape(self):
@@ -1204,6 +1231,11 @@ class OfflineVideoEval:
         )
         self._print(f"KV stats: {kv_stats}")
 
+        if self.kept_overlap_diag:
+            self.last_stats.update(self._kept_overlap_stats)
+            self.last_stats["kept_overlap_prefill_time_excl_ref_s"] = (
+                self.last_stats["prefill_time"] - self.last_stats["kept_overlap_ref_time_s"])
+
         return response
 
     def _sync(self):
@@ -1319,6 +1351,7 @@ class OfflineVideoEval:
                if self.kv_bits < 16 else {}),
             # Only when on, so that the configs without it stay as before
             **({"equal_bytes": True} if self.equal_bytes else {}),
+            **({"kept_overlap_diag": True} if self.kept_overlap_diag else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -1504,6 +1537,9 @@ def build_parser():
                         help="--kept_kv_bits 4 / 2: simulated (dequantized values in the FP16 cache, minmax only), "
                              "real (INT codes + scales in memory) or auto = simulated for minmax, real for kivi / "
                              "oscar")
+    parser.add_argument("--kept_overlap_diag", action="store_true",
+                        help="Diagnostic only: compare real kept-INT token identities to an independent FP16 "
+                             "stream (no adaptive_pooling); prefill time and GPU peak include the reference")
     parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=list(QUANTIZERS),
                         help="INT format: minmax (groups of 64, key channel norm), oscar (OSCAR rotation + clip) or "
                              "kivi (KIVI: K per channel / V per token, groups of --kivi_group_size, "
@@ -1633,6 +1669,7 @@ def main():
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
         kept_kv_storage=args.kept_kv_storage,
+        kept_overlap_diag=args.kept_overlap_diag,
     )
 
     # Load dataset
