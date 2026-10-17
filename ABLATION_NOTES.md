@@ -226,3 +226,26 @@ The skipped test is GPU-only (FlashAttention).
   about 9000.
 - The `dump_positions` core masks (`track_core`, a diagnostic) are the `infinipot-v` selection under the cache's
   `--tar` / `--van` setting. With `--uniform_select` they are still full pooled InfiniPot-V.
+
+# Equal-token INT storage of FP16 eviction's kept tokens (`--kept_kv_bits` 4 / 2, KIVI / OSCAR)
+
+Ablation "Kept tokens를 INT2, KIVI INT4". The FP16 InfiniPot-V run (`--kv_bits 16`) is unchanged: same blocks and
+budget, and `process_kv_cache`'s TaR + VaN + pooling selection. Only the kept vision tokens are stored as real INT
+codes + scales (`quant_kv.KeptKVCache`, reusing `QuantizedKVCache`'s quantizers and tiled attention). The token count
+per head equals the FP16 run's, and `kv_bytes` drops (`kv_bytes_if_fp16` is the FP16 bytes of the same tokens).
+Details, KIVI group handling and byte formulas: `docs/kept_kv_real.md`.
+
+| mode (`scripts/submit_dev_queue.sh`) | flags |
+| --- | --- |
+| `kept_int4_kivi_g64_<b>` | `--kv_bits 16 --kept_kv_bits 4 --kv_quantizer kivi --kivi_group_size 64` |
+| `kept_int2_oscar_<b>` | `--kv_bits 16 --kept_kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir $ROT_DIR` |
+
+Compare against `fp16_<b>` at the same budget: `retained_vision_tokens_per_head` must be equal. `--kept_kv_bits`
+with minmax stays the simulated `KeptKVQuantizer` by default (`--kept_kv_storage auto`), so its earlier results are
+unchanged.
+
+The selection can drift from the FP16 run's after the first compression, for two reasons:
+- Stored tokens are re-scored on their dequantized values.
+- Later blocks attend to the INT cache.
+
+Only the first compression's kept indices are identical by construction.
