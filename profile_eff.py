@@ -12,6 +12,8 @@ Per question (written to result["profile"] and one line of <profile_out>/profile
 - FLOPs (first --profile_flops_samples questions): FlopCounterMode around one prefill LM block and one decode step,
   with attention forced onto the math path so it is counted, next to the analytic
   2 * linear params * tokens + 4 * q_len * k_len * head_dim * heads * layers (full rectangle, no causal discount).
+  The math path runs --profile_flops_q_chunk queries at a time (fp32 scores [heads, chunk, k_len]); the counted
+  FLOPs do not depend on that chunk.
 - torch.profiler over the first question of the first --profile_torch_videos videos: self CUDA time per kernel, in
   buckets by the profiler range around the op that launched it (dequant, quantize, vision, attention, mlp, compress
   [score / gather], other). The top kernels go to <profile_out>/torch_profile_<video>.txt.
@@ -19,10 +21,13 @@ Per question (written to result["profile"] and one line of <profile_out>/profile
 Questions with FLOP counting or torch.profiler have "perturbed": true; their times are slower than normal.
 Nothing here runs without --profile_eff: the hooks in quant_kv.py / kvcache_utils.py are no-ops while
 quant_kv.PROFILER is None.
+
+Every record and the summary carry the run's meta, with profile_flops_q_chunk, git_commit and git_dirty added.
 """
 
 import json
 import os
+import subprocess
 import time
 from contextlib import contextmanager
 
@@ -36,7 +41,21 @@ from quant_kv import QuantKVLayer, _attention_math
 # Kernel buckets, by priority: a kernel goes to the first of these ranges that encloses the op that launched it
 BUCKET_RANGES = ("dequant", "quantize", "vision", "attention", "mlp", "compress")
 BUCKETS = BUCKET_RANGES + ("other",)
-FLOPS_Q_CHUNK = 1024  # query chunk of the math attention used while counting FLOPs on the FP16 path
+# FP16 path while counting FLOPs: queries [a, a + FLOPS_Q_CHUNK) attend to the keys up to the last one they may see
+# (causal), which fixes the counted attention FLOPs (the INT paths do the same with their attn_q_chunk)
+FLOPS_Q_CHUNK = 1024
+DEFAULT_FLOPS_Q_CHUNK = 1024  # --profile_flops_q_chunk: queries per math-attention step (memory only)
+
+
+def git_state(repo=os.path.dirname(os.path.abspath(__file__))) -> dict:
+    """Commit of the code (git rev-parse HEAD) and whether tracked files differ from it"""
+    def git(*args):
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        return {"git_commit": git("rev-parse", "HEAD"),
+                "git_dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
+    except (OSError, subprocess.CalledProcessError):
+        return {"git_commit": None, "git_dirty": None}
 
 
 def kv_nbytes(cache) -> int:
@@ -62,10 +81,12 @@ def kv_breakdown(cache) -> dict:
     return out
 
 
-def _math_attention(query, key, value, scaling, chunk=FLOPS_Q_CHUNK):
+def _math_attention(query, key, value, scaling, chunk=FLOPS_Q_CHUNK, q_chunk=None):
     """
     query [B, Hq, Sq, D], key / value [B, Hk, Sk, D] -> [B, Sq, Hq, D]: bottom-right causal attention (like
-    FlashAttention) through quant_kv._attention_math, query chunk by chunk, so FlopCounterMode sees the matmuls
+    FlashAttention) through quant_kv._attention_math, query chunk by chunk, so FlopCounterMode sees the matmuls.
+    `chunk` sets which keys each query chunk is multiplied with (and so the FLOPs); `q_chunk` splits it further
+    without changing them.
     """
     q, k, v = query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
     sq, sk = q.shape[1], k.shape[1]
@@ -73,7 +94,7 @@ def _math_attention(query, key, value, scaling, chunk=FLOPS_Q_CHUNK):
     for a in range(0, sq, chunk):
         b = min(sq, a + chunk)
         kv_end = sk - (sq - b)
-        out, _ = _attention_math(q[:, a:b], k[:, :kv_end], v[:, :kv_end], True, scaling)
+        out, _ = _attention_math(q[:, a:b], k[:, :kv_end], v[:, :kv_end], True, scaling, q_chunk)
         outs.append(out.to(query.dtype))
     return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
 
@@ -113,7 +134,10 @@ def kernel_table(kernels, total_us, rows=30) -> str:
 class EffProfiler:
     """See the module docstring. One instance per run; install() hooks it into quant_kv and the model."""
 
-    def __init__(self, model, out_dir, weights_bytes=None, torch_videos=3, flops_samples=3, meta=None):
+    def __init__(self, model, out_dir, weights_bytes=None, torch_videos=3, flops_samples=3, meta=None,
+                 flops_q_chunk=DEFAULT_FLOPS_Q_CHUNK):
+        if flops_q_chunk < 1:
+            raise ValueError(f"flops_q_chunk must be >= 1, got {flops_q_chunk}")
         self.model = model
         self.cuda = torch.cuda.is_available()
         self.out_dir = out_dir
@@ -123,7 +147,8 @@ class EffProfiler:
             torch.cuda.memory_allocated() if self.cuda else None)
         self.torch_videos = torch_videos
         self.flops_samples = flops_samples
-        self.meta = meta or {}
+        self.flops_q_chunk = flops_q_chunk
+        self.meta = {**(meta or {}), "profile_flops_q_chunk": flops_q_chunk, **git_state()}
 
         lm = model.model.language_model
         text_config = getattr(model.config, "text_config", model.config)
@@ -189,7 +214,8 @@ class EffProfiler:
                 with prof.attend_scope(layer):
                     if quant_kv.FORCE_MATH_ATTENTION:
                         scaling = kwargs.get("scaling")
-                        return _math_attention(query, key, value, module.scaling if scaling is None else scaling), None
+                        scaling = module.scaling if scaling is None else scaling
+                        return _math_attention(query, key, value, scaling, q_chunk=prof.flops_q_chunk), None
                     return original(module, query, key, value, attention_mask, *args, **kwargs)
 
         # install_quant_attention must still see whether the function underneath is its own wrapper
@@ -287,12 +313,12 @@ class EffProfiler:
             yield
             return
         counter = FlopCounterMode(display=False)
-        quant_kv.FORCE_MATH_ATTENTION = True
+        quant_kv.FORCE_MATH_ATTENTION, quant_kv.MATH_Q_CHUNK = True, self.flops_q_chunk
         try:
             with counter:
                 yield
         finally:
-            quant_kv.FORCE_MATH_ATTENTION = False
+            quant_kv.FORCE_MATH_ATTENTION, quant_kv.MATH_Q_CHUNK = False, None
         k_len = cache.get_seq_length()
         linear = 2 * (self.lm_linear_params + (self.lm_head_params if kind == "decode" else 0)) * q_len
         attention = 4 * q_len * k_len * self.head_dim * self.num_heads * self.num_layers

@@ -53,6 +53,8 @@ STAT_DTYPE = torch.float16  # scales, zero points, key channel statistics
 PROFILER = None
 # Set while FlopCounterMode counts a forward: it cannot see inside FlashAttention, so the math path runs instead
 FORCE_MATH_ATTENTION = False
+# Query chunk of the math path (set with FORCE_MATH_ATTENTION, --profile_flops_q_chunk); None = all queries at once
+MATH_Q_CHUNK = None
 
 
 def profile_begin(name: str, timed: bool = True):
@@ -185,21 +187,32 @@ def oscar_dequantize(packed, scale, zero, rotation: torch.Tensor, bits: int, dty
 # Attention with log-sum-exp (so partial results over disjoint key sets can be merged)
 # ---------------------------------------------------------------------------
 
-def _attention_math(q, k, v, causal: bool, scale: float):
-    """Reference attention. q [B, Sq, Hq, D], k/v [B, Sk, Hk, D] -> out [B, Sq, Hq, D] fp32, lse [B, Hq, Sq] fp32"""
+def _attention_math(q, k, v, causal: bool, scale: float, q_chunk: Optional[int] = None):
+    """
+    Reference attention. q [B, Sq, Hq, D], k/v [B, Sk, Hk, D] -> out [B, Sq, Hq, D] fp32, lse [B, Hq, Sq] fp32
+
+    q_chunk: queries per step (None: all at once). Every chunk sees all Sk keys (masked when causal), so the matmuls,
+    and the FLOPs FlopCounterMode counts, do not depend on it; only the fp32 [B, Hq, q_chunk, Sk] scores shrink.
+    """
     groups = q.shape[2] // k.shape[2]
-    qh = q.transpose(1, 2).float()
+    sq, sk = q.shape[1], k.shape[1]
     kh = k.transpose(1, 2).float().repeat_interleave(groups, dim=1)
     vh = v.transpose(1, 2).float().repeat_interleave(groups, dim=1)
-    scores = torch.matmul(qh, kh.transpose(-1, -2)) * scale
-    if causal:
-        # Bottom-right aligned like FlashAttention: query i sees keys j <= i + (Sk - Sq)
-        sq, sk = q.shape[1], k.shape[1]
-        allowed = torch.ones(sq, sk, dtype=torch.bool, device=q.device).tril(diagonal=sk - sq)
-        scores = scores.masked_fill(~allowed, float("-inf"))
-    lse = torch.logsumexp(scores, dim=-1)
-    out = torch.matmul(torch.softmax(scores, dim=-1), vh)
-    return out.transpose(1, 2), lse
+    step = q_chunk or max(sq, 1)
+    outs, lses = [], []
+    for a in range(0, sq, step):
+        b = min(sq, a + step)
+        scores = torch.matmul(q[:, a:b].transpose(1, 2).float(), kh.transpose(-1, -2)).mul_(scale)
+        if causal:
+            # Bottom-right aligned like FlashAttention: query i sees keys j <= i + (Sk - Sq)
+            rows = torch.arange(a, b, device=q.device).unsqueeze(1)
+            scores.masked_fill_(torch.arange(sk, device=q.device) > rows + (sk - sq), float("-inf"))
+        lses.append(torch.logsumexp(scores, dim=-1))
+        outs.append(torch.matmul(torch.softmax(scores, dim=-1), vh).transpose(1, 2))
+        del scores
+    if len(outs) == 1:
+        return outs[0], lses[0]
+    return torch.cat(outs, dim=1), torch.cat(lses, dim=-1)
 
 
 def attention_with_lse(q, k, v, causal: bool, scale: float, use_flash: Optional[bool] = None):
@@ -209,7 +222,7 @@ def attention_with_lse(q, k, v, causal: bool, scale: float, use_flash: Optional[
     if use_flash and not FORCE_MATH_ATTENTION:
         res = flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=scale, causal=causal, return_attn_probs=True)
         return res[0], res[1]
-    return _attention_math(q, k, v, causal, scale)
+    return _attention_math(q, k, v, causal, scale, MATH_Q_CHUNK)
 
 
 def _merge(out_a, lse_a, out_b, lse_b):

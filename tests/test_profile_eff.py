@@ -13,12 +13,13 @@ import types
 import unittest
 
 import torch
+from torch.utils.flop_counter import FlopCounterMode
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import quant_kv  # noqa: E402
-from quant_kv import KV_BYTE_GROUPS, QuantizedKVCache  # noqa: E402
+from quant_kv import KV_BYTE_GROUPS, QuantizedKVCache, _attention_math  # noqa: E402
 from test_quant_kv import _fill, tiny_inputs, tiny_qwen25vl  # noqa: E402
 
 
@@ -166,6 +167,83 @@ class TestOscarAndFakeQuantRegions(unittest.TestCase):
             self.assertEqual(profiler.regions, ["score", "gather", "quantize"])
 
 
+def _counted(fn):
+    """(fn(), FLOPs FlopCounterMode counts in it)"""
+    counter = FlopCounterMode(display=False)
+    with counter:
+        out = fn()
+    return out, counter.get_total_flops()
+
+
+class TestFlopsQChunk(unittest.TestCase):
+    """
+    --profile_flops_q_chunk: the math attention of the FLOP count splits its queries without changing the output or
+    the counted FLOPs, on the FP16 path and the INT4 / INT2 (minmax, OSCAR) caches. More keys than queries, as with a
+    cached prefix.
+    """
+
+    def tearDown(self):
+        quant_kv.FORCE_MATH_ATTENTION, quant_kv.MATH_Q_CHUNK = False, None
+
+    def test_attention_math(self):
+        g = torch.Generator().manual_seed(0)
+        q = torch.randn(1, 40, 4, 16, generator=g)
+        k, v = torch.randn(1, 75, 2, 16, generator=g), torch.randn(1, 75, 2, 16, generator=g)
+        for causal in (True, False):
+            (ref, ref_lse), ref_flops = _counted(lambda: _attention_math(q, k, v, causal, 0.25))
+            self.assertGreater(ref_flops, 0)
+            for chunk in (1024, 7, 1):
+                (out, lse), flops = _counted(lambda: _attention_math(q, k, v, causal, 0.25, chunk))
+                torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
+                self.assertEqual(flops, ref_flops, (causal, chunk))
+        # Causal masks per chunk: the last 40 of 75 positions, the first query sees keys 0..35
+        out, _ = _attention_math(q[:, :1], k[:, :36], v[:, :36], False, 0.25)
+        torch.testing.assert_close(_attention_math(q, k, v, True, 0.25, 7)[0][:, :1], out, atol=1e-5, rtol=1e-5)
+
+    def test_fp16_path(self):
+        from profile_eff import _math_attention
+        g = torch.Generator().manual_seed(1)
+        query = torch.randn(1, 4, 40, 16, generator=g)
+        key, value = torch.randn(1, 2, 75, 16, generator=g), torch.randn(1, 2, 75, 16, generator=g)
+        full, _ = _attention_math(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), True, 0.25)
+        for chunk in (1024, 16):
+            ref, ref_flops = _counted(lambda: _math_attention(query, key, value, 0.25, chunk=chunk))
+            torch.testing.assert_close(ref, full, atol=1e-5, rtol=1e-5)
+            for q_chunk in (1024, 7):
+                out, flops = _counted(lambda: _math_attention(query, key, value, 0.25, chunk=chunk, q_chunk=q_chunk))
+                torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+                self.assertEqual(flops, ref_flops, (chunk, q_chunk))
+
+    def _int_layer(self, quantizer, bits, compress):
+        kw = {}
+        if quantizer == "oscar":
+            kw = dict(oscar_rot_k=_random_rotations(1, 64), oscar_rot_v=_random_rotations(1, 64, 1))
+        cache = QuantizedKVCache(num_layers=1, num_kv_heads=2, head_dim=64, bits=bits, sys_len=3, q_chunk=16,
+                                 k_tile=8, use_flash=False, fp_elem_bytes=4, quantizer=quantizer, **kw)
+        _fill(cache, 3 + 10 * 4)
+        if compress:
+            cache.compress(cache.nbytes() // 2, token_per_frame=4, recent_frames=2)
+            self.assertGreater(cache.layers[0].num_quant(), 0)
+        g = torch.Generator().manual_seed(2)
+        cache.update(torch.randn(1, 2, 40, 64, generator=g), torch.randn(1, 2, 40, 64, generator=g), 0)
+        return cache.layers[0], torch.randn(1, 4, 40, 64, generator=g)
+
+    def test_int_paths(self):
+        for quantizer, bits in (("minmax", 4), ("minmax", 2), ("oscar", 2)):
+            # Before the first compression (FP16 part only, one unchunked call) and after it (FP16 + quantized tiles)
+            for compress in (False, True):
+                layer, query = self._int_layer(quantizer, bits, compress)
+                quant_kv.FORCE_MATH_ATTENTION = True
+                ref, ref_flops = _counted(lambda: layer.attend(query, 0.125))
+                for chunk in (1024, 7):
+                    quant_kv.MATH_Q_CHUNK = chunk
+                    out, flops = _counted(lambda: layer.attend(query, 0.125))
+                    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+                    self.assertEqual(flops, ref_flops, (quantizer, bits, compress, chunk))
+                quant_kv.FORCE_MATH_ATTENTION, quant_kv.MATH_Q_CHUNK = False, None
+
+
 class TestProfilerEndToEnd(unittest.TestCase):
     """Profile one question through each cache on CPU with the tiny random model"""
 
@@ -182,13 +260,14 @@ class TestProfilerEndToEnd(unittest.TestCase):
         ev.MAX_GEN_TOKENS = 3
         return ev
 
-    def _run(self, kv_bits, out_dir=None):
+    def _run(self, kv_bits, out_dir=None, flops_q_chunk=1024):
         inputs, sys_len, T, frames = tiny_inputs(frames=24)
         ev = self._evaluator(kv_bits)
         if out_dir is None:
             return ev.block_process(inputs), None
         prof = ev.enable_profiling(out_dir, torch_videos=1, flops_samples=1, meta={"setting": f"kv{kv_bits}",
-                                                                                   "kv_bits": kv_bits})
+                                                                                   "kv_bits": kv_bits},
+                                   flops_q_chunk=flops_q_chunk)
         try:
             prof.begin_sample({"video": "/v/x.mp4"})
             response = ev.block_process(inputs)
@@ -199,7 +278,29 @@ class TestProfilerEndToEnd(unittest.TestCase):
             prof.close()
         self.assertIsNone(quant_kv.PROFILER)
         self.assertFalse(quant_kv.FORCE_MATH_ATTENTION)
+        self.assertIsNone(quant_kv.MATH_Q_CHUNK)
         return response, result
+
+    def test_flops_q_chunk(self):
+        """Same FLOPs with 3-query math-attention chunks; the chunk and the git state go into every record"""
+        for kv_bits in (16, 4):
+            flops, metas = {}, {}
+            for chunk in (1024, 3):
+                with tempfile.TemporaryDirectory() as out:
+                    _, result = self._run(kv_bits, out, flops_q_chunk=chunk)
+                    with open(os.path.join(out, "profile_eff.jsonl")) as fh:
+                        record = json.loads(fh.readline())
+                    with open(os.path.join(out, "profile_eff_summary.json")) as fh:
+                        summary = json.load(fh)
+                flops[chunk] = result["profile"]["flops"]
+                for meta in (record, summary["meta"]):
+                    self.assertEqual(meta["profile_flops_q_chunk"], chunk)
+                    self.assertRegex(meta["git_commit"], r"^[0-9a-f]{40}$")
+                    self.assertIsInstance(meta["git_dirty"], bool)
+            for kind in ("block", "decode"):
+                self.assertGreater(flops[3][kind]["q_len"], 3 if kind == "block" else 0)
+                self.assertEqual(flops[3][kind]["measured"], flops[1024][kind]["measured"], (kv_bits, kind))
+                self.assertEqual(flops[3][kind]["measured_by_op"], flops[1024][kind]["measured_by_op"])
 
     def test_profile_record(self):
         for kv_bits in (16, 4):

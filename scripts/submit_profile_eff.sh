@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Efficiency profiling runs (30 Video-MME videos, 1 GPU each), reusable for later kernel reruns:
-#   bash scripts/submit_profile_eff.sh <setting> [...]   (repo root; OUT_ROOT, PYTHON_BIN, ROT_DIR, TAG_SUFFIX, EXTRA_ARGS overridable; 12k and eqtok need EXTRA_ARGS="--profile_flops_samples 0" on 24 GB (math-attention FLOP count OOMs))
+#   bash scripts/submit_profile_eff.sh <setting> [...]   (repo root; OUT_ROOT, PYTHON_BIN, ROT_DIR, TAG_SUFFIX, EXTRA_ARGS overridable)
+# 24 GB GPUs: the FLOP count's math attention OOMs at 12k / eqtok with 1024-query chunks. 12k can count FLOPs with
+# EXTRA_ARGS="--profile_flops_q_chunk 256" (same FLOPs, smaller fp32 score chunks); EXTRA_ARGS="--profile_flops_samples 0"
+# skips the count.
 set -euo pipefail
 OUT_ROOT=${OUT_ROOT:-/data/dlehddnjs245/projects/InfiniPot-V/results/efficiency}
 export PYTHON_BIN=${PYTHON_BIN:-/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/videomme-paper-repro/.venv/bin/python}

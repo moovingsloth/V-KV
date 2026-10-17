@@ -23,7 +23,7 @@ from quant_kv import (QuantizedKVCache, FakeQuantEviction, install_quant_attenti
                       dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V, OSCAR_K_ROTATION,
                       OSCAR_V_ROTATION)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
-from profile_eff import EffProfiler
+from profile_eff import DEFAULT_FLOPS_Q_CHUNK, EffProfiler
 
 
 GIB = 2 ** 30
@@ -271,10 +271,12 @@ class OfflineVideoEval:
                                                     num_layers, head_dim)
         self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
-    def enable_profiling(self, out_dir, torch_videos=3, flops_samples=3, meta=None):
+    def enable_profiling(self, out_dir, torch_videos=3, flops_samples=3, meta=None,
+                         flops_q_chunk=DEFAULT_FLOPS_Q_CHUNK):
         """--profile_eff: efficiency instrumentation (profile_eff.py) for every following question"""
         weights = int(self.weights_mem_gib * GIB) if self.weights_mem_gib is not None else None
-        self.profiler = EffProfiler(self.model, out_dir, weights, torch_videos, flops_samples, meta).install()
+        self.profiler = EffProfiler(self.model, out_dir, weights, torch_videos, flops_samples, meta,
+                                    flops_q_chunk).install()
         return self.profiler
 
     def _profile(self, name, *args):
@@ -1210,11 +1212,17 @@ def main():
     parser.add_argument("--profile_flops_samples", type=int, default=3,
                         help="Count FLOPs of one prefill block and one decode step in the first N questions "
                              "(--profile_eff)")
+    parser.add_argument("--profile_flops_q_chunk", type=int, default=DEFAULT_FLOPS_Q_CHUNK,
+                        help="Queries per step of the math attention that runs while FLOPs are counted (fp32 scores "
+                             "[heads, chunk, k_len]); lower it if FLOP counting runs out of memory. The counted FLOPs "
+                             "do not depend on it (--profile_eff)")
     parser.add_argument("--profile_out", type=str, default=None,
                         help="Directory of profile_eff.jsonl and the summary (default: the run's output directory)")
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
+    if args.profile_flops_q_chunk < 1:
+        parser.error("--profile_flops_q_chunk must be >= 1")
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1263,6 +1271,7 @@ def main():
         evaluator.enable_profiling(
             args.profile_out or evaluator.output_path(args.output_dir, args.exp_tag, shard_tag),
             torch_videos=args.profile_torch_videos, flops_samples=args.profile_flops_samples,
+            flops_q_chunk=args.profile_flops_q_chunk,
             meta={"setting": args.exp_tag, "model": args.model_path.rstrip("/").split("/")[-1],
                   "kv_bits": args.kv_bits, "kv_quantizer": args.kv_quantizer, "fake_quant_bits": args.fake_quant_bits,
                   "compression_method": args.compression_method,
