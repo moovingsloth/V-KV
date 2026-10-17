@@ -7,7 +7,8 @@ Tests for the dev queue additions: --kivi_group_size, --video_list and scripts/s
   the whole stream, nbytes() is every stored tensor and the byte formula, budgets hold; the default stays 32.
 - The INT4 KIVI prefill with group 64 keeps its budgets and records the group size; kivi_group_size needs kivi.
 - --video_list keeps the listed videos' samples (before sharding).
-- submit_dev_queue.sh: budgets, eval args, EXP_TAG, PYTHON_BIN, "<jobid> <run>", nothing submitted on a bad run.
+- submit_dev_queue.sh: budgets, eval args (kept_* modes too), EXP_TAG, MODEL, PYTHON_BIN, "<jobid> <run>", nothing
+  submitted on a bad run or on oscar runs of another model without ROT_DIR.
 CPU only.
 """
 
@@ -247,6 +248,53 @@ class TestSubmitDevQueue(unittest.TestCase):
                                    "infinipot-v", "768", str(py)])
             self.assertEqual(argv, ["--parsable", "--array=0", "-J", f"ipv-dev-{run}", "--export=ALL",
                                     "scripts/eval_ovu_slurm.sbatch", *modes[mode], *paper])
+
+    def test_kept_runs_and_model(self):
+        """kept_* modes (FP16 eviction, real INT storage of the kept tokens); MODEL selects the model"""
+        runs = ["kept_int4_kivi_g64_3k", "kept_int4_kivi_g64_12k", "kept_int2_oscar_3k", "kept_int2_oscar_12k"]
+        modes = {
+            "kept_int4_kivi_g64": ["--kv_bits", "16", "--kept_kv_bits", "4", "--kv_quantizer", "kivi",
+                                   "--kivi_group_size", "64"],
+            "kept_int2_oscar": ["--kv_bits", "16", "--kept_kv_bits", "2", "--kv_quantizer", "oscar",
+                                "--oscar_rotation_dir", str(self.rot)],
+        }
+        for model in (None, "Qwen/Qwen2.5-VL-7B-Instruct"):
+            with self.subTest(model=model):
+                for rec in (self.tmp / "rec").iterdir():
+                    rec.unlink()
+                res = self._run(*runs, **({"MODEL": model} if model else {}))
+                self.assertEqual(res.returncode, 0, res.stderr)
+                calls = self._calls()
+                self.assertEqual(len(calls), len(runs))
+                for run, (env, argv) in zip(runs, calls):
+                    mode, budget = run.rsplit("_", 1)
+                    self.assertEqual(env[:5], [str(self.BUDGETS[budget][0]), str(self.BUDGETS[budget][1]),
+                                               f"dev_{run}", model or "Qwen/Qwen2-VL-7B-Instruct", "videomme"])
+                    self.assertEqual(argv[5:6 + len(modes[mode])], ["scripts/eval_ovu_slurm.sbatch", *modes[mode]])
+        for rec in (self.tmp / "rec").iterdir():
+            rec.unlink()
+        env = {k: v for k, v in self.env.items() if k != "ROT_DIR"}
+        # Another model's oscar runs need its own rotations; non-oscar runs do not
+        res = subprocess.run(["bash", str(SCRIPT), "kept_int2_oscar_3k"], env={**env, "MODEL": "Qwen/Qwen2.5-VL-7B-Instruct"},
+                             cwd=self.tmp, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ROT_DIR", res.stderr)
+        self.assertEqual(self._calls(), [])
+        res = subprocess.run(["bash", str(SCRIPT), "kept_int4_kivi_g64_3k"],
+                             env={**env, "MODEL": "Qwen/Qwen2.5-VL-7B-Instruct"}, cwd=self.tmp, capture_output=True,
+                             text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotEqual(self._run("kept_int4_kivi_gx_3k").returncode, 0)
+        # Rotations calibrated on another model (calibration.json of scripts/oscar_calibrate.py) are refused
+        (self.rot / "calibration.json").write_text(
+            '{\n  "args": {\n    "model_path": "/data/x/models/Qwen2.5-VL-7B-Instruct",\n    "dataset": "mlvu"\n')
+        for rec in (self.tmp / "rec").iterdir():
+            rec.unlink()
+        res = self._run("kept_int2_oscar_3k")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("calibrated on Qwen2.5-VL-7B-Instruct", res.stderr)
+        self.assertEqual(self._run("kept_int2_oscar_3k", MODEL="Qwen/Qwen2.5-VL-7B-Instruct").returncode, 0)
+        self.assertEqual(len(self._calls()), 1)
 
     def test_bad_run_submits_nothing(self):
         for runs in (["fp16_6k", "fp16_5k"], ["fp16_6k", "int4_foo_6k"], ["fp16_6k", "6k"],
