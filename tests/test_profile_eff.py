@@ -447,3 +447,27 @@ class TestProfilerMemoryCUDA(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLegacyBlockFlops(unittest.TestCase):
+    def test_legacy_single_block_records_excluded(self):
+        """Single-block FLOPs records (no num_blocks) are counted apart, not averaged with whole-prefill ones"""
+        from profile_eff import summarize_records
+
+        def rec(block):
+            return {"setting": "s", "is_correct": True, "profile": {
+                "time_s": {}, "phases": {"lm_block": {"count": 2}}, "num_compressions": 1, "tokens_per_head": 10,
+                "flops": {"block": block}}}
+        legacy = {"measured": 1.0, "analytic": 1.0}
+        new = {"measured": 4.0, "analytic": 5.0, "num_blocks": 2}
+        row = summarize_records([rec(legacy)])["s"]
+        self.assertEqual(row["block_flops_legacy_single_block_n"], 1)
+        self.assertEqual(row["block_flops_n"], 0)
+        self.assertIsNone(row["block_flops_analytic"])
+        row = summarize_records([rec(legacy), rec(new)])["s"]
+        self.assertEqual(row["block_flops_legacy_single_block_n"], 1)
+        self.assertEqual(row["block_flops_n"], 1)
+        self.assertEqual(row["block_flops_analytic"], 5.0)
+        self.assertEqual(row["block_flops_num_blocks"], 2)
+        self.assertEqual(row["block_count"], 2)
+

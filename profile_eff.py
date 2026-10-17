@@ -512,6 +512,10 @@ def summarize_records(records) -> dict:
             row[f"{bucket}_share"] = _mean([t["shares"].get(bucket) for t in torch_profs])
         for kind in ("block", "decode"):
             fl = [p["flops"][kind] for p in profs if p.get("flops") and kind in p["flops"]]
+            if kind == "block":
+                # Records from before the whole-prefill count hold one block (no num_blocks): kept out of the means
+                row["block_flops_legacy_single_block_n"] = sum("num_blocks" not in f for f in fl)
+                fl = [f for f in fl if "num_blocks" in f]
             row[f"{kind}_flops_n"] = len(fl)
             row[f"{kind}_flops_measured"] = _mean([f["measured"] for f in fl])
             row[f"{kind}_flops_analytic"] = _mean([f["analytic"] for f in fl])
