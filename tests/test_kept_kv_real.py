@@ -11,6 +11,8 @@ eviction unchanged, the kept vision tokens stored as INT codes + scales (KIVI IN
 - Stored tensors, group statistics and kv_bytes (hand computation, < the FP16 bytes of the same tokens).
 - KIVI group statistics never include evicted tokens.
 - Attention over the real INT cache = attention over its dequantized tensors in a DynamicCache.
+- FP16 residual (the INT path's recent FP16 frames): the recent frames' kept tokens stay FP16 (exactly their FP16
+  values, at every compression and at decode), counted in kv_bytes; the kept tokens are the same as without it.
 CPU only; OSCAR uses random orthogonal rotations written under TMPDIR.
 """
 
@@ -107,8 +109,8 @@ class TestKeptKVCacheSelection(unittest.TestCase):
         if ckw["quantizer"] == "oscar":
             ckw = dict(ckw, oscar_rot_k=random_rotations(self.L, self.D, 1),
                        oscar_rot_v=random_rotations(self.L, self.D, 2))
-        return KeptKVCache(self.L, self.H, self.D, bits, self.sys_len, use_flash=False, fp_elem_bytes=4,
-                           **ckw, **kw)
+        kw = {"fp_elem_bytes": 4, **kw}
+        return KeptKVCache(self.L, self.H, self.D, bits, self.sys_len, use_flash=False, **ckw, **kw)
 
     def _blocks(self, seed, n_blocks=6, robust=False):
         """First block of 4 frames, then 1 frame per block; robust: per-head geometric value norms (ratio 1.5)"""
@@ -132,12 +134,12 @@ class TestKeptKVCacheSelection(unittest.TestCase):
         return dict(model=_stub_model(self.L), system_size=self.sys_len, inst_size=0, token_per_frame=self.T,
                     compress_frame_num=self.C, method="infinipot-v", tar_ratio=tar_ratio, query_ratio=0.25)
 
-    def _run(self, mode, blocks, tar_ratio=0.5):
+    def _run(self, mode, blocks, tar_ratio=0.5, **cache_kw):
         """Both paths over the same blocks -> (FP16 indices, kept indices, stored counts per head, cache)"""
         kw = self._compress_kwargs(tar_ratio)
         layers = [types.SimpleNamespace(keys=None, values=None) for _ in range(self.L)]
         past = types.SimpleNamespace(layers=layers, get_seq_length=lambda: layers[0].keys.shape[2])
-        cache = self._cache(mode)
+        cache = self._cache(mode, **cache_kw)
         idx16, idxq, n_stored = [], [], []
         for i, (k, v) in enumerate(blocks):
             for l in range(self.L):
@@ -362,6 +364,214 @@ class TestKeptKVStorageAndBytes(TestKeptKVCacheSelection):
                     self.assertTrue(torch.allclose(out, ref_out, atol=1e-5), (out - ref_out).abs().max())
 
 
+class TestKeptKVResidual(TestKeptKVCacheSelection):
+    """FP16 residual: recent_frames / kivi_residual (QuantizedKVCache.fp16_recent_frames), cache level"""
+
+    def test_ragged_residual_preserves_all_recent_tokens_and_attention(self):
+        s, H, D = self.sys_len, self.H, self.D
+        g = torch.Generator().manual_seed(31)
+        k = torch.randn(self.L, 1, H, s + 8, D, generator=g)
+        v = torch.randn(self.L, 1, H, s + 8, D, generator=g)
+        idx = torch.tensor([[0, 1, 4, 5, 6, 7], [0, 1, 2, 3, 6, 7]])
+        for mode in MODES:
+            with self.subTest(quantizer=mode[0]):
+                cache = self._cache(mode, recent_frames=2)
+                cache.token_per_frame = 2
+                before = []
+                for i, layer in enumerate(cache.layers):
+                    cache.update(k[i], v[i], i)
+                    layer.keep(torch.arange(8).expand(H, -1), 4)
+                    before.append(layer.fp16_kv())
+                cache.keep([idx] * self.L, recent_tokens=4)
+                for i, layer in enumerate(cache.layers):
+                    self.assertIsNotNone(layer.head_layers)
+                    self.assertEqual([h.num_fp() - s for h in layer.head_layers], [4, 2])
+                    self.assertEqual(cache.get_seq_length(i), s + 6)
+                    for h, head in enumerate(layer.head_layers):
+                        recent = idx[h][idx[h] >= 4] - 4
+                        self.assertTrue(torch.equal(head.fp_k[:, :, s:], k[i, :, h:h+1, s+4:][:, :, recent]))
+                    keys, values = layer.fp16_kv()
+                    for h in range(H):
+                        for actual, original in zip((keys, values), before[i]):
+                            self.assertTrue(torch.equal(actual[0, h, s:], original[0, h, s + idx[h]]))
+                    new_k = torch.randn(1, H, 2, D, generator=g)
+                    new_v = torch.randn(1, H, 2, D, generator=g)
+                    cache.update(new_k, new_v, i)
+                    q = torch.randn(1, 2*H, 2, D, generator=g)
+                    keys, values = layer.fp16_kv()
+                    expected, _ = _attention_math(q.transpose(1, 2), keys.transpose(1, 2),
+                                                  values.transpose(1, 2), True, D ** -0.5)
+                    torch.testing.assert_close(layer.attend(q, D ** -0.5), expected, atol=1e-5, rtol=1e-4)
+                cache.finalize(2)
+                self.assertEqual(cache.stats()["retained_vision_tokens_per_head"], 8)
+                self.assertEqual(cache.nbytes(), sum(_layer_bytes(h) for l in cache.layers for h in l.head_layers))
+                self.assertEqual(cache.fp16_bytes(), self.L * 2 * H * (s + 8) * D * 4)
+                # Subsequent compressions use each head's own quantized/FP16 boundary.
+                cache.keep([torch.tensor([[0, 1, 4, 6, 7], [0, 2, 3, 6, 7]])] * self.L, recent_tokens=2)
+                self.assertEqual(cache.get_seq_length(), s + 5)
+                for layer in cache.layers:
+                    self.assertEqual([h.num_fp() - s for h in layer.head_layers], [2, 2])
+
+    def test_half_precision_residual_storage_and_bytes_at_decode(self):
+        """Actual float16 tensors: recent frames survive compression/finalize and cost two bytes per value."""
+        H, D, s, T = self.H, self.D, self.sys_len, self.T
+        g = torch.Generator().manual_seed(29)
+        k = torch.randn(self.L, 1, H, s + 80, D, generator=g).half()
+        v = torch.randn(self.L, 1, H, s + 80, D, generator=g).half()
+        last_k = torch.randn(self.L, 1, H, 12, D, generator=g).half()
+        last_v = torch.randn(self.L, 1, H, 12, D, generator=g).half()
+        idx = torch.arange(8, 80).expand(H, -1)  # 72 kept, including the last two frames
+
+        def select(past_key_values, **kwargs):
+            return past_key_values, [idx] * self.L
+
+        for mode in MODES[:2]:
+            with self.subTest(quantizer=mode[0]):
+                cache = self._cache(mode, recent_frames=2, fp_elem_bytes=2)
+                for i in range(self.L):
+                    cache.update(k[i], v[i], i)
+                cache.compress_fp16(select, token_per_frame=T)
+                for i, layer in enumerate(cache.layers):
+                    self.assertTrue(torch.equal(layer.fp_k[:, :, s:], k[i, :, :, -2*T:]))
+                    self.assertTrue(torch.equal(layer.fp_v[:, :, s:], v[i, :, :, -2*T:]))
+                    cache.update(last_k[i], last_v[i], i)
+                cache.finalize(T)
+                total = 0
+                for i, layer in enumerate(cache.layers):
+                    self.assertEqual(layer.fp_k.dtype, torch.float16)
+                    self.assertEqual(layer.fp_v.dtype, torch.float16)
+                    self.assertTrue(torch.equal(layer.fp_k[:, :, -2*T:], last_k[i, :, :, -2*T:]))
+                    self.assertTrue(torch.equal(layer.fp_v[:, :, -2*T:], last_v[i, :, :, -2*T:]))
+                    n_q, n_fp = layer.num_quant(), layer.num_fp()
+                    self.assertEqual(n_q + n_fp - s, 84)
+                    fp = 2 * H * D * 2 * n_fp
+                    codes = 2 * H * n_q * D * mode[1] // 8
+                    if mode[0] == "kivi":
+                        self.assertEqual((n_q, n_fp), (64, s + 20))
+                        metadata = 2 * H * n_q * (D // 64) * 2 + H * (2 * D * 2 + 4)
+                    else:
+                        self.assertEqual((n_q, n_fp), (76, s + 8))
+                        metadata = 2 * H * n_q * 2 * 4 + H * D * 2
+                    self.assertEqual(layer.nbytes(), fp + codes + metadata)
+                    total += fp + codes + metadata
+                self.assertEqual(cache.stats()["kv_bytes"], total)
+                self.assertEqual(cache.stats()["fp16_residual_tokens"], 2 * T)
+
+    def test_residual_tokens_fp16_at_every_compression_and_decode(self):
+        """
+        TaR keeps the query frame (1 of 4 x 4 tokens) in every head: with recent_frames 1 its tokens stay FP16
+        (their exact values) after each compression and the last block's frame after finalize
+        """
+        T, s = self.T, self.sys_len
+        for mode in MODES:
+            with self.subTest(mode=mode[0]):
+                blocks = self._blocks(12)
+                kw = self._compress_kwargs(0.5)
+                cache = self._cache(mode, recent_frames=1)
+                for i, (k, v) in enumerate(blocks):
+                    for l in range(self.L):
+                        cache.update(k[l], v[l], l)
+                    if i == len(blocks) - 1:
+                        break
+                    before = [layer.fp16_kv() for layer in cache.layers]
+                    n_cand = cache.get_seq_length() - s
+                    idx = cache.compress_fp16(process_kv_cache, **kw)
+                    for layer, (kb, vb), ix in zip(cache.layers, before, idx):
+                        self.assertEqual(layer.num_fp() - s, T)  # the recent frame
+                        self.assertEqual(layer.num_quant(), self.C * T - T)  # same count as FP16 eviction
+                        self.assertEqual(ix[:, -T:].tolist(), [list(range(n_cand - T, n_cand))] * self.H)
+                        self.assertTrue(torch.equal(layer.fp_k[:, :, s:], kb[:, :, -T:]))
+                        self.assertTrue(torch.equal(layer.fp_v[:, :, s:], vb[:, :, -T:]))
+                cache.finalize(T)
+                k_last, v_last = blocks[-1]
+                for l, layer in enumerate(cache.layers):
+                    # At decode: the last frame FP16 as computed, the residual of the last compression quantized
+                    # ("kivi": 4 tokens < 64 stay FP16 too)
+                    n_fp16 = 2 * T if mode[0] == "kivi" else T
+                    self.assertEqual(layer.num_fp() - s, n_fp16)
+                    self.assertTrue(torch.equal(layer.fp_k[:, :, -T:], k_last[l][:, :, -T:]))
+                    self.assertTrue(torch.equal(layer.fp_v[:, :, -T:], v_last[l][:, :, -T:]))
+                    self.assertEqual(layer.num_quant() + layer.num_fp() - s, (self.C + 1) * T)
+                stats = cache.stats()
+                self.assertEqual((stats["fp16_recent_frames"], stats["fp16_residual_tokens"]), (1, T))
+                if mode[0] == "kivi":
+                    self.assertEqual(stats["kivi_fp16_leftover_tokens"], T)
+
+    def test_residual_bytes(self):
+        """kv_bytes by hand with the residual: FP16 system + residual (+ KIVI leftover) tokens, the rest INT"""
+        H, D, s, T = self.H, self.D, self.sys_len, self.T
+        for name, bits, _ in MODES:
+            with self.subTest(mode=name):
+                mode = next(m for m in MODES if m[0] == name)
+                _, _, _, cache = self._run(mode, self._blocks(13, n_blocks=7), recent_frames=1)
+                cache.finalize(T)
+                total = 0
+                for layer in cache.layers:
+                    N, n_fp = layer.num_quant(), layer.num_fp()
+                    retained = (self.C + 1) * T
+                    self.assertEqual(N + n_fp - s, retained)
+                    self.assertEqual(n_fp - s, 2 * T if name == "kivi" else T)
+                    fp = 2 * H * D * 4 * n_fp
+                    codes = 2 * H * N * D * bits // 8
+                    if name == "kivi":
+                        n_groups = layer.k_glen.numel()
+                        self.assertEqual(int(layer.k_glen.sum()), H * N)
+                        expected = fp + codes + 2 * H * N * (D // 64) * 2 + n_groups * (2 * D * 2 + 4)
+                    elif name == "oscar":
+                        expected = fp + codes + 2 * H * N * 2 * 4 + H * D * 2
+                    else:
+                        expected = fp + codes + 2 * H * N * 2 * (D // 64) * 2 + 2 * H * D * 2
+                    self.assertEqual(layer.nbytes(), expected)
+                    self.assertEqual(layer.nbytes(), _layer_bytes(layer))
+                    total += expected
+                stats = cache.stats()
+                self.assertEqual(stats["kv_bytes"], total)
+                self.assertEqual(stats["fp16_tokens"], s + (2 * T if name == "kivi" else T))
+                self.assertEqual(stats["kv_bytes_if_fp16"], self.L * 2 * H * D * 4 * (s + (self.C + 1) * T))
+                self.assertLess(stats["kv_bytes"], stats["kv_bytes_if_fp16"])
+
+    def test_residual_keeps_selection(self):
+        """
+        Robust ranking without TaR (the recent frame is not kept whole in every head): the same indices as FP16 at
+        every compression with and without the residual; every head keeps as many FP16 tokens
+        """
+        # (cache kwargs, recent frames R: kivi_residual 5 -> ceil(5 / 4) = 2 frames, "kivi" only)
+        for mode in MODES:
+            for cache_kw, R in (({"recent_frames": 1}, 1), ({"recent_frames": 2}, 2),
+                                ({"kivi_residual": 5}, 2 if mode[0] == "kivi" else 0)):
+                with self.subTest(mode=mode[0], **cache_kw):
+                    idx16, idxq, _, cache = self._run(mode, self._blocks(4, robust=True), tar_ratio=0.0, **cache_kw)
+                    for step16, stepq in zip(idx16, idxq):
+                        for a, b in zip(step16, stepq):
+                            self.assertTrue(torch.equal(a, b))
+                    self.assertEqual(cache.recent_tokens(), R * self.T)
+                    for layer in cache.layers:
+                        # Before finalize: the last compression's residual (<= R frames) and the last block
+                        self.assertLessEqual(layer.num_fp() - self.sys_len, self.T + R * self.T)
+                        self.assertEqual(layer.num_quant() + layer.num_fp() - self.sys_len, (self.C + 1) * self.T)
+
+    def test_fp16_residual_rule(self):
+        """fp16_residual: the largest kept count in the recent slots over the heads, capped by the fewest FP16"""
+        cache = self._cache(MODES[1])
+        layer = cache.layers[0]
+        g = torch.Generator().manual_seed(14)
+        s = self.sys_len
+        k = torch.randn(1, self.H, s + 10, self.D, generator=g)
+        layer.append(k, torch.randn(1, self.H, s + 10, self.D, generator=g))
+        idx = torch.tensor([[0, 1, 2, 7, 8, 9], [0, 4, 5, 6, 7, 9]])  # recent slots 7..9: 3 and 2 kept
+        self.assertEqual(layer.fp16_residual(idx, 3), 3)
+        self.assertEqual(layer.fp16_residual(idx, 0), 0)
+        self.assertEqual(layer.fp16_residual(torch.tensor([[0, 1, 2, 3, 8, 9], [0, 1, 2, 3, 4, 9]]), 3), 2)
+        layer.keep(idx, 3)
+        self.assertEqual((layer.num_quant(), layer.num_fp() - s), (3, 3))
+        # The last 3 kept tokens of each head stay FP16: head 1's slot 6 too, older than the recent 3 slots
+        self.assertTrue(torch.equal(layer.fp_k[0, 0, s:], k[0, 0, s + torch.tensor([7, 8, 9])]))
+        self.assertTrue(torch.equal(layer.fp_k[0, 1, s:], k[0, 1, s + torch.tensor([6, 7, 9])]))
+        # Capped by the head with the fewest kept FP16 candidates: slots >= 3 are stored now
+        idx = torch.tensor([[0, 1, 3, 4, 5], [0, 1, 2, 4, 5]])  # 3 and 2 kept FP16 candidates
+        self.assertEqual(layer.fp16_residual(idx, 6), 2)
+
+
 class TestKeptKVRealEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -381,8 +591,10 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
             kw.setdefault("oscar_rotation_dir", self.tmp.name)
         return self.Eval("tiny/Qwen2.5-VL-tiny", model=self.model, processor=object(), **kw)
 
-    KIVI = {"kept_kv_bits": 4, "kv_quantizer": "kivi", "kivi_group_size": 64}
+    # kivi_residual 48 = 2 frames of 24 tokens = the default recent_fp16_frames int(0.25 * 8)
+    KIVI = {"kept_kv_bits": 4, "kv_quantizer": "kivi", "kivi_group_size": 64, "kivi_residual": 48}
     OSCAR = {"kept_kv_bits": 2, "kv_quantizer": "oscar"}
+    NO_RESIDUAL = {"recent_fp16_frames": 0, "kivi_residual": 0}
 
     def _block_process(self, ev, inputs):
         """block_process without decoding; returns the cache the generation stage would get"""
@@ -393,6 +605,8 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
 
     def test_off_and_simulated_identical_to_0923788(self):
         inputs, _, _, _ = tiny_inputs(frames=30, grid_h=8, grid_w=12)
+        added = ("max_kv_bytes_before_compress", "max_kv_bytes_after_compress", "kv_mb", "kv_mb_peak",
+                 "decode_tokens", "decode_tok_per_s")
         timing = ("prefill_time", "decode_time", "compress_time_s", "compress_overhead_pct")
         for kw in ({}, {"adaptive_pooling": True}, {"kept_kv_bits": 4}, {"kept_kv_bits": 2, "adaptive_pooling": True},
                    {"fake_quant_bits": 4}):
@@ -407,7 +621,7 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
                 for l, l_ref in zip(past.layers, past_ref.layers):
                     self.assertTrue(torch.equal(l.keys, l_ref.keys))
                     self.assertTrue(torch.equal(l.values, l_ref.values))
-                self.assertEqual({k: v for k, v in ev.last_stats.items() if k not in timing},
+                self.assertEqual({k: v for k, v in ev.last_stats.items() if k not in timing + added},
                                  {k: v for k, v in ev_ref.last_stats.items() if k not in timing})
                 self.assertNotIn("kept_kv_storage", ev.experiment_config("videomme"))
 
@@ -425,7 +639,8 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
             ev16 = self._evaluator()
             past16 = self._block_process(ev16, inputs)
             idx16, calls[:] = list(calls), []
-            for kw in (self.KIVI, self.OSCAR, {"kept_kv_bits": 4, "kept_kv_storage": "real"}):
+            for kw in (self.KIVI, self.OSCAR, {"kept_kv_bits": 4, "kept_kv_storage": "real"},
+                       {**self.KIVI, **self.NO_RESIDUAL}, {**self.OSCAR, **self.NO_RESIDUAL}):
                 with self.subTest(**kw):
                     ev = self._evaluator(**kw)
                     cache = self._block_process(ev, inputs)
@@ -445,18 +660,26 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
                     self.assertEqual(st["retained_vision_tokens_per_head"], st16["retained_vision_tokens_per_head"])
                     self.assertEqual(st["retained_tokens_per_head"], past16.layers[0].keys.shape[2])
                     self.assertEqual(st["kv_bytes_if_fp16"], st16["kv_bytes"])
-                    self.assertLess(st["kv_bytes"], 0.5 * st["kv_bytes_if_fp16"])
+                    self.assertLess(st["kv_bytes"], st["kv_bytes_if_fp16"])
                     self.assertEqual(st["kv_bytes"], cache.nbytes())
+                    self.assertEqual(st["max_kv_bytes_before_compress"], ev.last_kv_peak["before_compress"])
+                    self.assertGreater(st["max_kv_bytes_before_compress"], st["max_kv_bytes_after_compress"])
+                    self.assertGreaterEqual(st["max_kv_bytes_before_compress"], st["kv_bytes"])
                     self.assertEqual(st["kept_kv_bits"], kw["kept_kv_bits"])
                     self.assertEqual(st["kv_quantizer"], kw.get("kv_quantizer", "minmax"))
                     self.assertEqual(st["kept_kv_storage"], "real")
                     self.assertGreater(st["quant_tokens_per_head"], 0)
+                    # The default residual: int(0.25 * 8) = 2 recent frames (the TaR query frames, kept in every
+                    # head), then quantized at finalize except the last 2 frames
+                    R = 0 if kw.get("recent_fp16_frames") == 0 else 2
+                    self.assertEqual((st["fp16_recent_frames"], st["fp16_residual_tokens"]), (R, R * T))
                     if kw.get("kv_quantizer") == "kivi":
-                        # The last block (2 new frames x 24 tokens = 48 < 64) stays FP16 at finalize
-                        self.assertEqual(st["fp16_tokens"] - sys_len, 2 * T)
+                        # The last block (2 new frames x 24 tokens = 48 < 64), after the residual's 2 frames when
+                        # it is on: those 48 are the leftover, quantized at finalize only as a whole group of 64
+                        self.assertEqual(st["fp16_tokens"] - sys_len, R * T + 2 * T)
                         self.assertEqual(st["kivi_fp16_leftover_tokens"], 2 * T)
                     else:
-                        self.assertEqual(st["fp16_tokens"], sys_len)
+                        self.assertEqual(st["fp16_tokens"], sys_len + R * T)
 
     def test_decode_matches_dequantized_dynamic_cache(self):
         from transformers import DynamicCache
@@ -464,6 +687,7 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
         for kw in (self.KIVI, self.OSCAR):
             with self.subTest(**kw):
                 cache = self._block_process(self._evaluator(**kw), inputs)
+                self.assertGreater(cache.layers[0].num_fp() - sys_len, 0)  # the FP16 residual
                 dyn = DynamicCache()
                 for i, layer in enumerate(cache.layers):
                     k, v = layer.fp16_kv()
@@ -491,19 +715,33 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
         config = ev.experiment_config("videomme")
         self.assertEqual((config["kept_kv_bits"], config["kv_quantizer"], config["kivi_group_size"],
                           config["kept_kv_storage"]), (4, "kivi", 64, "real"))
-        self.assertNotIn("kivi_residual", config)
-        self.assertIsNone(config["recent_fp16_frames"])
-        config = self._evaluator(**self.OSCAR).experiment_config("videomme")
+        # The FP16 residual's settings (default recent_fp16_frames int(0.25 * 8) = 2)
+        self.assertEqual((config["kivi_residual"], config["recent_fp16_frames"]), (48, 2))
+        config = self._evaluator(**self.OSCAR, recent_fp16_frames=1).experiment_config("videomme")
         self.assertEqual((config["kept_kv_bits"], config["kv_quantizer"], config["oscar_rotation_dir"]),
                          (2, "oscar", self.tmp.name))
+        self.assertEqual(config["recent_fp16_frames"], 1)
+        self.assertNotIn("kivi_residual", config)
+        # Simulated minmax and FP16 configs as before
+        for kw in ({"kept_kv_bits": 4}, {}):
+            config = self._evaluator(**kw).experiment_config("videomme")
+            self.assertIsNone(config["recent_fp16_frames"])
+            self.assertNotIn("kivi_residual", config)
         parser = qwen_inference_ovu.build_parser()
         args = parser.parse_args(["--dataset", "videomme", "--kv_bits", "16", "--kept_kv_bits", "4",
-                                  "--kv_quantizer", "kivi", "--kivi_group_size", "64"])
+                                  "--kv_quantizer", "kivi", "--kivi_group_size", "64",
+                                  "--recent_fp16_frames", "1", "--kivi_residual", "48"])
         self.assertEqual((args.kept_kv_bits, args.kv_quantizer, args.kivi_group_size, args.kept_kv_storage),
                          (4, "kivi", 64, "auto"))
+        # Both residual options survive CLI parsing and evaluator validation in the real kept mode.
+        config = self._evaluator(kept_kv_bits=args.kept_kv_bits, kv_bits=args.kv_bits,
+                                 kv_quantizer=args.kv_quantizer, kivi_group_size=args.kivi_group_size,
+                                 recent_fp16_frames=args.recent_fp16_frames,
+                                 kivi_residual=args.kivi_residual).experiment_config("videomme")
+        self.assertEqual((config["recent_fp16_frames"], config["kivi_residual"]), (1, 48))
         args = parser.parse_args(["--dataset", "videomme", "--kept_kv_bits", "2", "--kv_quantizer", "oscar",
-                                  "--oscar_rotation_dir", "d"])
-        self.assertEqual((args.kept_kv_bits, args.kv_quantizer), (2, "oscar"))
+                                  "--oscar_rotation_dir", "d", "--recent_fp16_frames", "3"])
+        self.assertEqual((args.kept_kv_bits, args.kv_quantizer, args.recent_fp16_frames), (2, "oscar", 3))
         # minmax stays simulated by default
         self.assertEqual(self._evaluator(kept_kv_bits=4).kept_kv_storage, "simulated")
         self.assertEqual(self._evaluator(**self.KIVI).kept_kv_storage, "real")
@@ -520,6 +758,17 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
             self._evaluator(kv_quantizer="kivi", fake_quant_bits=4)
         with self.assertRaises(ValueError):
             self._evaluator(kv_bits=4, **self.KIVI)
+        # A residual covering every kept frame: compress_frame_num 6, 128 tokens = 6 frames of 24 (as the INT path)
+        inputs, _, _, _ = tiny_inputs(frames=30, grid_h=8, grid_w=12)
+        for kw in ({**self.KIVI, "kivi_residual": 128}, {**self.OSCAR, "recent_fp16_frames": 6}):
+            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "recent FP16 frames"):
+                self._block_process(self._evaluator(**kw), inputs)
+
+    def test_negative_residual_rejected(self):
+        for kw, field in (({**self.KIVI, "kivi_residual": -1}, "kivi_residual"),
+                          ({**self.OSCAR, "recent_fp16_frames": -1}, "recent_fp16_frames")):
+            with self.subTest(**kw), self.assertRaisesRegex(ValueError, field):
+                self._evaluator(**kw)
 
 
 if __name__ == "__main__":

@@ -1254,8 +1254,9 @@ class _KeptFP16ViewLayer:
 class KeptKVLayer(QuantKVLayer):
     """
     One layer of KeptKVCache. Per head, in temporal order like the FP16 eviction cache (no positions are stored):
-        fp_k / fp_v [1, H, L_fp, D]: system tokens, then the vision tokens not quantized yet (the block appended since
-            the last compression; after finalize the KIVI leftover of < kivi_group_size tokens), then text
+        fp_k / fp_v [1, H, L_fp, D]: system tokens, then the vision tokens not quantized yet (the FP16 residual of
+            the last compression and the block appended since; after finalize the residual's recent frames and the
+            KIVI leftover of < kivi_group_size tokens), then text
         k_codes / v_codes [1, H, N, D * bits / 8] uint8: the N quantized vision tokens kept, before the FP16 ones
     "minmax" / "oscar": per-token scale / zero point [1, H, N, groups] as in QuantKVLayer (k_mean / k_std: the key
     channel statistics, fixed at the first compression). "kivi": v_scale / v_zero per token [1, H, N, D / G]; the key
@@ -1267,12 +1268,75 @@ class KeptKVLayer(QuantKVLayer):
     def __init__(self, cache: "KeptKVCache", layer_idx: int = 0):
         super().__init__(cache, layer_idx)
         self.k_glen = None
+        self.head_layers = None  # rare ragged residual: independent storage, equal total tokens per head
+
+    def num_fp(self) -> int:
+        return self.head_layers[0].num_fp() if self.head_layers else super().num_fp()
 
     def num_quant(self) -> int:
+        if self.head_layers:
+            return self.head_layers[0].num_quant()
         return 0 if self.k_codes is None else self.k_codes.shape[2]
 
     def _tensors(self):
+        if self.head_layers:
+            return [t for head in self.head_layers for t in head._tensors()]
         return super()._tensors() + [self.k_glen]
+
+    def append(self, key_states, value_states):
+        if self.head_layers:
+            for h, head in enumerate(self.head_layers):
+                head.append(key_states[:, h:h+1], value_states[:, h:h+1])
+            self.seen += key_states.shape[2]
+        else:
+            super().append(key_states, value_states)
+
+    def attend(self, query, scaling: float):
+        if not self.head_layers:
+            return super().attend(query, scaling)
+        group = query.shape[1] // len(self.head_layers)
+        return torch.cat([head.attend(query[:, h*group:(h+1)*group], scaling)
+                          for h, head in enumerate(self.head_layers)], dim=2)
+
+    def _split_heads(self):
+        """Preserve codes/statistics while allowing different FP16 residual lengths in each head."""
+        # Keep the actual cache weak reference (constructing a weak proxy of a proxy is invalid).
+        heads = []
+        tensors = ("fp_k", "fp_v", "k_codes", "v_codes", "v_scale", "v_zero", "k_mean", "k_std")
+        if self.cache.quantizer != "kivi":
+            tensors += ("k_scale", "k_zero")
+        if self.k_glen is not None:
+            ends = self.k_glen.long().cumsum(0)
+            group_head = (ends - self.k_glen.long()) // self.num_quant()
+        for h in range(self.fp_k.shape[1]):
+            head = object.__new__(KeptKVLayer)
+            head.__dict__ = self.__dict__.copy()
+            for name in tensors:
+                tensor = getattr(self, name)
+                setattr(head, name, None if tensor is None else tensor[:, h:h+1].clone())
+            if self.cache.quantizer == "kivi" and self.k_glen is not None:
+                live = group_head == h
+                head.k_glen = self.k_glen[live].clone()
+                head.k_scale = self.k_scale[live].clone()
+                head.k_zero = self.k_zero[live].clone()
+            heads.append(head)
+        for name in tensors + ("k_scale", "k_zero", "k_glen"):
+            setattr(self, name, None)
+        self.head_layers = heads
+
+    def keep_recent(self, idx, recent_tokens):
+        if not self.head_layers and recent_tokens > 0:
+            N = self.num_quant()
+            n_cand = N + self.num_fp() - self.cache.sys_len
+            recent = (idx >= max(N, n_cand - recent_tokens)).sum(dim=1)
+            if int(recent.max()) > int((idx >= N).sum(dim=1).min()):
+                self._split_heads()
+        if self.head_layers:
+            for h, head in enumerate(self.head_layers):
+                row = idx[h:h+1]
+                head.keep(row, head.fp16_residual(row, recent_tokens))
+        else:
+            self.keep(idx, self.fp16_residual(idx, recent_tokens))
 
     def dequant_range(self, start: int, end: int, dtype):
         if self.cache.quantizer != "kivi":
@@ -1294,6 +1358,9 @@ class KeptKVLayer(QuantKVLayer):
 
     def fp16_kv(self, dtype=None):
         """[system | stored tokens dequantized | FP16 tokens] keys, values [1, H, L, D] in the model dtype"""
+        if self.head_layers:
+            kv = [head.fp16_kv(dtype) for head in self.head_layers]
+            return tuple(torch.cat([pair[i] for pair in kv], dim=1) for i in range(2))
         dtype = self.fp_k.dtype if dtype is None else dtype
         s = min(self.cache.sys_len, self.num_fp())
         if self.num_quant() == 0:
@@ -1302,17 +1369,37 @@ class KeptKVLayer(QuantKVLayer):
         return (torch.cat([self.fp_k[:, :, :s].to(dtype), k, self.fp_k[:, :, s:].to(dtype)], dim=2),
                 torch.cat([self.fp_v[:, :, :s].to(dtype), v, self.fp_v[:, :, s:].to(dtype)], dim=2))
 
-    def keep(self, idx: torch.Tensor, n_tail: int = 0):
+    def fp16_residual(self, idx: torch.Tensor, recent_tokens: int) -> int:
+        """
+        Kept tokens of every head that keep() leaves FP16 at a compression: the kept FP16 candidates among the last
+        `recent_tokens` candidate slots (the recent frames), as many in every head so that the FP16 part is not
+        ragged: the largest such count over the heads, capped by the fewest kept FP16 candidates of a head. When the
+        selection keeps the whole recent frames in every head (InfiniPot-V with TaR: its query frames), exactly
+        those. keep_recent() splits the heads if this cap would exclude a selected recent token.
+        idx [H, K] as in keep().
+        """
+        if recent_tokens <= 0:
+            return 0
+        N = self.num_quant()
+        n_cand = N + self.num_fp() - self.cache.sys_len
+        recent = (idx >= max(N, n_cand - recent_tokens)).sum(dim=1)
+        return min(int(recent.max()), int((idx >= N).sum(dim=1).min()))
+
+    def keep(self, idx: torch.Tensor, n_fp16: int = 0):
         """
         Apply FP16 eviction's selection. idx [H, K] (sorted per head): kept slots of the vision sequence [stored
-        tokens | FP16 vision tokens except the last n_tail]. Stored tokens are only gathered; kept FP16 tokens are
-        quantized (once) and appended in order; the others are dropped. The last n_tail FP16 vision tokens stay FP16.
+        tokens | FP16 vision tokens]. Stored tokens are only gathered; kept FP16 tokens are quantized (once) and
+        appended in order, except the last n_fp16 kept tokens of every head (FP16 candidates, fp16_residual), which
+        stay FP16; the others are dropped.
         """
         cache = self.cache
         s, N = cache.sys_len, self.num_quant()
         fp_k, fp_v = self.fp_k[:, :, s:], self.fp_v[:, :, s:]
         D = self.fp_k.shape[3]
         idx = idx.unsqueeze(0).long()
+        K = idx.shape[2] - n_fp16
+        res_idx, idx = idx[:, :, K:], idx[:, :, :K]
+        assert bool((res_idx >= N).all()), "the FP16 residual must be FP16 candidates"
         stored = idx < N  # a prefix of every head's row
         n_stored = stored.sum(dim=2)[0]
         new_idx = (idx - N).clamp_min(0).unsqueeze(-1).expand(-1, -1, -1, D)
@@ -1322,30 +1409,34 @@ class KeptKVLayer(QuantKVLayer):
             self._fix_key_stats(fp_k)
 
         names = ("k_codes", "k_scale", "k_zero", "v_codes", "v_scale", "v_zero")
-        per_token = (0, 3, 4, 5) if cache.quantizer == "kivi" else range(6)
-        if cache.quantizer == "kivi":
-            K = idx.shape[2]
-            k_codes, k_scale, k_zero, lengths, _ = kivi_quantize_keys_ragged(
-                new_k, n_stored, torch.full_like(n_stored, K), cache.bits, cache.group_size)
-            new = (k_codes, None, None) + quantize_groups(new_v, cache.bits, cache.group_size)
+        if K == 0:  # every kept token stays FP16
+            for name in names + ("k_glen",):
+                setattr(self, name, None)
         else:
-            new = self._quantize(new_k, new_v)
-        keep_idx = idx.clamp(max=max(N - 1, 0))
-        out = {}
-        for i in per_token:
-            t_new = new[i]
-            if N > 0:
-                t_old = getattr(self, names[i]).gather(2, keep_idx.unsqueeze(-1).expand(-1, -1, -1, t_new.shape[-1]))
-                t_new = torch.where(stored.unsqueeze(-1), t_old, t_new)
-            out[names[i]] = t_new.contiguous()
-        if cache.quantizer == "kivi":
-            self._keep_kivi_groups(idx, stored, k_scale, k_zero, lengths)
-        for name, t in out.items():
-            setattr(self, name, t)
+            per_token = (0, 3, 4, 5) if cache.quantizer == "kivi" else range(6)
+            if cache.quantizer == "kivi":
+                k_codes, k_scale, k_zero, lengths, _ = kivi_quantize_keys_ragged(
+                    new_k, n_stored, torch.full_like(n_stored, K), cache.bits, cache.group_size)
+                new = (k_codes, None, None) + quantize_groups(new_v, cache.bits, cache.group_size)
+            else:
+                new = self._quantize(new_k, new_v)
+            keep_idx = idx.clamp(max=max(N - 1, 0))
+            out = {}
+            for i in per_token:
+                t_new = new[i]
+                if N > 0:
+                    t_old = getattr(self, names[i]).gather(
+                        2, keep_idx.unsqueeze(-1).expand(-1, -1, -1, t_new.shape[-1]))
+                    t_new = torch.where(stored.unsqueeze(-1), t_old, t_new)
+                out[names[i]] = t_new.contiguous()
+            if cache.quantizer == "kivi":
+                self._keep_kivi_groups(idx, stored, k_scale, k_zero, lengths)
+            for name, t in out.items():
+                setattr(self, name, t)
 
-        tail_k, tail_v = fp_k[:, :, fp_k.shape[2] - n_tail:], fp_v[:, :, fp_v.shape[2] - n_tail:]
-        self.fp_k = torch.cat([self.fp_k[:, :, :s], tail_k], dim=2)
-        self.fp_v = torch.cat([self.fp_v[:, :, :s], tail_v], dim=2)
+        res_idx = (res_idx - N).unsqueeze(-1).expand(-1, -1, -1, D)
+        self.fp_k = torch.cat([self.fp_k[:, :, :s], fp_k.gather(2, res_idx)], dim=2)
+        self.fp_v = torch.cat([self.fp_v[:, :, :s], fp_v.gather(2, res_idx)], dim=2)
 
     def _keep_kivi_groups(self, idx, stored, new_scale, new_zero, new_len):
         """
@@ -1375,20 +1466,27 @@ class KeptKVLayer(QuantKVLayer):
         self.k_scale = torch.cat(scales)[order].contiguous()
         self.k_zero = torch.cat(zeros)[order].contiguous()
 
-    def finalize(self):
+    def finalize(self, recent_tokens: int = 0):
         """
-        Quantize the vision tokens no compression saw (the last block): "minmax" / "oscar" all of them, "kivi" the
-        whole key groups of kivi_group_size; the leftover (< group size, the same in every head) stays FP16
+        Quantize the FP16 vision tokens before the question (the last block, which no compression saw, and the
+        residual of the last compression) except the last `recent_tokens` (the recent frames): "minmax" / "oscar" all
+        of them, "kivi" the whole key groups of kivi_group_size; the leftover (< group size, the same in every head)
+        stays FP16
         """
+        if self.head_layers:
+            for head in self.head_layers:
+                head.finalize(recent_tokens)
+            return
         cache = self.cache
         s = cache.sys_len
         n_fp = self.num_fp() - s
-        n_new = n_fp // cache.group_size * cache.group_size if cache.quantizer == "kivi" else n_fp
+        n_q = max(0, n_fp - recent_tokens)
+        n_new = n_q // cache.group_size * cache.group_size if cache.quantizer == "kivi" else n_q
         if n_new == 0:
             return
         H = self.fp_k.shape[1]
-        idx = torch.arange(self.num_quant() + n_new, device=self.fp_k.device).view(1, -1).expand(H, -1)
-        self.keep(idx, n_tail=n_fp - n_new)
+        idx = torch.arange(self.num_quant() + n_fp, device=self.fp_k.device).view(1, -1).expand(H, -1)
+        self.keep(idx, n_fp - n_new)
 
 
 class KeptKVCache(QuantizedKVCache):
@@ -1401,8 +1499,12 @@ class KeptKVCache(QuantizedKVCache):
     with causal attention, the quantized part dequantized tile by tile). At each compression process_kv_cache runs
     unchanged on fp16_view() = [system | stored tokens dequantized | FP16 vision tokens], per layer; keep() then
     gathers the kept stored tokens (never re-quantized), quantizes the kept FP16 ones once and drops the others.
-    After a compression every kept vision token is quantized; finalize() quantizes the last block before the
-    question (KIVI: whole groups; the leftover stays FP16). System and text tokens stay FP16.
+    FP16 residual (the INT path's rule, QuantizedKVCache.fp16_recent_frames): the kept tokens of the last R =
+    max(recent_frames, "kivi": ceil(kivi_residual / tokens per frame)) frames stay FP16 at a compression
+    (fp16_residual) and are quantized at a later one if still kept; finalize() quantizes the FP16 vision tokens
+    before the question except the last R frames (KIVI: whole groups; the leftover stays FP16). After a compression
+    every other kept vision token is quantized. System and text tokens stay FP16. The residual changes the
+    precision of kept tokens only, never which tokens are kept.
 
     Differences from the FP16 run: stored tokens are scored on their dequantized values at later compressions (the
     FP16 originals are gone), and blocks after the first are computed attending to the quantized cache, so their keys
@@ -1414,8 +1516,14 @@ class KeptKVCache(QuantizedKVCache):
     end on whole groups while keeping equal token counts). Group statistics cover only the kept tokens of the group.
     """
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, recent_frames: int = 0, kivi_residual: int = 0, **kwargs):
+        """
+        QuantizedKVCache's arguments. recent_frames, kivi_residual: the FP16 residual, R recent frames as in
+        fp16_recent_frames (0, 0: none, every kept vision token quantized)
+        """
+        super().__init__(*args, kivi_residual=kivi_residual, **kwargs)
+        self.recent_frames = recent_frames
+        self.token_per_frame = None  # set by compress_fp16 / finalize
         self.layers = [KeptKVLayer(self, i) for i in range(len(self.layers))]
 
     def compress(self, *args, **kwargs):
@@ -1432,19 +1540,34 @@ class KeptKVCache(QuantizedKVCache):
         select_fn(past_key_values=fp16_view(), **kwargs) -> (_, kept_indices) like process_kv_cache; applies the
         kept indices (keep) and returns them (None: nothing compressed)
         """
+        self.token_per_frame = kwargs["token_per_frame"]
         _, kept_indices = select_fn(past_key_values=self.fp16_view(), **kwargs)
         if kept_indices is not None:
-            self.keep(kept_indices)
+            self.keep(kept_indices, self.recent_tokens())
         return kept_indices
 
-    def keep(self, kept_indices):
-        """kept_indices: per layer [H, K] sorted indices into the vision tokens (what process_kv_cache returns)"""
-        for layer, idx in zip(self.layers, kept_indices):
-            layer.keep(idx)
+    def recent_tokens(self) -> int:
+        """Tokens of the R recent frames the FP16 residual covers"""
+        if self.token_per_frame is None:
+            if self.fp16_recent_frames(1, self.recent_frames):
+                raise ValueError("the FP16 residual needs token_per_frame (compress_fp16 or finalize)")
+            return 0
+        return self.fp16_recent_frames(self.token_per_frame, self.recent_frames) * self.token_per_frame
 
-    def finalize(self):
+    def keep(self, kept_indices, recent_tokens: int = 0):
+        """
+        kept_indices: per layer [H, K] sorted indices into the vision tokens (what process_kv_cache returns); the
+        kept ones among the last recent_tokens candidates stay FP16 (KeptKVLayer.fp16_residual)
+        """
+        for layer, idx in zip(self.layers, kept_indices):
+            layer.keep_recent(idx, recent_tokens)
+
+    def finalize(self, token_per_frame: Optional[int] = None):
+        if token_per_frame is not None:
+            self.token_per_frame = token_per_frame
+        recent_tokens = self.recent_tokens()
         for layer in self.layers:
-            layer.finalize()
+            layer.finalize(recent_tokens)
 
     def fp16_bytes(self) -> int:
         """Bytes the same tokens take in the model dtype (the FP16 run's kv_bytes)"""
@@ -1453,7 +1576,9 @@ class KeptKVCache(QuantizedKVCache):
 
     def stats(self) -> dict:
         layer = self.layers[0]
-        n_fp, n_q = layer.num_fp(), layer.num_quant()
+        heads = layer.head_layers or [layer]
+        n_fp = sum(h.num_fp() for h in heads) / len(heads) if layer.head_layers else layer.num_fp()
+        n_q = sum(h.num_quant() for h in heads) / len(heads) if layer.head_layers else layer.num_quant()
         sys_tokens = min(self.sys_len, n_fp)
         stats = {
             "kv_bits": 16,
@@ -1468,12 +1593,18 @@ class KeptKVCache(QuantizedKVCache):
             "kv_bytes": self.nbytes(),
             "kv_bytes_if_fp16": self.fp16_bytes(),
         }
+        # FP16 residual: the recent frames' tokens kept FP16 (after finalize: those of the last R frames)
+        T = self.token_per_frame
+        residual = min(self.recent_tokens(), n_fp - sys_tokens)
+        stats.update(fp16_recent_frames=0 if T is None else self.fp16_recent_frames(T, self.recent_frames),
+                     fp16_residual_tokens=residual)
         if self.quantizer == "oscar":
             stats["oscar_center_keys"] = self.oscar_center_keys
         if self.quantizer == "kivi":
             stats.update(kivi_group_size=self.group_size,
-                         kivi_key_groups_per_layer=[0 if l.k_glen is None else l.k_glen.numel() for l in self.layers],
-                         kivi_fp16_leftover_tokens=n_fp - sys_tokens)
+                         kivi_key_groups_per_layer=[sum(0 if h.k_glen is None else h.k_glen.numel()
+                                                       for h in (l.head_layers or [l])) for l in self.layers],
+                         kivi_fp16_leftover_tokens=n_fp - sys_tokens - residual)
         return stats
 
 
@@ -1513,12 +1644,19 @@ def install_quant_attention(names=("flash_attention_2", "sdpa")):
             AttentionInterface.register(name, _wrap(fn))
 
 
+def kv_cache_nbytes(past_key_values) -> int:
+    """Bytes of a QuantizedKVCache / KeptKVCache (nbytes) or of a DynamicCache's keys and values"""
+    if isinstance(past_key_values, QuantizedKVCache):
+        return past_key_values.nbytes()
+    return sum(l.keys.numel() * l.keys.element_size() + l.values.numel() * l.values.element_size()
+               for l in past_key_values.layers)
+
+
 def dynamic_cache_stats(past_key_values, sys_len: int) -> dict:
     """Same stats as QuantizedKVCache.stats for a DynamicCache (FP16 eviction)"""
     layers = past_key_values.layers
     n = layers[0].keys.shape[2]
-    kv_bytes = sum(l.keys.numel() * l.keys.element_size() + l.values.numel() * l.values.element_size()
-                   for l in layers)
+    kv_bytes = kv_cache_nbytes(past_key_values)
     return {
         "kv_bits": 16,
         "system_tokens": min(sys_len, n),

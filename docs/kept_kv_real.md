@@ -29,10 +29,23 @@ At each compression of `_block_wise_prefill`:
    the FP16 run's cache size).
 2. `process_kv_cache` runs unchanged and returns the kept indices per layer and head.
 3. `keep()`: kept stored tokens are only gathered (never re-quantized), newly kept FP16 tokens are quantized once and
-   appended, the others are dropped. After a compression every kept vision token is quantized.
+   appended, the others are dropped. The most recent frames' kept tokens stay FP16 at that compression.
 
-`finalize()` quantizes the last block's vision tokens (no compression sees them) before the question. System and
-text tokens stay FP16.
+The residual uses the INT path's `QuantizedKVCache.fp16_recent_frames` rule. Let
+`recent_fp16_frames` default to `int(query_ratio * block_size)`. OSCAR uses that many recent frames; KIVI uses
+`max(recent_fp16_frames, ceil(kivi_residual / tokens_per_frame))`. Both options work with `--kv_bits 16
+--kept_kv_bits 4|2` and real storage. KIVI's default `kivi_residual` is 128 tokens. These settings are recorded in
+the run config (`kivi_residual` only for KIVI); configs of other modes retain their existing fields.
+
+`finalize()` quantizes the last block's older vision tokens before the question, leaving its last R frames FP16
+at decode. System and text tokens stay FP16. The residual changes precision only: selection and the retained
+token count per head follow FP16 eviction. Set `--recent_fp16_frames 0 --kivi_residual 0` to disable the residual
+(OSCAR needs only `--recent_fp16_frames 0`).
+
+When a shared FP16 suffix cannot cover all selected recent tokens in every head, that layer switches to
+per-head storage and attention. This preserves every selected recent token in FP16 without padding or changing
+the total token count per head. Existing INT codes and group statistics are gathered unchanged. In this case
+`fp16_tokens` and `quant_tokens_per_head` report means over heads; `kv_bytes` counts all actual tensors.
 
 Differences from the FP16 run. Both come from the quantization error, as in the `KeptKVQuantizer` simulation:
 - Later compressions score stored tokens on their dequantized values, because the FP16 originals are gone.
@@ -50,10 +63,10 @@ tokens: they are formed after selection, over the kept tokens only.
 
 - Ragged heads. Heads keep different numbers of already-stored tokens, so they quantize different numbers of new
   tokens. The tokens a compression quantizes in a head form groups from its first one, and its last group can be
-  shorter than G (statistics over that group's tokens only). There is no FP16 carry at compressions: an equal token
+  shorter than G (statistics over that group's tokens only). There is no group-alignment FP16 carry at compressions: an equal token
   count per head with every head ending on whole groups is impossible, and a per-head FP16 carry would make the FP16
   part ragged.
-- Finalize. The last block has the same count in every head. Whole groups are quantized; the leftover (< G tokens)
+- Finalize. After reserving the recent FP16 frames, whole groups are quantized; the leftover (< G tokens)
   stays FP16, like KIVI's not-yet-full group, and is counted as FP16 bytes (`kivi_fp16_leftover_tokens`).
 - Eviction of stored tokens. A group's statistics stay while any of its tokens is live in that head. Storage is flat
   over the heads: `k_scale` / `k_zero` [live groups, D] fp16 and `k_glen` [live groups] int32 (live tokens per
@@ -79,9 +92,28 @@ issue.
 
 No positions are stored. `kv_bytes_if_fp16` is what the same tokens take in FP16 (equal to the FP16 run's
 `kv_bytes`). The record also has `kept_kv_bits`, `kept_kv_storage: "real"`, `kv_quantizer`,
-`quant_tokens_per_head`, `fp16_tokens` (system + KIVI leftover) and `retained_vision_tokens_per_head` (equal to
+`quant_tokens_per_head`, `fp16_tokens` (system + residual + KIVI leftover), `fp16_recent_frames`,
+`fp16_residual_tokens` and `retained_vision_tokens_per_head` (equal to
 the FP16 run's for the same video and budget). KIVI also records `kivi_key_groups_per_layer` and `kivi_group_size`.
 Per token and head at D = 128: FP16 512 B, KIVI INT4 g64 136 B + ≥ 8 B of key group statistics, OSCAR INT2 80 B.
+
+Efficiency is recorded by default for FP16, INT byte-budget and kept storage runs in `partial.jsonl`,
+`results.json` and the existing `efficiency.json` summaries. `kv_bytes` measures storage at the decode boundary
+(before question/text appends). `max_kv_bytes_before_compress` is the largest real cache size after a block insert,
+including the final uncompressed block; `max_kv_bytes_after_compress` is the largest size immediately after a
+compression, or null if none occurred. `kv_mb` and `kv_mb_peak` divide these byte counts by `2**20`.
+These are cache storage sizes, not temporary dequantization allocations.
+
+Each question also records `inference_time`, `prefill_time`, `decode_time`, `decode_tokens` (generated IDs including
+EOS, excluding prompt IDs), `decode_tok_per_s`, `retained_vision_tokens_per_head`, and `git_commit`.
+For block processing, decode time includes the question forward, token generation, synchronization and text decode.
+Standard `model.generate()` measures prefill through its first prompt forward and decode from that forward's end
+through text decode; its KV boundary includes the full prompt, including the question.
+`peak_mem_allocated_gib` and `peak_mem_reserved_gib` are PyTorch GPU peaks reset before preparing each question;
+CPU runs record zero. Aggregates use sample means except GPU peaks (maximum), with
+`decode_tok_per_s_total` also reporting total generated tokens divided by total decode time. Resumed legacy rows
+without a field are excluded from that field's aggregate.
+Summaries include `git_commit` when available (null for mixed commits).
 
 ## Tests
 
@@ -94,3 +126,9 @@ Per token and head at D = 128: FP16 512 B, KIVI INT4 g64 136 B + ≥ 8 B of key 
   widening the kept tokens' key scale.
 - OSCAR codes, minmax real = simulated.
 - Attention and three decoding steps over the real cache match a DynamicCache of its dequantized tensors.
+- Residual values remain FP16 at each compression and at decode; hand-computed bytes include the residual and
+  KIVI leftover; CLI/config coverage includes both residual options and rejects negative values.
+- Ragged residuals preserve all selected recent tokens, existing codes, attention results and token counts through
+  append, finalize and later compressions; per-head tensor bytes are counted without padding.
+- `tests/test_efficiency.py`: tiny CPU evaluations save all efficiency fields for FP16, INT4/INT2 and real kept
+  KIVI/OSCAR; JSON summaries include inference time, token counts and both throughput aggregations.

@@ -21,7 +21,7 @@ import subprocess
 # Import utilities
 from kvcache_utils import process_kv_cache
 from quant_kv import (QuantizedKVCache, KeptKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
-                      tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
+                      tar_share_of_past, dynamic_cache_stats, kv_cache_nbytes, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
@@ -38,8 +38,11 @@ def git_repo_state(path=None):
 
 
 GIB = 2 ** 30
+MIB = 2 ** 20
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
+                   "inference_time", "decode_tokens", "decode_tok_per_s",
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
+                   "max_kv_bytes_before_compress", "max_kv_bytes_after_compress", "kv_mb", "kv_mb_peak",
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
 
 
@@ -69,6 +72,13 @@ def _efficiency_summary(results):
         if not values:
             continue
         summary[key] = max(values) if key.startswith("peak_mem") else sum(values) / len(values)
+    timed = [r for r in results if r.get("decode_tokens") is not None and (r.get("decode_time") or 0) > 0]
+    if timed:
+        summary["decode_tok_per_s_total"] = sum(r["decode_tokens"] for r in timed) / sum(
+            r["decode_time"] for r in timed)
+    commits = {r["git_commit"] for r in results if r.get("git_commit") is not None}
+    if commits:
+        summary["git_commit"] = next(iter(commits)) if len(commits) == 1 else None
     return summary
 
 
@@ -343,6 +353,11 @@ class OfflineVideoEval:
         if kept_kv_bits < 16 and kept_kv_storage == "simulated" and kv_quantizer != "minmax":
             raise NotImplementedError("kept_kv_storage simulated (KeptKVQuantizer) supports kv_quantizer minmax only")
         self.kept_kv_storage = kept_kv_storage if kept_kv_bits < 16 else None
+        if self.kept_kv_storage == "real":
+            if recent_fp16_frames is not None and recent_fp16_frames < 0:
+                raise ValueError("recent_fp16_frames must be non-negative")
+            if kv_quantizer == "kivi" and kivi_residual < 0:
+                raise ValueError("kivi_residual must be non-negative")
         if not (tar and van) or uniform_select:
             if kv_bits == 16:
                 raise NotImplementedError("tar / van / uniform_select apply to the INT KV path (kv_bits 4 / 2); "
@@ -574,10 +589,34 @@ class OfflineVideoEval:
         Returns:
             Generated response text
         """
+        self.last_stats = {}
+        self._sync()
+        prefill_start = time.time()
+        prefill_end = None
+
+        def record_prefill(module, args, output):
+            nonlocal prefill_end
+            if prefill_end is not None:
+                return
+            # Observe the first prompt forward without changing model.generate's arguments or outputs.
+            past = getattr(output, "past_key_values", None)
+            if past is not None:
+                n_vis = int((inputs["input_ids"] == self.model.config.video_token_id).sum())
+                stats = dynamic_cache_stats(past, inputs["input_ids"].shape[-1] - n_vis)
+                self.last_stats.update(stats, retained_vision_tokens_per_head=n_vis,
+                                       max_kv_bytes_before_compress=kv_cache_nbytes(past),
+                                       max_kv_bytes_after_compress=None)
+            self._sync()
+            prefill_end = time.time()
+
         with torch.no_grad():
             inputs.pop("second_per_grid_ts", None) # for qwen2
             inputs["pixel_values_videos"] = inputs["pixel_values_videos"].to(self.model.device)
-            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS)
+            hook = self.model.register_forward_hook(record_prefill)
+            try:
+                generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS)
+            finally:
+                hook.remove()
             
             # Decode output (same as original code)
             generated_ids_trimmed = [
@@ -587,7 +626,19 @@ class OfflineVideoEval:
                 generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )
             response = output_text[0]
-        
+        self._sync()
+        end = time.time()
+        decode_time = end - prefill_end if prefill_end is not None else end - prefill_start
+        self.last_decode_tokens = generated_ids_trimmed[0].numel()
+        self.last_stats.update(
+            prefill_time=prefill_end - prefill_start if prefill_end is not None else 0.0,
+            decode_time=decode_time,
+            decode_tokens=self.last_decode_tokens,
+            decode_tok_per_s=self.last_decode_tokens / decode_time if decode_time > 0 else None,
+        )
+        if "kv_bytes" in self.last_stats:
+            self.last_stats.update(kv_mb=self.last_stats["kv_bytes"] / MIB,
+                                   kv_mb_peak=self.last_stats["max_kv_bytes_before_compress"] / MIB)
         return response
     
     def _visual_encoding_block(self, pixel_values_videos, video_grid_thw, frame_start, frame_end, total_frames):
@@ -682,6 +733,8 @@ class OfflineVideoEval:
         
         self.fake_quant = (FakeQuantEviction(self._new_quant_cache(system_size, self.fake_quant_bits),
                                              self.recent_fp16_frames) if self.fake_quant_bits else None)
+        # KV bytes after each block's insert / after each compression (max), like the INT path's block log
+        self.last_kv_peak = {"before_compress": 0, "after_compress": None}
 
         # Calculate how many frames to process per block
         # Considering compression: actual new frames = block_size - compress_frame_num (except first block)
@@ -743,6 +796,8 @@ class OfflineVideoEval:
 
             # Update cache
             past_key_values = outputs.past_key_values
+            peak = self.last_kv_peak
+            peak["before_compress"] = max(peak["before_compress"], kv_cache_nbytes(past_key_values))
             
             # Step 4: KV cache compression for non-last blocks ("none": chunked full-KV prefill)
             if not is_last_block and self.compression_method != "none":
@@ -782,6 +837,8 @@ class OfflineVideoEval:
                 if self.fake_quant is not None and kept_indices is not None:
                     self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
                                          token_per_frame)
+                if kept_indices is not None:
+                    peak["after_compress"] = max(peak["after_compress"] or 0, kv_cache_nbytes(past_key_values))
             
             # Move to next block
             cur_frame = frame_end
@@ -843,6 +900,9 @@ class OfflineVideoEval:
             oscar_clip_v=self.oscar_clip_v,
             oscar_center_keys=self.oscar_center_keys,
             kivi_group_size=self.kivi_group_size,
+            # FP16 residual: the INT path's recent FP16 frames
+            recent_frames=self.recent_fp16_frames,
+            kivi_residual=self.kivi_residual,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1013,6 +1073,7 @@ class OfflineVideoEval:
         
         # Decode generated tokens (excluding instruction)
         output_ids = input_ids_save[:, input_len:]
+        self.last_decode_tokens = output_ids.shape[-1]  # includes EOS, excludes question tokens
         return self.processor.tokenizer.decode(output_ids[0], skip_special_tokens=True, clean_up_tokenization_spaces=False)
     
     def block_process(self, inputs):
@@ -1059,6 +1120,11 @@ class OfflineVideoEval:
             quantizer = None
             if self.kept_kv_storage == "real":
                 past_key_values = self._new_kept_cache(system_size)
+                R_fp16 = past_key_values.fp16_recent_frames(token_per_frame, self.recent_fp16_frames)
+                if self.recent_fp16_frames < 0 or 0 < self.compress_frame_num <= R_fp16:
+                    raise ValueError(f"{R_fp16} recent FP16 frames (recent_fp16_frames {self.recent_fp16_frames}, "
+                                     f"kivi_residual {self.kivi_residual} at {token_per_frame} tokens per frame) "
+                                     f"must be in [0, compress_frame_num={self.compress_frame_num})")
             elif self.kept_kv_bits < 16:
                 quantizer = KeptKVQuantizer(len(self.model.model.language_model.layers), self.kept_kv_bits,
                                             key_channel_norm=self.key_channel_norm)
@@ -1068,7 +1134,7 @@ class OfflineVideoEval:
                 total_frames, quantizer=quantizer
             )
             if isinstance(past_key_values, KeptKVCache):
-                self._timed_compress(past_key_values.finalize)
+                self._timed_compress(past_key_values.finalize, token_per_frame)
                 kv_stats = past_key_values.stats()
             elif quantizer is None:
                 kv_stats = dynamic_cache_stats(past_key_values, system_size)
@@ -1077,6 +1143,9 @@ class OfflineVideoEval:
                 kv_stats = quantizer.stats(past_key_values, system_size)
             if self.fake_quant is not None:
                 kv_stats.update(self.fake_quant.stats(past_key_values))
+            # Actual storage bytes for FP16, simulated quantization, and real kept storage alike.
+            kv_stats.update(max_kv_bytes_before_compress=self.last_kv_peak["before_compress"],
+                            max_kv_bytes_after_compress=self.last_kv_peak["after_compress"])
         else:
             past_key_values, position_ids_full = self._block_wise_prefill_quant(
                 inputs, input_ids, system_size, token_per_frame, total_frames
@@ -1089,6 +1158,7 @@ class OfflineVideoEval:
         decode_start = time.time()
 
         # Step 2: Generation Stage
+        self.last_decode_tokens = None  # generation overrides may not provide a count
         response = self._generation_stage(inputs, past_key_values, position_ids_full)
         self._sync()
 
@@ -1097,6 +1167,7 @@ class OfflineVideoEval:
             "decode_time": time.time() - decode_start,
             "total_frames": total_frames,
             "token_per_frame": token_per_frame,
+            "decode_tokens": self.last_decode_tokens,
             **kv_stats,
         }
         if self.compress_timer:
@@ -1121,6 +1192,12 @@ class OfflineVideoEval:
             )
             if self.equal_bytes:
                 self.last_stats["fp16_fill_frames"] = max(e.get("fp16_fill_frames", 0) for e in log)
+        self.last_stats.update(
+            kv_mb=self.last_stats["kv_bytes"] / MIB,
+            kv_mb_peak=self.last_stats["max_kv_bytes_before_compress"] / MIB,
+            decode_tok_per_s=(self.last_decode_tokens / self.last_stats["decode_time"]
+                              if self.last_decode_tokens is not None and self.last_stats["decode_time"] > 0 else None),
+        )
         self._print(f"KV stats: {kv_stats}")
 
         return response
@@ -1203,7 +1280,9 @@ class OfflineVideoEval:
             "per_frame": self.per_frame,
             "kv_bits": self.kv_bits,
             "fake_quant_bits": self.fake_quant_bits,
-            "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 or self.fake_quant_bits else None,
+            "recent_fp16_frames": (self.recent_fp16_frames
+                                   if self.kv_bits < 16 or self.fake_quant_bits or self.kept_kv_storage == "real"
+                                   else None),
             "low_mem_prefill": self.low_mem,
             "kv_quantizer": self.kv_quantizer if quantized else None,
             "key_channel_norm": self.key_channel_norm and self.kv_quantizer == "minmax" if quantized else None,
@@ -1221,9 +1300,11 @@ class OfflineVideoEval:
             "compress_ratio": self.compress_ratio,
             "coverage_time_bin": self.coverage_time_bin if self.compression_method in CORE_METHODS else None,
             "coverage_space_block": self.coverage_space_block if self.compression_method in CORE_METHODS else None,
-            # Only with kivi, so that the minmax / oscar configs stay as before; the residual is the INT path's
+            # Only with kivi, so that the minmax / oscar configs stay as before; the residual is the INT path's and
+            # the real kept storage's
             **({"kivi_group_size": self.kivi_group_size,
-                **({"kivi_residual": self.kivi_residual} if self.kv_bits < 16 else {})}
+                **({"kivi_residual": self.kivi_residual}
+                   if self.kv_bits < 16 or self.kept_kv_storage == "real" else {})}
                if quantized and self.kv_quantizer == "kivi" else {}),
             # Only with real storage, so that the simulated kept_kv_bits configs stay as before
             **({"kept_kv_storage": "real"} if self.kept_kv_storage == "real" else {}),
@@ -1269,6 +1350,7 @@ class OfflineVideoEval:
                 results = [json.loads(line) for line in f if line.strip()]
             print(f"Resuming: {len(results)} samples already done in {partial_path}")
         done, legacy = finished_keys(results)
+        git_commit = git_repo_state()["commit"]
         last_question, last_response = None, None
 
         print(f"Starting evaluation on {dataset_name} with {len(dataset)} samples...")
@@ -1326,6 +1408,9 @@ class OfflineVideoEval:
                 "is_correct": is_correct,
                 "task_type": task_type,
                 "inference_time": inference_time,
+                "git_commit": git_commit,
+                "peak_mem_allocated_gib": 0.0,
+                "peak_mem_reserved_gib": 0.0,
                 "video_path": data_item["video"],
                 "block_processing": use_block_processing,
                 "frame_count": frame_count,
@@ -1453,7 +1538,8 @@ def build_parser():
                              "quantizing them, as many as fit, so the cache ends near the FP16 budget like FP16 "
                              "eviction (no selection changes)")
     parser.add_argument("--recent_fp16_frames", type=int, default=None,
-                        help="Recent frames kept in FP16 with --kv_bits 4/2 (default: int(query_ratio * block_size))")
+                        help="Recent frames kept in FP16 with --kv_bits 4/2 and with the real --kept_kv_bits "
+                             "storage (default: int(query_ratio * block_size))")
     parser.add_argument("--low_mem_prefill", type=str, default="auto", choices=["auto", "on", "off"],
                         help="Upload video pixels block by block "
                              "(auto: on iff kv_bits < 16)")
