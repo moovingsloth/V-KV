@@ -608,8 +608,7 @@ class OfflineVideoEval:
             # The language model alone: prefill logits are unused, and Qwen2-VL in transformers 4.57 has no
             # logits_to_keep, so the LM head would materialize block_tokens x vocab logits.
             with torch.inference_mode(), self._profile("phase", "lm_block", past_key_values), \
-                    self._profile("flops", "block", frame_start > 0 or is_last_block, past_key_values,
-                                  block_inputs_embeds.shape[1]):
+                    self._profile("flops", "block", True, past_key_values, block_inputs_embeds.shape[1]):
                 outputs = self.model.model(
                     position_ids=position_ids,
                     past_key_values=past_key_values,
@@ -764,8 +763,7 @@ class OfflineVideoEval:
 
                 # Language model only: Qwen2-VL ignores logits_to_keep in transformers 4.57
                 with self._profile("phase", "lm_block", cache), \
-                        self._profile("flops", "block", cur_frame > 0 or frame_end >= total_frames, cache,
-                                      block_inputs_embeds.shape[1]):
+                        self._profile("flops", "block", True, cache, block_inputs_embeds.shape[1]):
                     self.model.model(
                         position_ids=position_ids_full[:, :, token_start:token_end],
                         past_key_values=cache,

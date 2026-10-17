@@ -8,10 +8,13 @@ Per question (written to result["profile"] and one line of <profile_out>/profile
   allocated right after model load; activations = peak - weights - KV (so they also hold the inputs, recorded
   separately as inputs_bytes, and the cuBLAS workspace allocated by the first matmul). Per-layer transient memory of
   attention (peak during the call - allocated when it started).
-- KV bytes per tensor group at the end of prefill (INT4: fp_residual / codes / scale_zero / pos / stats).
-- FLOPs (first --profile_flops_samples questions): FlopCounterMode around one prefill LM block and one decode step,
-  with attention forced onto the math path so it is counted, next to the analytic
-  2 * linear params * tokens + 4 * q_len * k_len * head_dim * heads * layers (full rectangle, no causal discount).
+- KV bytes per tensor group at the end of prefill (INT4: fp_residual / codes / scale_zero / pos / stats), and the KV
+  tokens kept per head then (tokens_per_head).
+- FLOPs (first --profile_flops_samples questions): FlopCounterMode around the whole prefill (every LM block, summed,
+  with per_block entries) and one decode step, with attention forced onto the math path so it is counted, next to the
+  analytic 2 * linear params * q_len + 4 * q_len * k_len * head_dim * heads * layers per block (k_len = cache length
+  after the block; full rectangle, no causal discount). The FP16 measured count is block-causal and the INT measured
+  count a full rectangle, so runs are compared on the analytic value ("flops_basis" in the summary).
   The math path runs --profile_flops_q_chunk queries at a time (fp32 scores [heads, chunk, k_len]); the counted
   FLOPs do not depend on that chunk.
 - torch.profiler over the first question of the first --profile_torch_videos videos: self CUDA time per kernel, in
@@ -66,6 +69,12 @@ def kv_nbytes(cache) -> int:
         return cache.nbytes()
     return sum(t.numel() * t.element_size() for layer in cache.layers
                for t in (getattr(layer, "keys", None), getattr(layer, "values", None)) if torch.is_tensor(t))
+
+
+def tokens_per_head(cache):
+    """KV tokens kept per KV head, mean over layers (every head of a layer keeps as many; layers could differ)"""
+    lengths = [cache.get_seq_length(i) for i in range(len(cache.layers))]
+    return lengths[0] if len(set(lengths)) == 1 else sum(lengths) / len(lengths)
 
 
 def kv_breakdown(cache) -> dict:
@@ -307,9 +316,12 @@ class EffProfiler:
 
     @contextmanager
     def flops(self, kind: str, measure: bool, cache, q_len: int):
-        """FlopCounterMode around the first call of `kind` ("block" / "decode") with `measure` in a FLOPs sample"""
+        """
+        FlopCounterMode in a FLOPs sample around every call of `kind` "block" with `measure`, summed into
+        s["flops"]["block"] (per_block keeps each one), and around the first call of "decode" with `measure`
+        """
         s = self.sample
-        if s is None or not measure or not s["count_flops"] or kind in s["flops"]:
+        if s is None or not measure or not s["count_flops"] or (kind == "decode" and kind in s["flops"]):
             yield
             return
         counter = FlopCounterMode(display=False)
@@ -322,7 +334,7 @@ class EffProfiler:
         k_len = cache.get_seq_length()
         linear = 2 * (self.lm_linear_params + (self.lm_head_params if kind == "decode" else 0)) * q_len
         attention = 4 * q_len * k_len * self.head_dim * self.num_heads * self.num_layers
-        s["flops"][kind] = {
+        rec = {
             "measured": counter.get_total_flops(),
             "analytic": linear + attention,
             "analytic_linear": linear,
@@ -331,18 +343,33 @@ class EffProfiler:
             "q_len": q_len,
             "k_len": k_len,
         }
+        if kind == "decode":
+            s["flops"][kind] = rec
+            return
+        # Whole prefill: q_len is the total over blocks, k_len the cache length after the last one
+        total = s["flops"].setdefault(kind, {
+            "measured": 0, "analytic": 0, "analytic_linear": 0, "analytic_attention": 0, "measured_by_op": {},
+            "q_len": 0, "k_len": None, "num_blocks": 0, "per_block": []})
+        for key in ("measured", "analytic", "analytic_linear", "analytic_attention", "q_len"):
+            total[key] += rec[key]
+        for op, n in rec["measured_by_op"].items():
+            total["measured_by_op"][op] = total["measured_by_op"].get(op, 0) + n
+        total["k_len"] = k_len
+        total["num_blocks"] += 1
+        total["per_block"].append({key: rec[key] for key in ("q_len", "k_len", "measured", "analytic")})
 
     def kv_snapshot(self, cache):
-        """KV bytes per tensor group at the end of prefill"""
+        """KV bytes per tensor group and KV tokens kept per head at the end of prefill"""
         if self.sample is not None:
             self.sample["kv_breakdown_bytes"] = kv_breakdown(cache)
+            self.sample["tokens_per_head"] = tokens_per_head(cache)
 
     # -- sample lifecycle -----------------------------------------------------
     def begin_sample(self, data_item):
         video = data_item["video"]
         self.sample = {
             "inputs_bytes": None, "phases": {}, "compress_steps_s": {}, "transient": {}, "flops": {},
-            "kv_breakdown_bytes": None,
+            "kv_breakdown_bytes": None, "tokens_per_head": None,
             "count_flops": self._samples_started < self.flops_samples,
         }
         self._samples_started += 1
@@ -381,6 +408,7 @@ class EffProfiler:
             "num_compressions": phases.get("compress", {}).get("count", 0),
             "phases": phases,
             "kv_breakdown_bytes": s["kv_breakdown_bytes"],
+            "tokens_per_head": s["tokens_per_head"],
             "flops": s["flops"] or None,
             "torch_profile": torch_profile,
             "perturbed": bool(s["flops"]) or torch_profile is not None,
@@ -455,7 +483,8 @@ def _max(values):
 def summarize_records(records) -> dict:
     """
     Per setting (record["setting"]): mean / max of memory in GiB, mean times (over unperturbed questions when there
-    are any), kernel bucket shares (torch.profiler questions), measured vs analytic FLOPs, accuracy
+    are any), kernel bucket shares (torch.profiler questions), measured vs analytic FLOPs (block: whole prefill),
+    accuracy; compression_count and tokens_per_head are means over all questions
     """
     groups = {}
     for r in records:
@@ -474,6 +503,8 @@ def summarize_records(records) -> dict:
         for key in ("prefill", "decode", "vision", "lm_block", "compress", "score", "quantize", "gather"):
             row[f"{key}_s"] = _mean([p["time_s"].get(key) for p in timed])
         row["num_compressions"] = _mean([p.get("num_compressions") for p in timed])
+        row["compression_count"] = _mean([p.get("num_compressions") for p in profs])
+        row["tokens_per_head"] = _mean([p.get("tokens_per_head") for p in profs])
         torch_profs = [p["torch_profile"] for p in profs if p.get("torch_profile")]
         row["torch_n"] = len(torch_profs)
         for bucket in BUCKETS:
@@ -484,5 +515,8 @@ def summarize_records(records) -> dict:
             row[f"{kind}_flops_measured"] = _mean([f["measured"] for f in fl])
             row[f"{kind}_flops_analytic"] = _mean([f["analytic"] for f in fl])
             row[f"{kind}_flops_ratio"] = _mean([f["measured"] / f["analytic"] for f in fl if f["analytic"]])
+            if kind == "block":
+                row["block_flops_num_blocks"] = _mean([f.get("num_blocks") for f in fl])
+        row["flops_basis"] = "analytic_full_rectangle"
         out[setting] = row
     return out

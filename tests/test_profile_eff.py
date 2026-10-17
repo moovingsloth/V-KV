@@ -337,6 +337,44 @@ class TestProfilerEndToEnd(unittest.TestCase):
                     summary = json.load(fh)["settings"][f"kv{kv_bits}"]
                 self.assertEqual(summary["n"], 1)
                 self.assertEqual(summary["block_flops_n"], 1)
+                self.assertEqual(summary["compression_count"], p["num_compressions"])
+                self.assertEqual(summary["tokens_per_head"], p["tokens_per_head"])
+                self.assertEqual(summary["flops_basis"], "analytic_full_rectangle")
+
+    def test_flops_all_blocks(self):
+        """A FLOPs sample counts every prefill LM block: the block entry sums per_block, analytic per block"""
+        lm = self.model.model.language_model
+        text_config = getattr(self.model.config, "text_config", self.model.config)
+        linear = sum(m.weight.numel() for m in lm.layers.modules() if isinstance(m, torch.nn.Linear))
+        heads, layers = text_config.num_attention_heads, text_config.num_hidden_layers
+        head_dim = text_config.hidden_size // heads
+        for kv_bits in (16, 4):
+            with tempfile.TemporaryDirectory() as out:
+                _, result = self._run(kv_bits, out)
+                with open(os.path.join(out, "profile_eff_summary.json")) as fh:
+                    summary = json.load(fh)["settings"][f"kv{kv_bits}"]
+            p = result["profile"]
+            f, blocks = p["flops"]["block"], p["flops"]["block"]["per_block"]
+            self.assertGreater(len(blocks), 1)
+            self.assertEqual(f["num_blocks"], len(blocks))
+            self.assertEqual(f["num_blocks"], p["phases"]["lm_block"]["count"])
+            for key in ("measured", "analytic", "q_len"):
+                self.assertEqual(f[key], sum(b[key] for b in blocks), (kv_bits, key))
+            self.assertEqual(f["k_len"], blocks[-1]["k_len"])
+            self.assertEqual(blocks[0]["k_len"], blocks[0]["q_len"])  # empty cache before the first block
+            self.assertEqual(sum(f["measured_by_op"].values()), f["measured"])
+            self.assertEqual(f["analytic_linear"] + f["analytic_attention"], f["analytic"])
+            self.assertEqual(f["analytic"], sum(2 * linear * b["q_len"]
+                                                + 4 * b["q_len"] * b["k_len"] * head_dim * heads * layers
+                                                for b in blocks))
+            self.assertEqual(p["flops"]["decode"]["q_len"], 1)
+            self.assertEqual(p["tokens_per_head"], result["retained_tokens_per_head"])
+            self.assertEqual(summary["block_flops_num_blocks"], f["num_blocks"])
+            self.assertEqual(summary["block_flops_analytic"], f["analytic"])
+            self.assertEqual(summary["block_flops_measured"], f["measured"])
+            self.assertEqual(summary["compression_count"], p["num_compressions"])
+            self.assertEqual(summary["tokens_per_head"], p["tokens_per_head"])
+            self.assertEqual(summary["flops_basis"], "analytic_full_rectangle")
 
     def test_summarize_script(self):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
@@ -347,6 +385,33 @@ class TestProfilerEndToEnd(unittest.TestCase):
                 summarize_profile_eff.load([out])))
         self.assertIn("| kv4 |", text)
         self.assertIn("## FLOPs", text)
+
+
+class TestAnalyticQwen2VL7B(unittest.TestCase):
+    def test_12k_short_video_fp16(self):
+        """The analytic FLOPs of Qwen2-VL-7B (built on the meta device) for one 23103-token block: 515.76T"""
+        from transformers import Qwen2VLConfig, Qwen2VLForConditionalGeneration
+        from profile_eff import EffProfiler
+        hidden, inter, layers, q_heads, kv_heads, head_dim = 3584, 18944, 28, 28, 4, 128
+        config = Qwen2VLConfig(text_config=dict(hidden_size=hidden, intermediate_size=inter, num_hidden_layers=layers,
+                                                num_attention_heads=q_heads, num_key_value_heads=kv_heads,
+                                                vocab_size=152064))
+        with torch.device("meta"):
+            model = Qwen2VLForConditionalGeneration(config)
+        # Weights of q / k / v / o and gate / up / down (biases are not counted)
+        linear = layers * (2 * hidden * q_heads * head_dim + 2 * hidden * kv_heads * head_dim + 3 * hidden * inter)
+        with tempfile.TemporaryDirectory() as out:
+            prof = EffProfiler(model, out, flops_samples=1)
+        self.assertEqual(prof.lm_linear_params, linear)
+        self.assertEqual((prof.num_layers, prof.num_heads, prof.head_dim), (layers, q_heads, head_dim))
+        prof.sample = {"count_flops": True, "flops": {}}
+        with prof.flops("block", True, types.SimpleNamespace(get_seq_length=lambda: 23103), 23103):
+            pass
+        f = prof.sample["flops"]["block"]
+        self.assertEqual(round(f["analytic_linear"] / 1e12, 2), 301.51)
+        self.assertEqual(round(f["analytic_attention"] / 1e12, 2), 214.25)
+        self.assertEqual(round(f["analytic"] / 1e12, 2), 515.76)
+        self.assertEqual(f["num_blocks"], 1)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA memory statistics")

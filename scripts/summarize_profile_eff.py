@@ -72,7 +72,8 @@ def markdown(summary) -> str:
          for s, r in summary.items()])
     return "\n\n".join([
         "## Memory (GiB)", mem, "## Time per question (s)", time,
-        "## CUDA kernel time share (torch.profiler)", kernels, "## FLOPs (one prefill block, one decode step)", flops,
+        "## CUDA kernel time share (torch.profiler)", kernels,
+        "## FLOPs (whole prefill = all LM blocks, one decode step)", flops,
     ]) + "\n"
 
 
