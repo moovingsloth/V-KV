@@ -23,6 +23,7 @@ from kvcache_utils import process_kv_cache
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
+from provenance import git_info
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -118,6 +119,7 @@ def summarize_results(results, dataset_name, experiment_config):
 def save_results(final_results, dataset_name, output_path):
     """Save results.json (everything), accuracy.json (compatible format) and efficiency.json"""
     os.makedirs(output_path, exist_ok=True)
+    final_results["provenance"] = git_info()
 
     # Save detailed results
     with open(os.path.join(output_path, "results.json"), 'w') as f:
@@ -137,9 +139,9 @@ def save_results(final_results, dataset_name, output_path):
     simple_results["git_commit"] = repo["commit"]
     simple_results["git_dirty"] = repo["dirty"]
     with open(os.path.join(output_path, "accuracy.json"), 'w') as f:
-        json.dump(simple_results, f, indent=2)
+        json.dump({**simple_results, "provenance": git_info()}, f, indent=2)
     with open(os.path.join(output_path, "efficiency.json"), 'w') as f:
-        json.dump(final_results["efficiency"], f, indent=2)
+        json.dump({**final_results["efficiency"], "provenance": git_info()}, f, indent=2)
 
     return output_path
 
@@ -230,7 +232,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False):
+                 compress_timer=True, equal_bytes=False, fused_kv_attn=False, fused_max_q=512):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -294,6 +296,9 @@ class OfflineVideoEval:
                 instead of below it. Changes no selection: it only applies where nothing is evicted
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
+            fused_kv_attn: INT KV path: attention calls with at most fused_max_q queries (question prefill, decode)
+                read the INT codes with the fused CUDA kernel (fused_kv.py, docs/fused_kernel.md) instead of the
+                tiled dequantize + FlashAttention path. Which tokens are kept does not change.
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -345,6 +350,19 @@ class OfflineVideoEval:
             if uniform_select and not (tar and van):
                 raise ValueError("uniform_select does not score tokens; leave tar and van on with it")
         self.tar, self.van, self.uniform_select = tar, van, uniform_select
+        if fused_kv_attn and kv_bits == 16:
+            raise ValueError("fused_kv_attn reads the INT KV storage; use it with kv_bits 4 / 2")
+        self.fused_kv_attn, self.fused_max_q = fused_kv_attn, fused_max_q
+        self.fused_startup_time = None
+        if fused_kv_attn:
+            # Load (JIT-build check + import) the fused CUDA extension here, outside the per-question prefill /
+            # decode timers; the one-time cost is reported separately as fused_startup_s (needs CUDA + nvcc).
+            import fused_kv
+            t0 = time.time()
+            fused_kv.load_extension()
+            torch.cuda.synchronize()
+            self.fused_startup_time = time.time() - t0
+            print(f"fused KV extension loaded in {self.fused_startup_time:.2f} s (not counted in prefill / decode)")
         if adaptive_pooling and kv_bits < 16 and (not van or uniform_select):
             print("Note: adaptive pooling pools the VaN scores; with van off / uniform_select it has no effect")
         self.kept_kv_bits = kept_kv_bits
@@ -805,6 +823,8 @@ class OfflineVideoEval:
             kivi_group_size=self.kivi_group_size,
             tar=self.tar,
             van=self.van,
+            fused_attn=self.fused_kv_attn,
+            fused_max_q=self.fused_max_q,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1190,6 +1210,9 @@ class OfflineVideoEval:
             **({"equal_bytes": True} if self.equal_bytes else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
+            # Only when on, so that the other configs stay as before
+            **({"fused_kv_attn": True, "fused_max_q": self.fused_max_q, "fused_startup_s": self.fused_startup_time}
+               if self.fused_kv_attn else {}),
         }
 
     def selection_label(self):
@@ -1298,6 +1321,7 @@ class OfflineVideoEval:
                 self._dump_positions(output_path, data_item["video_name"], result)
             results.append(result)
             with open(partial_path, "a") as f:
+                result.update(git_info())
                 f.write(json.dumps(result) + "\n")
 
             if idx % 100 == 0:
@@ -1435,6 +1459,12 @@ def build_parser():
     parser.add_argument("--compress_ratio", type=float, default=0.75,
                         help="|C| / |M| with --kv_budget")
 
+    parser.add_argument("--fused_kv_attn", action="store_true",
+                        help="With --kv_bits 4/2: attend over the INT codes with the fused CUDA kernel (fused_kv.py) in "
+                             "calls of at most --fused_max_q queries (question prefill, decode); same kept tokens")
+    parser.add_argument("--fused_max_q", type=int, default=512,
+                        help="Longest attention call (queries) that uses the fused kernel; longer ones (video blocks) "
+                             "keep the tiled dequantize + FlashAttention path")
     # Sharding (one process per GPU; merge with scripts/merge_shards.py)
     parser.add_argument("--video_list", type=str, default=None,
                         help="File with one video_name (Video-MME: YouTube id) per line; only those videos' samples "
@@ -1492,6 +1522,8 @@ def main():
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
+        fused_kv_attn=args.fused_kv_attn,
+        fused_max_q=args.fused_max_q,
     )
 
     # Load dataset
