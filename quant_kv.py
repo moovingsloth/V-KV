@@ -887,8 +887,8 @@ class QuantizedKVCache:
                  quantizer: str = "minmax", oscar_rot_k: Optional[torch.Tensor] = None,
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
                  oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
-                 kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True, fused_attn: bool = False,
-                 fused_max_q: int = 512, kivi_group_size: int = KIVI_GROUP):
+                 kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True,
+                 kivi_group_size: int = KIVI_GROUP, fused_attn: bool = False, fused_max_q: int = 512):
         """
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered

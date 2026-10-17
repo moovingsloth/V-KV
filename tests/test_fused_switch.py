@@ -58,6 +58,11 @@ class TestFusedSwitch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._evaluator(kv_bits=16, fused_kv_attn=True)
 
+    def test_needs_block_path(self):
+        for kw in ({"block_size": -1}, {"compress_frame_num": 0}):
+            with self.subTest(**kw), self.assertRaises(ValueError):
+                self._evaluator(fused_kv_attn=True, **kw)
+
 
 if __name__ == "__main__":
     unittest.main()

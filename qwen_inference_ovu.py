@@ -352,6 +352,11 @@ class OfflineVideoEval:
         self.tar, self.van, self.uniform_select = tar, van, uniform_select
         if fused_kv_attn and kv_bits == 16:
             raise ValueError("fused_kv_attn reads the INT KV storage; use it with kv_bits 4 / 2")
+        # Same condition as use_block_processing in eval() (kv_budget, which changes block_size per video, is not
+        # supported with kv_bits < 16): otherwise every question goes to model.generate and the flag does nothing
+        if fused_kv_attn and not (block_size > 0 and (compress_frame_num > 0 or compression_method == "none")):
+            raise ValueError("fused_kv_attn runs in the INT KV block path; it needs block_size > 0 and "
+                             "compress_frame_num > 0 (or compression_method none), else model.generate is used")
         self.fused_kv_attn, self.fused_max_q = fused_kv_attn, fused_max_q
         self.fused_startup_time = None
         if fused_kv_attn:

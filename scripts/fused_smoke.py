@@ -24,6 +24,9 @@ import sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MODEL_NAME = "Qwen2-VL-7B-Instruct"
 PATHS = ("torch", "fused")
+# Per-question keys every compared result row must have (both paths)
+REQUIRED_KEYS = ("predicted_answer", "model_response", "is_correct", "kv_bytes", "retained_tokens_per_head",
+                 "quant_tokens_per_head", "fp16_tokens", "prefill_time", "decode_time", "inference_time")
 
 
 def run(n_questions, eval_args):
@@ -68,6 +71,21 @@ def git_head():
     return p.stdout.strip() if p.returncode == 0 else None
 
 
+def check_runs(torch_res, fused_res):
+    """Problems that make the comparison invalid: different / empty question sets, missing stat keys"""
+    problems = []
+    if not torch_res or not fused_res:
+        problems.append(f"empty results (torch {len(torch_res)}, fused {len(fused_res)} questions)")
+    if set(torch_res) != set(fused_res):
+        problems.append(f"question ids differ: only torch {sorted(set(torch_res) - set(fused_res))}, "
+                        f"only fused {sorted(set(fused_res) - set(torch_res))}")
+    for path, res in (("torch", torch_res), ("fused", fused_res)):
+        missing = sorted({k for r in res.values() for k in REQUIRED_KEYS if r.get(k) is None})
+        if missing:
+            problems.append(f"{path} rows missing {missing}")
+    return problems
+
+
 def summarize(out_dir, modes, orig_specs):
     orig_paths = dict(spec.split("=", 1) for spec in orig_specs)
     summary = {"git_commit": git_head(), "out_dir": os.path.abspath(out_dir), "modes": {}}
@@ -79,9 +97,13 @@ def summarize(out_dir, modes, orig_specs):
             if os.path.exists(res):
                 runs[path] = load_results(res)
         if len(runs) < 2:
-            summary["modes"][mode] = {"status": f"incomplete: have {sorted(runs)}"}
+            summary["modes"][mode] = {"status": f"FAIL: incomplete: have {sorted(runs)}"}
             continue
         (torch_res, torch_cfg), (fused_res, fused_cfg) = runs["torch"], runs["fused"]
+        problems = check_runs(torch_res, fused_res)
+        if problems:
+            summary["modes"][mode] = {"status": "FAIL: " + "; ".join(problems)}
+            continue
         orig_res = load_results(orig_paths[mode])[0] if mode in orig_paths else None
         ids = [q for q in torch_res if q in fused_res]
         diff_pred, diff_resp, kv_diff, ret_diff = [], [], [], []
@@ -149,6 +171,9 @@ def summarize(out_dir, modes, orig_specs):
     with open(os.path.join(out_dir, "summary.md"), "w") as f:
         f.write(markdown(summary))
     print(markdown(summary))
+    failed = [mode for mode, m in summary["modes"].items() if "n_questions" not in m]
+    if failed:
+        sys.exit(f"FAIL: {', '.join(failed)}")
 
 
 def fmt(x, digits=3):

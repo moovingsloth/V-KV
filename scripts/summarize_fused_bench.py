@@ -12,6 +12,10 @@ import glob
 import json
 import os
 import statistics
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from provenance import git_info  # noqa: E402
 
 ORDER = ["fp16_6k", "int4_kivi_6k_fused", "int4_kivi_6k_torch", "fp16_17k", "int4_kivi_eqbudget_fused",
          "int4_kivi_eqbudget_torch", "int2_oscar_eqbudget_fused", "int2_oscar_eqbudget_torch", "int2_oscar_6k_fused",
@@ -58,7 +62,7 @@ def main():
             quant_tokens_per_head=med(ok, "quant_tokens_per_head"), fp16_tokens=med(ok, "fp16_tokens"),
             fused_aux_kib=None if not ok or "fused_aux_bytes" not in ok[0] else med(ok, "fused_aux_bytes") / 1024,
             gen_tokens=res["gen_tokens"], warmup=res["warmup"], weights_gib=res["weights_gib"],
-            oom_error=oom[0]["error"] if oom else None,
+            oom_error=oom[0]["error"] if oom else None, provenance=res.get("provenance"),
         )
     ref = summary.get("fp16_6k", {}).get("decode_ms_per_token")
     lines = []
@@ -83,7 +87,8 @@ def main():
         lines.append(f"| {LABEL[s]}{note} | {toks} | {fmt(r['kv_mib'])} | {fmt(r['decode_ms_per_token'], 2)} | {rel} "
                      f"| {fmt(r['question_prefill_ms'])} | {fmt(r['video_prefill_s'])} | {fmt(r['peak_mem_gib'], 2)} |")
     micro_path = os.path.join(args.dir, "micro.json")
-    micro = json.load(open(micro_path))["micro"] if os.path.exists(micro_path) else []
+    micro_res = json.load(open(micro_path)) if os.path.exists(micro_path) else {}
+    micro = micro_res.get("micro", [])
     if micro:
         lines += ["", "One layer, one decode step (28 query / 4 KV heads, D 128, bf16), median of 50 CUDA-event timings:", "",
                   "| quantizer | INT tokens / head | FP16 tokens | layer KV KiB | PyTorch path ms | fused ms | speedup "
@@ -97,7 +102,9 @@ def main():
     with open(os.path.join(args.dir, "table.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     with open(os.path.join(args.dir, "summary.json"), "w") as f:
-        json.dump({"gpu": gpu, "settings": summary, "micro": micro}, f, indent=1)
+        # provenance: this summarizer's checkout; each setting / micro: the commit its bench JSON was produced at
+        json.dump({"gpu": gpu, "settings": summary, "micro": micro, "micro_provenance": micro_res.get("provenance"),
+                   "provenance": git_info()}, f, indent=1)
     print("\n".join(lines))
 
 
