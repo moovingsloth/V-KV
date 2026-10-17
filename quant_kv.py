@@ -90,6 +90,11 @@ PROFILER = None
 FORCE_MATH_ATTENTION = False
 # Query chunk of the math path (set with FORCE_MATH_ATTENTION, --profile_flops_q_chunk); None = all queries at once
 MATH_Q_CHUNK = None
+# QuantKVLayer.attend calls by the path they took (profile_eff records the deltas per phase and question, so a run
+# shows that its decode went through the fused kernel): "fused" = fused_kv.attend over the INT codes, "dequant" =
+# tiled dequantize + FlashAttention (math while FLOPs are counted), "fp16" = nothing quantized yet. Always counted
+# (one dict increment per call).
+ATTEND_CALLS = {"fused": 0, "dequant": 0, "fp16": 0}
 
 
 def profile_begin(name: str, timed: bool = True):
@@ -492,7 +497,7 @@ class QuantKVLayer:
         """query [1, Hq, Sq, D] (the tokens just appended to the FP16 part) -> [1, Sq, Hq, D]"""
         if PROFILER is not None:
             # Per-layer transient memory of the attention (peak above what was allocated when it started)
-            with PROFILER.attend_scope(self.cache.layers.index(self)):
+            with PROFILER.attend_scope(self.layer_idx):
                 return self._attend(query, scaling)
         return self._attend(query, scaling)
 
@@ -502,12 +507,17 @@ class QuantKVLayer:
         k_fp, v_fp = self.fp_k.transpose(1, 2), self.fp_v.transpose(1, 2)
         sq, l_fp, n_q = q.shape[1], k_fp.shape[1], self.num_quant()
         if n_q == 0:
+            ATTEND_CALLS["fp16"] += 1
             out, _ = attention_with_lse(q, k_fp, v_fp, True, scaling, cache.use_flash)
             return out.to(query.dtype)
-        if cache.fused_attn and sq <= cache.fused_max_q:
+        # FlopCounterMode cannot see inside the fused kernel (as with FlashAttention): while it counts (profile_eff,
+        # FORCE_MATH_ATTENTION) the call takes the dequantize + math path below, so its attention FLOPs are counted
+        if cache.fused_attn and sq <= cache.fused_max_q and not FORCE_MATH_ATTENTION:
+            ATTEND_CALLS["fused"] += 1
             import fused_kv
             return fused_kv.attend(self, query, scaling)
 
+        ATTEND_CALLS["dequant"] += 1
         outs = []
         for a in range(0, sq, cache.q_chunk):
             b = min(sq, a + cache.q_chunk)
@@ -697,6 +707,7 @@ class QuantKVLayer:
         budget = target_bytes - fp_bytes  # >= 0 (kivi_plan)
         self.core_keep = max(0, budget // (2 * H * D * self.fp_k.element_size()))
 
+        region = profile_begin("score")
         n_prev = self.num_quant()
         n_cand = n_prev + n_new
         all_pos = old_pos if n_prev == 0 else torch.cat([self.pos, old_pos], dim=2)
@@ -731,7 +742,9 @@ class QuantKVLayer:
             sel = sel.gather(2, all_pos.gather(2, sel).argsort(dim=2))
         if cache.track_core:
             self._mark_core(sel, core, n_cand, lambda: select(min(self.core_keep, sel.shape[2]), "infinipot-v"))
+        profile_end(region)
 
+        region = profile_begin("quantize")
         if n_new > 0:
             new = self._quantize(old_k, old_v)  # k_codes, k_scale, k_zero (per group), v_codes, v_scale, v_zero
         else:
@@ -739,6 +752,8 @@ class QuantKVLayer:
             k_stat, v_stat = old_k.new_zeros(1, H, 0, D, dtype=STAT_DTYPE), old_k.new_zeros(1, H, 0, D // gs,
                                                                                              dtype=STAT_DTYPE)
             new = (codes, k_stat, k_stat, codes, v_stat, v_stat)
+        profile_end(region)
+        region = profile_begin("gather")
         prev = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
         merged = [t_new if n_prev == 0 else torch.cat([t_prev, t_new], dim=2) for t_prev, t_new in zip(prev, new)]
         for i in (0, 3, 4, 5):  # per token
@@ -755,6 +770,7 @@ class QuantKVLayer:
         self.fp_k = torch.cat([self.fp_k[:, :, :sys_len], self.fp_k[:, :, sys_len + n_new:]], dim=2)
         self.fp_v = torch.cat([self.fp_v[:, :, :sys_len], self.fp_v[:, :, sys_len + n_new:]], dim=2)
         self.fp_carry = carry
+        profile_end(region)
         del old_k, old_v, recent_k, new, prev, merged
         return True
 

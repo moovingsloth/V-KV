@@ -320,9 +320,13 @@ def process_kv_cache(
         new_key_states_to_compress = key_states_to_compress[batch_indices, head_indices, all_indices].unsqueeze(0)
         new_value_states_to_compress = value_states_to_compress[batch_indices, head_indices, all_indices].unsqueeze(0)
         if quantizer is not None:
+            profile_end(region)
+            region = profile_begin("quantize")  # KeptKVQuantizer (kept_kv_bits)
             new_key_states_to_compress, new_value_states_to_compress = quantizer.apply(
                 layer_idx, key_states_to_compress, new_key_states_to_compress, new_value_states_to_compress,
                 all_indices)
+            profile_end(region)
+            region = profile_begin("gather")
         
         # Concatenate with system tokens
         new_k = torch.cat([key_states[:, :, :system_size, :], new_key_states_to_compress], dim=2)

@@ -437,6 +437,10 @@ class OfflineVideoEval:
                          flops_q_chunk=DEFAULT_FLOPS_Q_CHUNK):
         """--profile_eff: efficiency instrumentation (profile_eff.py) for every following question"""
         weights = int(self.weights_mem_gib * GIB) if self.weights_mem_gib is not None else None
+        # Fused INT KV attention settings go into every profile record and the summary (profile_eff.FUSED_KEYS)
+        meta = {**(meta or {}), "fused_kv_attn": self.fused_kv_attn}
+        if self.fused_kv_attn:
+            meta.update(fused_max_q=self.fused_max_q, fused_startup_s=self.fused_startup_time)
         self.profiler = EffProfiler(self.model, out_dir, weights, torch_videos, flops_samples, meta,
                                     flops_q_chunk).install()
         return self.profiler

@@ -8,6 +8,9 @@ Memory in GiB (mean / max over questions). Times are means over the questions wi
 torch.profiler when there are any (timed n). Kernel shares are means over the torch.profiler questions; dequant
 includes the quantize range. FLOPs: FlopCounterMode (math attention) vs 2 * linear params * tokens +
 4 * q_len * k_len * head_dim * heads * layers.
+fused: fused INT KV attention (--fused) on / off ("mixed" if a setting's records differ). Attention calls per path
+(fused kernel vs dequantize + FlashAttention) are means per question; with fused on, the decode of a timed question
+has only fused calls.
 """
 
 import argparse
@@ -39,19 +42,23 @@ def _table(header, rows):
     return "\n".join(lines)
 
 
+def _fused(value) -> str:
+    return value if isinstance(value, str) else ("on" if value else "off")
+
+
 def markdown(summary) -> str:
     mem = _table(
-        ["setting", "kv bits", "n", "acc", "weights", "KV mean", "KV max", "act mean", "act max",
+        ["setting", "kv bits", "fused", "n", "acc", "weights", "KV mean", "KV max", "act mean", "act max",
          "transient mean", "transient max", "peak max"],
-        [[s, str(r["kv_bits"]), str(r["n"]), _fmt(r["accuracy"], ".1%"),
+        [[s, str(r["kv_bits"]), _fused(r.get("fused_kv_attn")), str(r["n"]), _fmt(r["accuracy"], ".1%"),
           _fmt(r["weights_gib_mean"]), _fmt(r["kv_gib_mean"]), _fmt(r["kv_gib_max"]),
           _fmt(r["activation_gib_mean"]), _fmt(r["activation_gib_max"]),
           _fmt(r["transient_gib_mean"], ".3f"), _fmt(r["transient_gib_max"], ".3f"), _fmt(r["peak_gib_max"])]
          for s, r in summary.items()])
     time = _table(
-        ["setting", "timed n", "prefill s", "decode s", "vision s", "LM blocks s", "compress s", "score s",
+        ["setting", "fused", "timed n", "prefill s", "decode s", "vision s", "LM blocks s", "compress s", "score s",
          "quantize s", "gather s", "compressions"],
-        [[s, str(r["timed_n"])] + [_fmt(r[f"{k}_s"], ".3f") for k in
+        [[s, _fused(r.get("fused_kv_attn")), str(r["timed_n"])] + [_fmt(r[f"{k}_s"], ".3f") for k in
                                    ("prefill", "decode", "vision", "lm_block", "compress", "score", "quantize",
                                     "gather")] + [_fmt(r["num_compressions"], ".1f")]
          for s, r in summary.items()])
@@ -60,6 +67,12 @@ def markdown(summary) -> str:
         [[s, str(r["torch_n"]),
           _fmt(None if r["dequant_share"] is None else r["dequant_share"] + (r["quantize_share"] or 0), ".1%")]
          + [_fmt(r[f"{b}_share"], ".1%") for b in ("attention", "mlp", "vision", "compress", "other")]
+         for s, r in summary.items()])
+    fused = _table(
+        ["setting", "fused", "max q", "startup s", "fused calls / q", "decode fused calls", "decode dequant calls"],
+        [[s, _fused(r.get("fused_kv_attn")), _fmt(r.get("fused_max_q"), ".0f"), _fmt(r.get("fused_startup_s"), ".2f"),
+          _fmt(r.get("fused_calls"), ".1f"), _fmt(r.get("decode_fused_calls"), ".1f"),
+          _fmt(r.get("decode_dequant_calls"), ".1f")]
          for s, r in summary.items()])
     flops = _table(
         ["setting", "n", "block measured TFLOP", "block analytic TFLOP", "block ratio", "decode measured GFLOP",
@@ -73,6 +86,7 @@ def markdown(summary) -> str:
     return "\n\n".join([
         "## Memory (GiB)", mem, "## Time per question (s)", time,
         "## CUDA kernel time share (torch.profiler)", kernels,
+        "## Fused INT KV attention (attention calls per question)", fused,
         "## FLOPs (whole prefill = all LM blocks, one decode step)", flops,
     ]) + "\n"
 

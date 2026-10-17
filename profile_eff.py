@@ -21,6 +21,16 @@ Per question (written to result["profile"] and one line of <profile_out>/profile
   buckets by the profiler range around the op that launched it (dequant, quantize, vision, attention, mlp, compress
   [score / gather], other). The top kernels go to <profile_out>/torch_profile_<video>.txt.
 
+- Fused INT KV attention (--fused / --fused_kv_attn): every record, result["profile"] and the summary carry
+  fused_kv_attn (bool) and, when on, fused_max_q and fused_startup_s (one-time extension load, outside the question
+  timers). attn_calls counts QuantKVLayer.attend calls by path (quant_kv.ATTEND_CALLS: fused / dequant / fp16) over
+  the question and per phase, fused_calls the fused ones: with fused on, an unperturbed question's decode phase
+  (question prefill + generated tokens) has only fused calls, which shows the timed path is the fused kernel.
+  FlopCounterMode cannot see inside the fused kernel, so the counted decode step (and a counted LM block short
+  enough for the fused path) takes the dequantize + math path instead, only while counting: those questions are
+  perturbed, and their decode attn_calls show num_layers dequant calls. fused_aux_bytes: the fused path's KIVI
+  lookup tables at the end of prefill (not in the KV bytes, as in cache.stats()).
+
 Questions with FLOP counting or torch.profiler have "perturbed": true; their times are slower than normal.
 Nothing here runs without --profile_eff: the hooks in quant_kv.py / kvcache_utils.py are no-ops while
 quant_kv.PROFILER is None.
@@ -48,6 +58,21 @@ BUCKETS = BUCKET_RANGES + ("other",)
 # (causal), which fixes the counted attention FLOPs (the INT paths do the same with their attn_q_chunk)
 FLOPS_Q_CHUNK = 1024
 DEFAULT_FLOPS_Q_CHUNK = 1024  # --profile_flops_q_chunk: queries per math-attention step (memory only)
+# Fused INT KV attention settings copied from the meta into result["profile"] and the summary (fused_kv_attn always,
+# the others when it is on)
+FUSED_KEYS = ("fused_kv_attn", "fused_max_q", "fused_startup_s")
+
+
+def fused_settings(meta) -> dict:
+    """fused_kv_attn (bool) and, when it is on, fused_max_q / fused_startup_s from a run's meta"""
+    if not meta.get("fused_kv_attn"):
+        return {"fused_kv_attn": False}
+    return {key: meta.get(key) for key in FUSED_KEYS}
+
+
+def attn_calls_since(start: dict) -> dict:
+    """quant_kv.ATTEND_CALLS minus an earlier copy of it"""
+    return {path: n - start.get(path, 0) for path, n in quant_kv.ATTEND_CALLS.items()}
 
 
 def git_state(repo=os.path.dirname(os.path.abspath(__file__))) -> dict:
@@ -158,6 +183,7 @@ class EffProfiler:
         self.flops_samples = flops_samples
         self.flops_q_chunk = flops_q_chunk
         self.meta = {**(meta or {}), "profile_flops_q_chunk": flops_q_chunk, **git_state()}
+        self.meta.update(fused_settings(self.meta))
 
         lm = model.model.language_model
         text_config = getattr(model.config, "text_config", model.config)
@@ -300,6 +326,7 @@ class EffProfiler:
                 s["inputs_bytes"] = torch.cuda.memory_allocated() - self.weights_bytes
             kv_before = kv_nbytes(cache)
             self._open_scope()
+        calls0 = dict(quant_kv.ATTEND_CALLS)
         t0 = time.perf_counter()
         with record_function(name):
             yield
@@ -307,6 +334,9 @@ class EffProfiler:
         rec = s["phases"].setdefault(name, {"count": 0, "time_s": 0.0})
         rec["count"] += 1
         rec["time_s"] += time.perf_counter() - t0
+        calls = rec.setdefault("attn_calls", dict.fromkeys(quant_kv.ATTEND_CALLS, 0))
+        for path, n in attn_calls_since(calls0).items():
+            calls[path] = calls.get(path, 0) + n
         if self.cuda:
             peak, _ = self._close_scope()
             kv = max(kv_before, kv_nbytes(cache))
@@ -363,14 +393,17 @@ class EffProfiler:
         if self.sample is not None:
             self.sample["kv_breakdown_bytes"] = kv_breakdown(cache)
             self.sample["tokens_per_head"] = tokens_per_head(cache)
+            if getattr(cache, "fused_attn", False):
+                import fused_kv
+                self.sample["fused_aux_bytes"] = sum(fused_kv.aux_bytes(layer) for layer in cache.layers)
 
     # -- sample lifecycle -----------------------------------------------------
     def begin_sample(self, data_item):
         video = data_item["video"]
         self.sample = {
             "inputs_bytes": None, "phases": {}, "compress_steps_s": {}, "transient": {}, "flops": {},
-            "kv_breakdown_bytes": None, "tokens_per_head": None,
-            "count_flops": self._samples_started < self.flops_samples,
+            "kv_breakdown_bytes": None, "tokens_per_head": None, "fused_aux_bytes": None,
+            "count_flops": self._samples_started < self.flops_samples, "attn_calls0": dict(quant_kv.ATTEND_CALLS),
         }
         self._samples_started += 1
         if self.cuda:
@@ -396,7 +429,11 @@ class EffProfiler:
 
         phases = s["phases"]
         steps = s["compress_steps_s"]
+        attn_calls = attn_calls_since(s["attn_calls0"])
         profile = {
+            **fused_settings(self.meta),
+            "attn_calls": attn_calls,
+            "fused_calls": attn_calls["fused"],
             "weights_bytes": self.weights_bytes,
             "inputs_bytes": s["inputs_bytes"],
             "time_s": {
@@ -409,6 +446,7 @@ class EffProfiler:
             "phases": phases,
             "kv_breakdown_bytes": s["kv_breakdown_bytes"],
             "tokens_per_head": s["tokens_per_head"],
+            **({"fused_aux_bytes": s["fused_aux_bytes"]} if s["fused_aux_bytes"] is not None else {}),
             "flops": s["flops"] or None,
             "torch_profile": torch_profile,
             "perturbed": bool(s["flops"]) or torch_profile is not None,
@@ -456,7 +494,8 @@ class EffProfiler:
         """profile_eff_summary.json: summarize_records over every line of profile_eff.jsonl"""
         with open(self.jsonl_path) as f:
             records = [json.loads(line) for line in f if line.strip()]
-        summary = {"weights_bytes": self.weights_bytes, "meta": self.meta, "settings": summarize_records(records)}
+        summary = {"weights_bytes": self.weights_bytes, **fused_settings(self.meta), "meta": self.meta,
+                   "settings": summarize_records(records)}
         path = os.path.join(self.out_dir, "profile_eff_summary.json")
         with open(path, "w") as f:
             json.dump(summary, f, indent=2)
@@ -484,7 +523,10 @@ def summarize_records(records) -> dict:
     """
     Per setting (record["setting"]): mean / max of memory in GiB, mean times (over unperturbed questions when there
     are any), kernel bucket shares (torch.profiler questions), measured vs analytic FLOPs (block: whole prefill),
-    accuracy; block_count (prefill LM blocks), compression_count and tokens_per_head are means over all questions
+    accuracy; block_count (prefill LM blocks), compression_count and tokens_per_head are means over all questions.
+    Fused INT KV attention: fused_kv_attn ("mixed" if the setting's records differ), fused_max_q, fused_startup_s
+    (None when off); fused_calls (per question, all questions) and decode_fused_calls / decode_dequant_calls (decode
+    phase, timed questions) as means; None for records written before they were recorded.
     """
     groups = {}
     for r in records:
@@ -494,6 +536,10 @@ def summarize_records(records) -> dict:
         profs = [r["profile"] for r in rs]
         row = {"n": len(rs), "accuracy": sum(bool(r.get("is_correct")) for r in rs) / len(rs),
                "kv_bits": rs[0].get("kv_bits")}
+        fused = {bool(r.get("fused_kv_attn")) for r in rs}
+        row["fused_kv_attn"] = fused.pop() if len(fused) == 1 else "mixed"
+        for key in ("fused_max_q", "fused_startup_s"):
+            row[key] = next((r[key] for r in rs if r.get("fused_kv_attn") and r.get(key) is not None), None)
         for key in ("weights", "kv", "activation", "transient", "peak"):
             values = [p.get(f"{key}_bytes") for p in profs]
             values = [v / GIB for v in values if v is not None]
@@ -506,6 +552,10 @@ def summarize_records(records) -> dict:
         row["block_count"] = _mean([p["phases"].get("lm_block", {}).get("count") for p in profs])
         row["compression_count"] = _mean([p.get("num_compressions") for p in profs])
         row["tokens_per_head"] = _mean([p.get("tokens_per_head") for p in profs])
+        row["fused_calls"] = _mean([p.get("fused_calls") for p in profs])
+        for path in ("fused", "dequant"):
+            row[f"decode_{path}_calls"] = _mean([p["phases"].get("decode", {}).get("attn_calls", {}).get(path)
+                                                 for p in timed])
         torch_profs = [p["torch_profile"] for p in profs if p.get("torch_profile")]
         row["torch_n"] = len(torch_profs)
         for bucket in BUCKETS:

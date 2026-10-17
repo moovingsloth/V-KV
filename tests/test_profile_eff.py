@@ -11,6 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 import torch
 from torch.utils.flop_counter import FlopCounterMode
@@ -165,6 +166,67 @@ class TestOscarAndFakeQuantRegions(unittest.TestCase):
             self.assertTrue(fq.done[0].any())
             # process_kv_cache: score + gather; FakeQuantEviction: quantize (its roundtrip dequant included)
             self.assertEqual(profiler.regions, ["score", "gather", "quantize"])
+
+
+class TestKiviAndKeptRegions(unittest.TestCase):
+    """KIVI caches and KeptKVQuantizer under the profiling hooks: same results, regions and byte groups"""
+
+    def tearDown(self):
+        quant_kv.PROFILER = None
+
+    def _kivi_run(self, profiler):
+        quant_kv.PROFILER = profiler
+        cache = QuantizedKVCache(num_layers=2, num_kv_heads=2, head_dim=64, bits=4, sys_len=3, use_flash=False,
+                                 quantizer="kivi", kivi_residual=12, k_tile=16)
+        _fill(cache, 3 + 20 * 6)
+        cache.compress(cache.nbytes() // 2, token_per_frame=6, recent_frames=1)
+        _fill(cache, 10 * 6, seed=1)
+        cache.compress(cache.nbytes() // 2, token_per_frame=6, recent_frames=1)
+        g = torch.Generator().manual_seed(2)
+        out = cache.layers[0].attend(torch.randn(1, 4, 5, 64, generator=g), 0.125)
+        quant_kv.PROFILER = None
+        return cache, out
+
+    def test_kivi_cache(self):
+        reference, ref_out = self._kivi_run(None)
+        profiler = _RecordingProfiler()
+        cache, out = self._kivi_run(profiler)
+        self.assertTrue(torch.equal(out, ref_out))
+        for layer, ref in zip(cache.layers, reference.layers):
+            for t, r in zip(layer._tensors(), ref._tensors()):
+                self.assertTrue((t is None and r is None) or torch.equal(t, r))
+        self.assertEqual(set(profiler.regions), {"score", "quantize", "gather", "dequant"})
+        self.assertEqual(profiler.regions.count("quantize"), 2 * 2)  # one per layer and compression
+        for layer in cache.layers:
+            # The live key group ids (int32) are stored too: counted in "pos", so the groups add up to nbytes()
+            b = layer.nbytes_breakdown()
+            self.assertEqual(sum(b.values()), layer.nbytes())
+            self.assertGreater(layer.k_groups.numel(), 0)
+            self.assertEqual(b["pos"], cache.num_kv_heads * layer.num_quant() * 4 + layer.k_groups.numel() * 4)
+        self.assertEqual(sum(cache.nbytes_breakdown().values()), cache.nbytes())
+
+    def test_kept_kv_quantize_region(self):
+        from kvcache_utils import process_kv_cache
+        sys_len, T, H, D = 3, 6, 2, 64
+        g = torch.Generator().manual_seed(11)
+        n = sys_len + 8 * T
+        keys, values = torch.randn(1, H, n, D, generator=g), torch.randn(1, H, n, D, generator=g)
+        model = types.SimpleNamespace(model=types.SimpleNamespace(language_model=types.SimpleNamespace(layers=[0])),
+                                      config=types.SimpleNamespace())
+        runs = []
+        for profiler in (None, _RecordingProfiler()):
+            layer = types.SimpleNamespace(keys=keys.clone(), values=values.clone())
+            past = types.SimpleNamespace(layers=[layer], get_seq_length=lambda layer=layer: layer.keys.shape[2])
+            quant_kv.PROFILER = profiler
+            process_kv_cache(past, model, sys_len, 0, T, 6, method="infinipot-v", tar_ratio=0.5, query_ratio=0.25,
+                             quantizer=quant_kv.KeptKVQuantizer(1, 4))
+            quant_kv.PROFILER = None
+            runs.append((layer, profiler))
+        (ref, _), (layer, profiler) = runs
+        self.assertTrue(torch.equal(layer.keys, ref.keys))
+        self.assertTrue(torch.equal(layer.values, ref.values))
+        # score, gather of the kept tokens, KeptKVQuantizer.apply, concatenation with the system tokens
+        self.assertEqual(profiler.regions, ["score", "gather", "quantize", "gather"])
 
 
 def _counted(fn):
@@ -333,8 +395,22 @@ class TestProfilerEndToEnd(unittest.TestCase):
                     lines = [json.loads(line) for line in fh]
                 self.assertEqual(len(lines), 1)
                 self.assertEqual(lines[0]["setting"], f"kv{kv_bits}")
+                # Fused attention off: the flag is recorded, its settings are not, and no call took the fused path
+                for rec in (p, lines[0]):
+                    self.assertIs(rec["fused_kv_attn"], False)
+                    self.assertNotIn("fused_max_q", rec)
+                    self.assertNotIn("fused_startup_s", rec)
+                self.assertEqual(p["fused_calls"], 0)
+                self.assertEqual(p["attn_calls"]["fused"], 0)
+                self.assertEqual(sum(ph["attn_calls"]["fused"] for ph in p["phases"].values()), 0)
+                if kv_bits == 4:
+                    self.assertGreater(p["phases"]["decode"]["attn_calls"]["dequant"], 0)
+                else:  # DynamicCache: QuantKVLayer.attend never runs
+                    self.assertEqual(sum(p["attn_calls"].values()), 0)
                 with open(os.path.join(out, "profile_eff_summary.json")) as fh:
                     summary = json.load(fh)["settings"][f"kv{kv_bits}"]
+                self.assertIs(summary["fused_kv_attn"], False)
+                self.assertIsNone(summary["fused_max_q"])
                 self.assertEqual(summary["n"], 1)
                 self.assertEqual(summary["block_flops_n"], 1)
                 self.assertEqual(summary["compression_count"], p["num_compressions"])
@@ -445,9 +521,6 @@ class TestProfilerMemoryCUDA(unittest.TestCase):
         self.assertGreater(shares["dequant"] + shares["quantize"], 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestLegacyBlockFlops(unittest.TestCase):
     def test_legacy_single_block_records_excluded(self):
@@ -471,3 +544,226 @@ class TestLegacyBlockFlops(unittest.TestCase):
         self.assertEqual(row["block_flops_num_blocks"], 2)
         self.assertEqual(row["block_count"], 2)
 
+
+def tiny_qwen25vl_head128():
+    """tiny_qwen25vl with head_dim 128 (the fused kernel's): 2 query heads, 1 KV head"""
+    from test_quant_kv import IMAGE_TOKEN, VIDEO_TOKEN, VISION_END, VISION_START, VOCAB
+    from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+    config = Qwen2_5_VLConfig(
+        text_config=dict(vocab_size=VOCAB, hidden_size=256, intermediate_size=512, num_hidden_layers=2,
+                         num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=4096,
+                         rope_scaling={"type": "mrope", "mrope_section": [16, 24, 24]}),
+        vision_config=dict(depth=2, hidden_size=64, intermediate_size=128, num_heads=2, out_hidden_size=256,
+                           patch_size=14, spatial_merge_size=2, temporal_patch_size=2, window_size=112,
+                           fullatt_block_indexes=[1], in_channels=3),
+        vision_start_token_id=VISION_START, vision_end_token_id=VISION_END,
+        video_token_id=VIDEO_TOKEN, image_token_id=IMAGE_TOKEN,
+    )
+    torch.manual_seed(0)
+    return Qwen2_5_VLForConditionalGeneration._from_config(config, attn_implementation="sdpa").eval()
+
+
+def fake_fused_kv():
+    """
+    Stand-in for fused_kv (its kernel needs CUDA): attend() counts its calls and returns exact attention over the
+    dequantized stored tokens and the FP16 part (bottom-right causal), without going through QuantKVLayer.attend
+    """
+    mod = types.ModuleType("fused_kv")
+    mod.calls = 0
+    mod.load_extension = lambda verbose=False: None
+    mod.aux_bytes = lambda layer: 0
+
+    def attend(layer, query, scaling):
+        mod.calls += 1
+        k_q, v_q = layer.dequant_range(0, layer.num_quant(), query.dtype)
+        k, v = torch.cat([k_q, layer.fp_k], dim=2), torch.cat([v_q, layer.fp_v], dim=2)
+        out, _ = _attention_math(query.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), True, scaling)
+        return out.to(query.dtype)
+
+    mod.attend = attend
+    return mod
+
+
+class TestFusedProfile(unittest.TestCase):
+    """
+    --profile_eff with --fused on CPU (fused_kv replaced by fake_fused_kv): the timed path is the fused one, only the
+    FLOP-counted forwards leave it, and the fused settings / call counts reach the record, the profile and the summary
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from qwen_inference_ovu import OfflineVideoEval
+        cls.model = tiny_qwen25vl_head128()
+        cls.Eval = OfflineVideoEval
+        cls.num_layers = len(cls.model.model.language_model.layers)
+
+    def setUp(self):
+        self.fake = fake_fused_kv()
+        patch = unittest.mock.patch.dict(sys.modules, {"fused_kv": self.fake})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _evaluator(self, fused_max_q=512):
+        tokenizer = types.SimpleNamespace(eos_token_id=-1, decode=lambda ids, **kw: " ".join(map(str, ids.tolist())))
+        # The extension load is followed by torch.cuda.synchronize(); nothing to wait for on CPU
+        with unittest.mock.patch.object(torch.cuda, "synchronize", lambda *a, **k: None):
+            ev = self.Eval("tiny/Qwen2.5-VL-tiny", model=self.model,
+                           processor=types.SimpleNamespace(tokenizer=tokenizer), kv_bits=4, block_size=8,
+                           compress_frame_num=6, compression_method="infinipot-v", fused_kv_attn=True,
+                           fused_max_q=fused_max_q)
+        ev.MAX_GEN_TOKENS = 3
+        return ev
+
+    def _questions(self, ev, out, n):
+        """n profiled questions on the same video: the first counts FLOPs and runs torch.profiler, the rest are timed"""
+        inputs, *_ = tiny_inputs(frames=24)
+        prof = ev.enable_profiling(out, torch_videos=1, flops_samples=1, meta={"setting": "int4_fused", "kv_bits": 4})
+        responses, results = [], []
+        try:
+            for _ in range(n):
+                prof.begin_sample({"video": "/v/x.mp4"})
+                responses.append(ev.block_process(inputs))
+                result = {"video_name": "x", "question": "q", "is_correct": True, **ev.last_stats}
+                prof.end_sample(result)
+                results.append(result)
+            prof.write_summary()
+        finally:
+            prof.close()
+        self.assertFalse(quant_kv.FORCE_MATH_ATTENTION)
+        return responses, results
+
+    def test_timed_questions_use_the_fused_path(self):
+        L = self.num_layers
+        reference = self._evaluator().block_process(tiny_inputs(frames=24)[0])
+        reference_calls = self.fake.calls
+        self.assertGreater(reference_calls, 0)
+        with tempfile.TemporaryDirectory() as out:
+            ev = self._evaluator()
+            responses, (counted, timed) = self._questions(ev, out, 2)
+            with open(os.path.join(out, "profile_eff.jsonl")) as fh:
+                records = [json.loads(line) for line in fh]
+            with open(os.path.join(out, "profile_eff_summary.json")) as fh:
+                summary = json.load(fh)
+        # Profiling a timed question changes nothing: same answer, same fused calls as without the profiler
+        self.assertEqual(responses[1], reference)
+        p_counted, p_timed = counted["profile"], timed["profile"]
+        self.assertTrue(p_counted["perturbed"])
+        self.assertFalse(p_timed["perturbed"])
+        self.assertEqual(p_timed["fused_calls"], reference_calls)
+        self.assertEqual(self.fake.calls, 2 * reference_calls + p_counted["fused_calls"])
+
+        # Timed question: decode (question prefill + 2 generated tokens) only through the fused kernel; the short
+        # LM blocks after the first compression (48 queries <= fused_max_q) too
+        decode = p_timed["phases"]["decode"]["attn_calls"]
+        self.assertEqual(decode, {"fused": 3 * L, "dequant": 0, "fp16": 0})
+        self.assertEqual(p_timed["attn_calls"]["dequant"], 0)
+        self.assertGreater(p_timed["phases"]["lm_block"]["attn_calls"]["fused"], 0)
+        # FLOP-counted question: every LM block and decode step 1 leave the fused path (math, counted) and only those
+        decode = p_counted["phases"]["decode"]["attn_calls"]
+        self.assertEqual(decode, {"fused": 2 * L, "dequant": L, "fp16": 0})
+        self.assertEqual(p_counted["phases"]["lm_block"]["attn_calls"]["fused"], 0)
+        self.assertEqual(p_counted["flops"]["decode"]["q_len"], 1)
+        f = p_counted["flops"]["decode"]
+        self.assertGreater(f["measured"], f["analytic_linear"])  # the INT attention matmuls are counted
+        self.assertEqual(sum(ph["attn_calls"]["fused"] for ph in p_timed["phases"].values()), p_timed["fused_calls"])
+
+        # Fused settings in result["profile"], every profile_eff.jsonl line and the summary
+        for rec in (p_counted, p_timed, *records, summary, summary["meta"], summary["settings"]["int4_fused"]):
+            self.assertIs(rec["fused_kv_attn"], True)
+            self.assertEqual(rec["fused_max_q"], 512)
+            self.assertIsInstance(rec["fused_startup_s"], float)
+            self.assertEqual(rec["fused_startup_s"], ev.fused_startup_time)
+        for rec, result in zip(records, (counted, timed)):
+            self.assertEqual(rec["profile"]["fused_calls"], result["profile"]["fused_calls"])
+        row = summary["settings"]["int4_fused"]
+        self.assertEqual(row["fused_calls"], (p_counted["fused_calls"] + p_timed["fused_calls"]) / 2)
+        self.assertEqual(row["timed_n"], 1)
+        self.assertEqual(row["decode_fused_calls"], 3 * L)
+        self.assertEqual(row["decode_dequant_calls"], 0)
+
+    def test_fused_max_q(self):
+        """LM blocks longer than fused_max_q keep the dequantize path; the decode stays fused"""
+        L = self.num_layers
+        with tempfile.TemporaryDirectory() as out:
+            _, (_, timed) = self._questions(self._evaluator(fused_max_q=16), out, 2)
+            _, (_, timed_512) = self._questions(self._evaluator(), out, 2)
+        p, blocks_512 = timed["profile"], timed_512["profile"]["phases"]["lm_block"]["attn_calls"]
+        self.assertEqual(p["fused_max_q"], 16)
+        # Full 48-query blocks leave the fused path (a short final block may still fit in 16 queries)
+        blocks = p["phases"]["lm_block"]["attn_calls"]
+        self.assertGreater(blocks["dequant"], 0)
+        self.assertEqual(blocks_512["dequant"], 0)
+        self.assertEqual(blocks["fused"] + blocks["dequant"], blocks_512["fused"])
+        self.assertEqual(p["phases"]["decode"]["attn_calls"], {"fused": 3 * L, "dequant": 0, "fp16": 0})
+
+    def test_summarize_script(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        import summarize_profile_eff
+        summarize_records = summarize_profile_eff.summarize_records
+        with tempfile.TemporaryDirectory() as out:
+            self._questions(self._evaluator(), out, 2)
+            records = summarize_profile_eff.load([out])
+        text = summarize_profile_eff.markdown(summarize_records(records))
+        self.assertIn("## Fused INT KV attention", text)
+        self.assertRegex(text, r"\| int4_fused \| 4 \| on \|")  # memory table: kv bits, fused
+        self.assertRegex(text, r"\| int4_fused \| on \| 512 \|")
+        # A setting whose records differ is flagged
+        records.append({**records[0], "fused_kv_attn": False})
+        self.assertEqual(summarize_records(records)["int4_fused"]["fused_kv_attn"], "mixed")
+
+
+class TestProfileSbatchFused(unittest.TestCase):
+    """scripts/profile_eff.sbatch sets up the fused kernel's toolchain exactly as eval_ovu_slurm.sbatch"""
+
+    @staticmethod
+    def _read(name):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", name)) as f:
+            return f.read()
+
+    @staticmethod
+    def _fused_block(text):
+        start = text.index("for arg in \"$@\"; do")
+        return text[start:text.index("\ndone\n", start) + len("\ndone\n")]
+
+    def test_sources_fused_env_with_fused_args(self):
+        prof, ev = self._read("profile_eff.sbatch"), self._read("eval_ovu_slurm.sbatch")
+        block = self._fused_block(prof)
+        self.assertEqual(block, self._fused_block(ev))
+        self.assertIn('"$arg" == --fused || "$arg" == --fused_kv_attn', block)
+        self.assertIn("source scripts/fused_env.sh", block)
+        self.assertIn('FUSED_EXT_DIR="${FUSED_EXT_DIR:-/data/dlehddnjs245/cache/kivi-build/ext-$(basename "$PWD")}"',
+                      block)
+        self.assertIn("/data/dlehddnjs245/*) ;;", block)
+        # After env.sh and the PYTHON_BIN override (exported, which fused_env.sh keeps), before the run
+        self.assertLess(prof.index("source env.sh"), prof.index(block))
+        self.assertIn('export PYTHON_BIN="${PYTHON_BIN:-$PWD/.venv/bin/python}"', prof)
+        self.assertLess(prof.index("export PYTHON_BIN="), prof.index(block))
+        self.assertLess(prof.index(block), prof.index("qwen_inference_ovu.py \\"))
+
+    def test_fused_block_runs(self):
+        """The block, run with stand-in env scripts: fused_env.sh is sourced only with --fused / --fused_kv_attn"""
+        import subprocess
+        block = self._fused_block(self._read("profile_eff.sbatch"))
+        tmp_root = os.environ.get("TMPDIR")
+        with tempfile.TemporaryDirectory(dir=tmp_root) as d:
+            os.makedirs(os.path.join(d, "scripts"))
+            with open(os.path.join(d, "scripts", "fused_env.sh"), "w") as f:
+                f.write('echo "SOURCED $FUSED_EXT_DIR"\nCUDA_HOME=stub\n')
+            for args, sourced in ((["--kv_bits", "4"], False), (["--kv_bits", "4", "--fused"], True),
+                                  (["--fused_kv_attn"], True), (["--fused_max_q", "64"], False)):
+                env = {k: v for k, v in os.environ.items() if k != "FUSED_EXT_DIR"}
+                out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block, "sbatch", *args], cwd=d,
+                                     env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                expected = f"SOURCED /data/dlehddnjs245/cache/kivi-build/ext-{os.path.basename(d)}"
+                self.assertEqual(expected in out.stdout, sourced, (args, out.stdout))
+            env = {**os.environ, "FUSED_EXT_DIR": "/elsewhere/ext"}
+            out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block, "sbatch", "--fused"], cwd=d, env=env,
+                                 capture_output=True, text=True, check=False)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn("must be under /data/dlehddnjs245", out.stderr)
+            self.assertNotIn("SOURCED", out.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

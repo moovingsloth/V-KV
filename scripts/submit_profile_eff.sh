@@ -3,7 +3,8 @@
 #   bash scripts/submit_profile_eff.sh <setting> [...]   (repo root; OUT_ROOT, PYTHON_BIN, ROT_DIR, TAG_SUFFIX, EXTRA_ARGS overridable)
 # 24 GB GPUs: the FLOP count's math attention OOMs at 12k / eqtok with 1024-query chunks. 12k can count FLOPs with
 # EXTRA_ARGS="--profile_flops_q_chunk 256" (same FLOPs, smaller fp32 score chunks); EXTRA_ARGS="--profile_flops_samples 0"
-# skips the count.
+# skips the count. Fused INT KV attention (kv_bits 4 / 2 settings, not the fake-quant *_eqtok): EXTRA_ARGS="--fused"
+# TAG_SUFFIX=_fused (profile_eff.sbatch then sources scripts/fused_env.sh).
 set -euo pipefail
 OUT_ROOT=${OUT_ROOT:-/data/dlehddnjs245/projects/InfiniPot-V/results/efficiency}
 export PYTHON_BIN=${PYTHON_BIN:-/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/videomme-paper-repro/.venv/bin/python}
