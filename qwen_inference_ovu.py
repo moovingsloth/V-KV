@@ -381,6 +381,7 @@ class OfflineVideoEval:
         self.oscar_center_keys = oscar_center_keys
         self.kivi_residual = kivi_residual
         self.kivi_group_size = kivi_group_size
+        self._recent_fp16_frames_explicit = recent_fp16_frames is not None
         self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
                                    else recent_fp16_frames)
         self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and kv_bits < 16)
@@ -1119,6 +1120,9 @@ class OfflineVideoEval:
             past_key_values = DynamicCache()
             quantizer = None
             if self.kept_kv_storage == "real":
+                if not self._recent_fp16_frames_explicit:
+                    # kv_budget derives block_size per video, after construction.
+                    self.recent_fp16_frames = int(self.query_ratio * self.block_size)
                 past_key_values = self._new_kept_cache(system_size)
                 R_fp16 = past_key_values.fp16_recent_frames(token_per_frame, self.recent_fp16_frames)
                 if self.recent_fp16_frames < 0 or 0 < self.compress_frame_num <= R_fp16:

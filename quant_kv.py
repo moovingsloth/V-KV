@@ -1402,18 +1402,28 @@ class KeptKVLayer(QuantKVLayer):
         assert bool((res_idx >= N).all()), "the FP16 residual must be FP16 candidates"
         stored = idx < N  # a prefix of every head's row
         n_stored = stored.sum(dim=2)[0]
-        new_idx = (idx - N).clamp_min(0).unsqueeze(-1).expand(-1, -1, -1, D)
-        new_k, new_v = fp_k.gather(2, new_idx), fp_v.gather(2, new_idx)
         if cache.needs_key_stats and self.k_mean is None and fp_k.shape[2] > 1:
             # From every FP16 candidate of the first compression (KeptKVQuantizer._new_tokens, QuantKVLayer.compress)
             self._fix_key_stats(fp_k)
 
         names = ("k_codes", "k_scale", "k_zero", "v_codes", "v_scale", "v_zero")
+        per_token = (0, 3, 4, 5) if cache.quantizer == "kivi" else range(6)
         if K == 0:  # every kept token stays FP16
             for name in names + ("k_glen",):
                 setattr(self, name, None)
+        elif bool(stored.all()):  # no FP16 candidates to quantize (or gather placeholders from)
+            out = {}
+            for i in per_token:
+                tensor = getattr(self, names[i])
+                out[names[i]] = tensor.gather(
+                    2, idx.unsqueeze(-1).expand(-1, -1, -1, tensor.shape[-1])).contiguous()
+            if cache.quantizer == "kivi":
+                self._keep_kivi_groups(idx, stored)
+            for name, tensor in out.items():
+                setattr(self, name, tensor)
         else:
-            per_token = (0, 3, 4, 5) if cache.quantizer == "kivi" else range(6)
+            new_idx = (idx - N).clamp_min(0).unsqueeze(-1).expand(-1, -1, -1, D)
+            new_k, new_v = fp_k.gather(2, new_idx), fp_v.gather(2, new_idx)
             if cache.quantizer == "kivi":
                 k_codes, k_scale, k_zero, lengths, _ = kivi_quantize_keys_ragged(
                     new_k, n_stored, torch.full_like(n_stored, K), cache.bits, cache.group_size)
@@ -1438,7 +1448,7 @@ class KeptKVLayer(QuantKVLayer):
         self.fp_k = torch.cat([self.fp_k[:, :, :s], fp_k.gather(2, res_idx)], dim=2)
         self.fp_v = torch.cat([self.fp_v[:, :, :s], fp_v.gather(2, res_idx)], dim=2)
 
-    def _keep_kivi_groups(self, idx, stored, new_scale, new_zero, new_len):
+    def _keep_kivi_groups(self, idx, stored, new_scale=None, new_zero=None, new_len=None):
         """
         Key groups after keep(): every old group that a kept stored token belongs to (its live count updated), then
         the new groups of each head; flat over the heads in head order
@@ -1456,11 +1466,12 @@ class KeptKVLayer(QuantKVLayer):
             lens.append(count[live])
             scales.append(self.k_scale[live])
             zeros.append(self.k_zero[live])
-        valid = new_len > 0  # [H, n_groups]
-        heads.append(torch.arange(H, device=device).view(-1, 1).expand_as(new_len)[valid])
-        lens.append(new_len[valid])
-        scales.append(new_scale[0][valid])
-        zeros.append(new_zero[0][valid])
+        if new_len is not None:
+            valid = new_len > 0  # [H, n_groups]
+            heads.append(torch.arange(H, device=device).view(-1, 1).expand_as(new_len)[valid])
+            lens.append(new_len[valid])
+            scales.append(new_scale[0][valid])
+            zeros.append(new_zero[0][valid])
         order = torch.cat(heads).argsort(stable=True)
         self.k_glen = torch.cat(lens)[order].to(KIVI_GROUP_ID_DTYPE).contiguous()
         self.k_scale = torch.cat(scales)[order].contiguous()

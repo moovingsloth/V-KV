@@ -155,6 +155,47 @@ class TestKeptKVCacheSelection(unittest.TestCase):
             n_stored.append((idxq[-1][0] < n_prev).sum(dim=1))
         return idx16, idxq, n_stored, cache
 
+    def test_keep_only_stored_tokens_without_fp16_candidates(self):
+        """Old-only eviction gathers codes exactly and drops dead KIVI groups, even on repeated keeps."""
+        g = torch.Generator().manual_seed(41)
+        for mode in MODES:
+            with self.subTest(quantizer=mode[0]):
+                cache = self._cache(mode)
+                for i, layer in enumerate(cache.layers):
+                    k = torch.randn(1, self.H, self.sys_len + 160, self.D, generator=g)
+                    v = torch.randn(k.shape, generator=g)
+                    cache.update(k, v, i)
+                    layer.keep(torch.arange(160).expand(self.H, -1))
+                    self.assertEqual(layer.num_fp(), self.sys_len)
+                selections = (torch.tensor([[0, 1, 65, 66], [128, 129, 130, 131]]),
+                              torch.tensor([[1, 3], [0, 2]]))
+                for step, idx in enumerate(selections):
+                    for layer in cache.layers:
+                        before = layer.fp16_kv()
+                        names = ("k_codes", "v_codes", "v_scale", "v_zero")
+                        if mode[0] != "kivi":
+                            names += ("k_scale", "k_zero")
+                        codes = {name: getattr(layer, name).clone() for name in names}
+                        if mode[0] == "kivi":
+                            rows = torch.tensor([0, 1, 5]) if step == 0 else torch.arange(3)
+                            scales, zeros = layer.k_scale[rows].clone(), layer.k_zero[rows].clone()
+                        with mock.patch.object(layer, "_quantize", side_effect=AssertionError("requantized")), \
+                                mock.patch("quant_kv.kivi_quantize_keys_ragged",
+                                           side_effect=AssertionError("requantized")):
+                            layer.keep(idx)
+                        for name, tensor in codes.items():
+                            gather = idx[None, :, :, None].expand(1, self.H, -1, tensor.shape[-1])
+                            self.assertTrue(torch.equal(getattr(layer, name), tensor.gather(2, gather)))
+                        for actual, original in zip(layer.fp16_kv(), before):
+                            self.assertTrue(torch.equal(actual[:, :, :self.sys_len], original[:, :, :self.sys_len]))
+                            gather = idx[None, :, :, None].expand(1, self.H, -1, self.D)
+                            self.assertTrue(torch.equal(actual[:, :, self.sys_len:],
+                                                        original[:, :, self.sys_len:].gather(2, gather)))
+                        if mode[0] == "kivi":
+                            self.assertEqual(layer.k_glen.tolist(), [2, 2, 4] if step == 0 else [1, 1, 2])
+                            self.assertTrue(torch.equal(layer.k_scale, scales))
+                            self.assertTrue(torch.equal(layer.k_zero, zeros))
+
     def test_first_compression_identical_counts_always(self):
         for mode in MODES:
             with self.subTest(mode=mode[0]):
@@ -602,6 +643,37 @@ class TestKeptKVRealEndToEnd(unittest.TestCase):
         ev._generation_stage = lambda inputs, past, pos: seen.append(past) or "A"
         ev.block_process(inputs)
         return seen[0]
+
+    def test_kv_budget_recent_default_per_video_and_explicit_override(self):
+        """Budget-derived block sizes refresh only real kept defaults; KIVI's token floor follows each T."""
+        class PrefillReached(Exception):
+            pass
+
+        modes = (self.OSCAR, {**self.KIVI, "kivi_residual": 17}, {**self.KIVI, "kivi_residual": 97})
+        for mode in modes:
+            for explicit in (None, 0, 1):
+                with self.subTest(mode=mode, explicit=explicit):
+                    ev = self._evaluator(**mode, block_size=-1, kv_budget=384, recent_fp16_frames=explicit)
+                    # Revisit the first resolution to catch defaults accidentally treated as explicit later.
+                    for video, grid_w in enumerate((12, 24, 12)):
+                        inputs, _, T, _ = tiny_inputs(frames=20, grid_h=8, grid_w=grid_w)
+                        expected = int(ev.query_ratio * (384 // T)) if explicit is None else explicit
+
+                        def prefill(inputs, input_ids, cache, *args, **kwargs):
+                            self.assertEqual(ev.recent_fp16_frames, expected)
+                            self.assertEqual(cache.recent_frames, expected)
+                            floor = -(-mode.get("kivi_residual", 0) // T) if mode["kv_quantizer"] == "kivi" else 0
+                            self.assertEqual(cache.fp16_recent_frames(T, ev.recent_fp16_frames), max(expected, floor))
+                            raise PrefillReached
+
+                        dataset = [dict(video="tiny.mp4", video_name=str(video), questions="Which choice?",
+                                        answer="A", choices=["A. yes", "B. no"])]
+                        with tempfile.TemporaryDirectory(dir=TEST_TMP) as root, \
+                                mock.patch.object(ev, "prepare_video_input", return_value=inputs), \
+                                mock.patch.object(ev, "_block_wise_prefill", side_effect=prefill), \
+                                mock.patch.object(torch.cuda, "is_available", return_value=False), \
+                                self.assertRaises(PrefillReached):
+                            ev.evaluate_dataset(dataset, "videomme", root, "recent-default")
 
     def test_off_and_simulated_identical_to_0923788(self):
         inputs, _, _, _ = tiny_inputs(frames=30, grid_h=8, grid_w=12)
