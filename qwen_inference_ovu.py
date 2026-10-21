@@ -70,23 +70,23 @@ def count_generated_tokens(token_ids, eos_token_id=None, pad_token_id=None):
     return count
 
 
-def tokens_per_second(gen_tokens, decode_time_s):
-    """gen_tokens / decode_time_s; None if either is missing or the time is not positive"""
-    if gen_tokens is None or decode_time_s is None or decode_time_s <= 0:
+def tokens_per_second(tokens, decode_time_s):
+    """tokens / decode_time_s; None if either is missing, no token was timed or the time is not positive"""
+    if tokens is None or decode_time_s is None or tokens <= 0 or decode_time_s <= 0:
         return None
-    return gen_tokens / decode_time_s
+    return tokens / decode_time_s
 
 
 def decode_summary(results):
     """Means of the per-question decode fields over the rows that have them (rows of a partial.jsonl written before
-    they were logged have none) and the total rate sum(gen_tokens) / sum(decode_time_s); None without data"""
+    they were logged have none) and the total rate sum(decode_timed_tokens) / sum(decode_time_s); None without data"""
     summary = {}
     for key, name in (("gen_tokens", "decode_gen_tokens_mean"), ("decode_time_s", "decode_time_s_mean"),
                       ("decode_tok_per_s", "decode_tok_per_s_mean")):
         values = [r[key] for r in results if r.get(key) is not None]
         summary[name] = sum(values) / len(values) if values else None
-    pairs = [(r["gen_tokens"], r["decode_time_s"]) for r in results
-             if r.get("gen_tokens") is not None and r.get("decode_time_s") is not None]
+    pairs = [(r["decode_timed_tokens"], r["decode_time_s"]) for r in results
+             if r.get("decode_timed_tokens") is not None and r.get("decode_time_s") is not None]
     summary["decode_tok_per_s_total"] = tokens_per_second(sum(n for n, _ in pairs), sum(t for _, t in pairs))
     return summary
 
@@ -640,7 +640,7 @@ class OfflineVideoEval:
             inputs["pixel_values_videos"] = inputs["pixel_values_videos"].to(self.model.device)
             # Prefill and decode share this one call. Decode boundary: the streamer only timestamps the first new
             # token, i.e. the end of the prefill forward that emits it, so the window holds the other gen_tokens - 1
-            # forwards while decode_tok_per_s still divides gen_tokens (it reads high for very short answers; the
+            # forwards: decode_tok_per_s divides those (decode_timed_tokens) and is null for a one-token answer (the
             # block path's window also holds the forward emitting the first token: see block_process)
             timer = FirstTokenTimer(self._sync)
             generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS, streamer=timer)
@@ -654,8 +654,11 @@ class OfflineVideoEval:
             gen_config = self.model.generation_config
             gen_tokens = count_generated_tokens(generated_ids_trimmed[0], gen_config.eos_token_id,
                                                 gen_config.pad_token_id)
-            self.last_stats = self._decode_stats(
-                gen_tokens, None if timer.first_token_time is None else decode_end - timer.first_token_time)
+            if timer.first_token_time is None:
+                self.last_stats = self._decode_stats(gen_tokens, None, 0)
+            else:
+                self.last_stats = self._decode_stats(gen_tokens, decode_end - timer.first_token_time,
+                                                     max(gen_tokens - 1, 0))
             output_text = self.processor.batch_decode(
                 generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )
@@ -1183,10 +1186,13 @@ class OfflineVideoEval:
         return getattr(self.processor.tokenizer, 'eos_token_id', self.DEFAULT_EOS_TOKEN_ID)
 
     @staticmethod
-    def _decode_stats(gen_tokens, decode_time_s):
-        """Per-question decode speed fields of partial.jsonl"""
-        return {"gen_tokens": gen_tokens, "decode_time_s": decode_time_s,
-                "decode_tok_per_s": tokens_per_second(gen_tokens, decode_time_s)}
+    def _decode_stats(gen_tokens, decode_time_s, timed_tokens=None):
+        """Per-question decode speed fields of partial.jsonl. timed_tokens (default gen_tokens): the generated tokens
+        whose forwards fall inside the decode_time_s window, the numerator of decode_tok_per_s"""
+        if timed_tokens is None:
+            timed_tokens = gen_tokens
+        return {"gen_tokens": gen_tokens, "decode_timed_tokens": timed_tokens, "decode_time_s": decode_time_s,
+                "decode_tok_per_s": tokens_per_second(timed_tokens, decode_time_s)}
 
     def _timed_compress(self, fn, *args, **kwargs):
         """fn(*args, **kwargs); with compress_timer, its time between GPU synchronizations adds to compress_time_s"""

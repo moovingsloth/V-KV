@@ -6,7 +6,8 @@ Compare the predicted answers of two partial.jsonl files (e.g. a smoke rerun aga
 Questions are matched by question_id, or by (video_name, question) for rows without one. --n N compares the first N
 rows of each file only. Prints the number of questions compared, the number (and ids) whose predicted_answer
 differs, the ids found in only one file, and the mean decode_tok_per_s of the new rows (rows without it skipped).
-Exit code 1 if any predicted_answer differs, else 0. Standard library only (no torch).
+Exit code 1 if any predicted_answer differs, an id is in one file only, no question was compared or (with --n) fewer
+than N were compared, else 0. Standard library only (no torch).
 """
 
 import argparse
@@ -55,6 +56,21 @@ def compare(new_rows, ref_rows):
     }
 
 
+def failures(res, n=None):
+    """Why a compare() result fails (empty list: pass): differing answers, an id in one file only, nothing compared,
+    or fewer than n questions compared (a short or truncated file)"""
+    reasons = []
+    if res["differing"]:
+        reasons.append(f"{len(res['differing'])} differing")
+    if res["missing_in_new"] or res["missing_in_ref"]:
+        reasons.append(f"{len(res['missing_in_new'])} missing in new, {len(res['missing_in_ref'])} missing in ref")
+    if not res["compared"]:
+        reasons.append("no question compared")
+    elif n is not None and len(res["compared"]) < n:
+        reasons.append(f"{len(res['compared'])} compared < --n {n}")
+    return reasons
+
+
 def mean_decode_tok_per_s(rows):
     values = [r["decode_tok_per_s"] for r in rows if r.get("decode_tok_per_s") is not None]
     return sum(values) / len(values) if values else None
@@ -81,7 +97,9 @@ def main(argv=None):
     print(f"missing in ref: {len(res['missing_in_ref'])} {', '.join(labels['missing_in_ref'])}".rstrip())
     rate = mean_decode_tok_per_s(new_rows)
     print(f"decode_tok_per_s mean (new): {'n/a' if rate is None else f'{rate:.2f}'}")
-    return 1 if res["differing"] else 0
+    reasons = failures(res, args.n)
+    print(f"result: {'FAIL (' + '; '.join(reasons) + ')' if reasons else 'OK'}")
+    return 1 if reasons else 0
 
 
 if __name__ == "__main__":

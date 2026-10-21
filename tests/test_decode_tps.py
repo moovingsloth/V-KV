@@ -4,13 +4,17 @@ Tests for the decode speed fields (gen_tokens, decode_time_s, decode_tok_per_s p
     python -m pytest tests/test_decode_tps.py -v
 
 - count_generated_tokens: up to and including the first EOS (int or list), stops before padding, pad == EOS id.
-- tokens_per_second: gen_tokens / decode_time_s, None for a zero / missing time.
+- tokens_per_second: timed tokens / decode_time_s, None for no timed token or a zero / missing time; _decode_stats:
+  decode_timed_tokens defaults to gen_tokens.
 - Efficiency aggregation: means skip missing / null values (partial.jsonl rows from before the fields), total rate is
-  sum / sum over rows with both, existing keys keep their values, efficiency.json of a resumed run.
+  sum(decode_timed_tokens) / sum(decode_time_s) over rows with both, existing keys keep their values, efficiency.json
+  of a resumed run.
 - FirstTokenTimer timestamps only the first new token of model.generate.
 - Tiny Qwen2.5-VL on CPU: the block path and model.generate path give the same tokens as before, and the fields count
-  them (EOS included); --max_samples.
-- scripts/compare_preds.py: matching by question_id / (video_name, question), --n, exit code.
+  them (EOS included; model.generate times gen_tokens - 1 of them, a one-token answer has a null rate); --max_samples.
+- scripts/compare_preds.py: matching by question_id / (video_name, question), --n, exit code (non-zero for differing
+  answers, missing ids, nothing compared, fewer than --n compared).
+- scripts/smoke_decode_tps.sh passes its path check (the checkout path survives source env.sh).
 CPU only.
 """
 
@@ -29,8 +33,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from qwen_inference_ovu import (  # noqa: E402
-    EFFICIENCY_KEYS, FirstTokenTimer, build_parser, count_generated_tokens, decode_summary, save_results,
-    summarize_results, tokens_per_second,
+    EFFICIENCY_KEYS, FirstTokenTimer, OfflineVideoEval, build_parser, count_generated_tokens, decode_summary,
+    save_results, summarize_results, tokens_per_second,
 )
 
 DECODE_SUMMARY_KEYS = ["decode_gen_tokens_mean", "decode_time_s_mean", "decode_tok_per_s_mean",
@@ -71,13 +75,24 @@ class TestCountGeneratedTokens(unittest.TestCase):
 class TestTokensPerSecond(unittest.TestCase):
     def test_rate(self):
         self.assertAlmostEqual(tokens_per_second(2, 0.1), 20.0)
-        self.assertEqual(tokens_per_second(0, 0.5), 0.0)
 
     def test_null(self):
+        self.assertIsNone(tokens_per_second(0, 0.5))  # no timed token (one-token model.generate answer)
         self.assertIsNone(tokens_per_second(3, 0))
         self.assertIsNone(tokens_per_second(3, 0.0))
         self.assertIsNone(tokens_per_second(3, None))
         self.assertIsNone(tokens_per_second(None, 1.0))
+
+    def test_decode_stats(self):
+        self.assertEqual(OfflineVideoEval._decode_stats(4, 0.2),
+                         {"gen_tokens": 4, "decode_timed_tokens": 4, "decode_time_s": 0.2,
+                          "decode_tok_per_s": 4 / 0.2})
+        stats = OfflineVideoEval._decode_stats(4, 0.2, 3)
+        self.assertEqual((stats["gen_tokens"], stats["decode_timed_tokens"]), (4, 3))
+        self.assertAlmostEqual(stats["decode_tok_per_s"], 3 / 0.2)
+        stats = OfflineVideoEval._decode_stats(1, 0.01, 0)
+        self.assertEqual((stats["gen_tokens"], stats["decode_timed_tokens"], stats["decode_time_s"]), (1, 0, 0.01))
+        self.assertIsNone(stats["decode_tok_per_s"])
 
 
 def _row(qid, duration="short", prefill=10.0, decode=0.2, correct=True, **decode_fields):
@@ -87,9 +102,8 @@ def _row(qid, duration="short", prefill=10.0, decode=0.2, correct=True, **decode
             "kv_bytes": 100, **decode_fields}
 
 
-def _new_row(qid, gen_tokens, decode_time_s, **kw):
-    return _row(qid, gen_tokens=gen_tokens, decode_time_s=decode_time_s,
-                decode_tok_per_s=tokens_per_second(gen_tokens, decode_time_s), **kw)
+def _new_row(qid, gen_tokens, decode_time_s, timed_tokens=None, **kw):
+    return _row(qid, **OfflineVideoEval._decode_stats(gen_tokens, decode_time_s, timed_tokens), **kw)
 
 
 class TestDecodeSummary(unittest.TestCase):
@@ -104,12 +118,21 @@ class TestDecodeSummary(unittest.TestCase):
         self.assertAlmostEqual(s["decode_tok_per_s_total"], 9 / 0.5)
 
     def test_null_values_skipped(self):
-        rows = [_new_row("1", 2, 0.1), _row("2", gen_tokens=5, decode_time_s=None, decode_tok_per_s=None)]
+        rows = [_new_row("1", 2, 0.1), _new_row("2", 5, None)]
         s = decode_summary(rows)
         self.assertAlmostEqual(s["decode_gen_tokens_mean"], 3.5)
         self.assertAlmostEqual(s["decode_time_s_mean"], 0.1)
         self.assertAlmostEqual(s["decode_tok_per_s_mean"], 20.0)
         self.assertAlmostEqual(s["decode_tok_per_s_total"], 20.0)  # rows with both only
+
+    def test_total_counts_timed_tokens(self):
+        # model.generate rows: gen_tokens 3 / 1 with 2 / 0 timed tokens
+        rows = [_new_row("1", 3, 0.1, timed_tokens=2), _new_row("2", 1, 0.02, timed_tokens=0)]
+        s = decode_summary(rows)
+        self.assertAlmostEqual(s["decode_gen_tokens_mean"], 2.0)
+        self.assertAlmostEqual(s["decode_tok_per_s_mean"], 20.0)  # the one-token row has a null rate
+        self.assertAlmostEqual(s["decode_tok_per_s_total"], 2 / 0.12)
+        self.assertIsNone(decode_summary(rows[1:])["decode_tok_per_s_total"])
 
     def test_old_rows_only(self):
         self.assertEqual(decode_summary([_row("1"), _row("2")]), dict.fromkeys(DECODE_SUMMARY_KEYS))
@@ -230,6 +253,7 @@ class TestTinyModel(unittest.TestCase):
         inputs = self.tiny_inputs(frames=12)[0]
         self.assertEqual(json.loads(ev.block_process(inputs)), ref)
         self.assertEqual(ev.last_stats["gen_tokens"], 8)
+        self.assertEqual(ev.last_stats["decode_timed_tokens"], 8)
         self.assertGreater(ev.last_stats["decode_time_s"], 0)
         self.assertAlmostEqual(ev.last_stats["decode_tok_per_s"], 8 / ev.last_stats["decode_time_s"])
         for key in ("prefill_time", "decode_time", "total_frames", "token_per_frame", "compress_time_s"):
@@ -242,7 +266,8 @@ class TestTinyModel(unittest.TestCase):
         self.assertEqual(json.loads(ev.block_process(self.tiny_inputs(frames=12)[0])), ref[:stop + 1])
         self.assertEqual(ev.last_stats["gen_tokens"], stop + 1)
 
-    def test_generate_path(self):
+    def _generate(self, max_gen):
+        """(reference model.generate tokens, evaluator.generate tokens, its last_stats), no EOS / padding"""
         from transformers import BatchFeature
         inputs = self.tiny_inputs(frames=4)[0]
         cfg = self.model.generation_config
@@ -250,16 +275,29 @@ class TestTinyModel(unittest.TestCase):
         try:
             cfg.eos_token_id, cfg.pad_token_id, cfg.do_sample = None, None, False
             with torch.no_grad():
-                ref = self.model.generate(**dict(inputs), max_new_tokens=6)[0, inputs["input_ids"].shape[1]:]
-            ref = ref.tolist()
-            ev = self._evaluator(eos_token_id=-1, max_gen=6)
+                ref = self.model.generate(**dict(inputs), max_new_tokens=max_gen)[0, inputs["input_ids"].shape[1]:]
+            ev = self._evaluator(eos_token_id=-1, max_gen=max_gen)
             ev.last_stats = {}
-            self.assertEqual(json.loads(ev.generate(BatchFeature(dict(inputs)))), ref)
-            self.assertEqual(ev.last_stats["gen_tokens"], 6)
-            self.assertGreater(ev.last_stats["decode_time_s"], 0)
-            self.assertAlmostEqual(ev.last_stats["decode_tok_per_s"], 6 / ev.last_stats["decode_time_s"])
+            out = json.loads(ev.generate(BatchFeature(dict(inputs))))
+            return ref.tolist(), out, ev.last_stats
         finally:
             cfg.eos_token_id, cfg.pad_token_id, cfg.do_sample = saved
+
+    def test_generate_path(self):
+        ref, out, stats = self._generate(6)
+        self.assertEqual(out, ref)
+        self.assertEqual(stats["gen_tokens"], 6)
+        # The window opens at the first new token: only the other 5 forwards are timed
+        self.assertEqual(stats["decode_timed_tokens"], 5)
+        self.assertGreater(stats["decode_time_s"], 0)
+        self.assertAlmostEqual(stats["decode_tok_per_s"], 5 / stats["decode_time_s"])
+
+    def test_generate_path_one_token(self):
+        ref, out, stats = self._generate(1)
+        self.assertEqual(out, ref)
+        self.assertEqual((stats["gen_tokens"], stats["decode_timed_tokens"]), (1, 0))
+        self.assertIsNotNone(stats["decode_time_s"])
+        self.assertIsNone(stats["decode_tok_per_s"])
 
     def test_max_samples_arg(self):
         args = build_parser().parse_args(["--dataset", "videomme"])
@@ -320,6 +358,51 @@ class TestComparePreds(unittest.TestCase):
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("compared: 1", res.stdout)
         self.assertIn("differing: 1", res.stdout)
+
+    def _assert_fails(self, new_rows, ref_rows, *args, reason):
+        res = self._run("--new", self._write("new.jsonl", new_rows), "--ref", self._write("ref.jsonl", ref_rows),
+                        *args)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("result: FAIL", res.stdout)
+        self.assertIn(reason, res.stdout)
+        self.assertIn("differing: 0", res.stdout)
+
+    def test_empty(self):
+        self._assert_fails([], [], reason="no question compared")
+        self._assert_fails([], [], "--n", "20", reason="no question compared")
+
+    def test_disjoint(self):
+        self._assert_fails([self._pred("1", "A")], [self._pred("2", "A")], reason="no question compared")
+
+    def test_missing_ids(self):
+        rows = [self._pred("1", "A"), self._pred("2", "B")]
+        self._assert_fails(rows[:1], rows, reason="1 missing in new, 0 missing in ref")
+        self._assert_fails(rows, rows[:1], reason="0 missing in new, 1 missing in ref")
+
+    def test_fewer_than_n(self):
+        rows = [self._pred("1", "A"), self._pred("2", "B")]
+        self._assert_fails(rows, rows, "--n", "3", reason="2 compared < --n 3")
+        # A truncated new file
+        self._assert_fails(rows[:1], rows + [self._pred("3", "C")], "--n", "3", reason="1 compared < --n 3")
+        res = self._run("--new", self._write("new.jsonl", rows), "--ref", self._write("ref.jsonl", rows),
+                        "--n", "2")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("result: OK", res.stdout)
+
+
+class TestSmokeScript(unittest.TestCase):
+    def test_path_check_passes(self):
+        """Stops at the reference check (empty REF_DIR) after the path check, before any setup or GPU use"""
+        tmp = tempfile.mkdtemp(dir=TEST_TMP)
+        try:
+            env = dict(os.environ, PYTHON_BIN=sys.executable, REF_DIR=tmp, EXP_TAG="test_smoke_path_check")
+            res = subprocess.run(["bash", os.path.join(ROOT, "scripts", "smoke_decode_tps.sh")], env=env,
+                                 capture_output=True, text=True)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertNotIn("path outside", res.stderr)
+        self.assertIn("reference partial.jsonl not found", res.stderr)
 
 
 if __name__ == "__main__":

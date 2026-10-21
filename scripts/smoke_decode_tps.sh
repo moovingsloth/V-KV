@@ -7,7 +7,8 @@
 #   bash scripts/smoke_decode_tps.sh
 #   PYTHON_BIN=... REF_DIR=... EXP_TAG=... N=20 bash scripts/smoke_decode_tps.sh
 #
-# Exit code: compare_preds.py's (1 if any predicted_answer differs), or non-zero if the run fails.
+# Exit code: compare_preds.py's (1 if any predicted_answer differs, an id is in one file only or fewer than N
+# questions were compared), or non-zero if the run fails.
 #
 # Where the settings come from (reference = ../kivi-layer-stats/results/ovu/Qwen2-VL-7B-Instruct/
 # dev_int4_kivi_g64_3k_pool, Slurm job 114763, finished 2026-10-19):
@@ -48,8 +49,8 @@
 #   answer even with identical settings.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-cd "$ROOT"
+REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # not ROOT: env.sh sets ROOT=/data/dlehddnjs245
+cd "$REPO_DIR"
 source env.sh
 die() { echo "smoke_decode_tps: $*" >&2; exit 1; }
 
@@ -61,7 +62,7 @@ OUTPUT_DIR=results/ovu
 EXP_TAG=${EXP_TAG:-smoke_decode_tps_dev_int4_kivi_g64_3k_pool_$(date +%Y%m%d_%H%M%S)}
 RUN_DIR=$OUTPUT_DIR/Qwen2-VL-7B-Instruct/$EXP_TAG
 
-for p in "$ROOT" "$(realpath -m "$PYTHON_BIN")" "$(realpath -m "$REF_DIR")" "$DEV_LIST" "$TMPDIR"; do
+for p in "$REPO_DIR" "$(realpath -m "$PYTHON_BIN")" "$(realpath -m "$REF_DIR")" "$DEV_LIST" "$TMPDIR"; do
     [[ "$p" == /data/dlehddnjs245/* ]] || die "path outside /data/dlehddnjs245: $p"
 done
 [[ -x "$PYTHON_BIN" ]] || die "Python not found: $PYTHON_BIN"
