@@ -857,9 +857,7 @@ class OfflineVideoEval:
                     is_last_block=is_last_block,
                     per_frame=self.per_frame,
                     quantizer=quantizer,
-                    van_granularity=self.van_granularity,
-                    van_segment_frames=self.van_segment_frames,
-                    van_agg=self.van_agg,
+                    **(self.van_config() if self.van_granularity != "token" else {}),
                 )
                 if self.fake_quant is not None and kept_indices is not None:
                     self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
@@ -903,9 +901,7 @@ class OfflineVideoEval:
             kivi_group_size=self.kivi_group_size,
             tar=self.tar,
             van=self.van,
-            van_granularity=self.van_granularity,
-            van_segment_frames=self.van_segment_frames,
-            van_agg=self.van_agg,
+            **(self.van_config() if self.van_granularity != "token" else {}),
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1321,11 +1317,17 @@ class OfflineVideoEval:
         }
 
     def selection_label(self):
-        """INT KV past-token selection: "tar+van" (InfiniPot-V), "tar", "van" or "uniform", "+pool" if pooled"""
+        """INT KV selection, with pooling and non-token VaN units when enabled."""
         if self.uniform_select:
             return "uniform"
         label = "+".join(name for name, on in (("tar", self.tar), ("van", self.van)) if on)
-        return label + "+pool" if self.adaptive_pooling and self.van else label
+        if self.adaptive_pooling and self.van:
+            label += "+pool"
+        if self.van_granularity != "token":
+            label += f"+van_{self.van_granularity}"
+            if self.van_granularity == "segment":
+                label += f"{self.van_segment_frames}"
+        return label
 
     def evaluate_dataset(self, dataset, dataset_name, output_dir, exp_tag, shard_tag=None):
         """

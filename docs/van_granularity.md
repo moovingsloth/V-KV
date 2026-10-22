@@ -84,7 +84,11 @@ for compatibility. No new measurement opt-in is required.
 `partial.jsonl`) record the same three keys. Token rows gain **no fields** and
 use the original score/top-k path, preserving selections and cache tensors
 byte-for-byte; experiment_config gains the three keys. Wall-clock timing values
-are naturally run-dependent. Keep separate output directories for different
+are naturally run-dependent. Token-mode prefill and quantized-cache creation
+omit the new `van_*` keywords to preserve the legacy call signatures. Non-token
+INT selection labels append `+van_frame` or `+van_segmentN` (for example,
+`tar+van+pool+van_segment4`); token labels stay unchanged.
+Keep separate output directories for different
 settings; existing partial files are resumed by the existing resume mechanism.
 
 ## Validation and seraph runs

@@ -23,10 +23,10 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
-import kvcache_utils as kv
-import quant_kv as quant
-from van_utils import aggregate_van, check_van_budget, select_van_units, validate_van_options
-from scripts.check_van_budget import check_results
+import kvcache_utils as kv  # noqa: E402
+import quant_kv as quant  # noqa: E402
+from van_utils import aggregate_van, check_van_budget, select_van_units, validate_van_options  # noqa: E402
+from scripts.check_van_budget import check_results  # noqa: E402
 
 
 def baseline(path):
@@ -249,9 +249,52 @@ class TestCachePaths(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cache.compress(1, 6, 2)
 
+    def test_kivi_unit_fit_exhaustion_raises_without_truncation(self):
+        for mode in ("frame", "segment"):
+            with self.subTest(mode=mode):
+                cache = make_quant(van_granularity=mode, van_segment_frames=4)
+                feed(cache, 3 + 40 * 6)
+                layer = cache.layers[0]
+                target = (3 + 13 * 6) * cache.fp16_token_bytes // len(cache.layers)
+                # Force even the final (empty) selection to fail its fit. Unit
+                # mode must raise rather than truncate the last stale ranking.
+                with mock.patch.object(layer, "_kivi_fit", side_effect=lambda rows, *a: rows.shape[-1] - 1):
+                    with self.assertRaisesRegex(ValueError, "unit selection failed to converge"):
+                        layer._compress_kivi(target, 6, 2, "infinipot-v", .3)
+
 
 class TestConfigWithoutTransformers(unittest.TestCase):
     """Exercise the actual parser/config methods via AST, without importing optional model packages."""
+    def test_token_call_signatures_remain_legacy(self):
+        tree = ast.parse((ROOT / "qwen_inference_ovu.py").read_text())
+        evaluator = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == "OfflineVideoEval")
+        methods = {x.name: x for x in evaluator.body if isinstance(x, ast.FunctionDef)}
+        prefill_call = next(x for x in ast.walk(methods["_block_wise_prefill"]) if isinstance(x, ast.Call) and
+                            isinstance(x.func, ast.Attribute) and x.func.attr == "_timed_compress" and
+                            isinstance(x.args[0], ast.Name) and x.args[0].id == "process_kv_cache")
+        quant_call = next(x for x in ast.walk(methods["_new_quant_cache"]) if isinstance(x, ast.Call) and
+                          isinstance(x.func, ast.Name) and x.func.id == "QuantizedKVCache")
+        ref_kv, ref_quant = frozen("kvcache_utils.py"), frozen("quant_kv.py")
+        for mode in ("token", "frame", "segment"):
+            for call, name, legacy, current in (
+                (prefill_call, "process_kv_cache", ref_kv.process_kv_cache, kv.process_kv_cache),
+                (quant_call, "QuantizedKVCache", ref_quant.QuantizedKVCache, quant.QuantizedKVCache),
+            ):
+                with self.subTest(mode=mode, caller=name):
+                    config = dict(van_granularity=mode, van_segment_frames=4, van_agg="mean")
+                    obj = mock.Mock(van_granularity=mode, dump_positions=0,
+                                    model=types.SimpleNamespace(dtype=torch.float32))
+                    obj.van_config.return_value = config
+                    obj._timed_compress.side_effect = lambda fn, **kw: fn(**kw)
+                    # Execute the production call expression against a strict
+                    # legacy signature in token mode, without Transformers.
+                    fn = mock.create_autospec(legacy if mode == "token" else current)
+                    env = {x.id: getattr(mock.sentinel, x.id) for x in ast.walk(call) if isinstance(x, ast.Name)}
+                    env.update(self=obj, torch=torch, **{name: fn})
+                    eval(compile(ast.Expression(call), "call_signature", "eval"), env)
+                    passed = {k: v for k, v in fn.call_args.kwargs.items() if k.startswith("van_")}
+                    self.assertEqual(passed, {} if mode == "token" else config)
+
     def test_args_and_metadata(self):
         tree = ast.parse((ROOT / "qwen_inference_ovu.py").read_text())
         evaluator = next(x for x in tree.body if isinstance(x, ast.ClassDef) and x.name == "OfflineVideoEval")
@@ -288,6 +331,14 @@ class TestConfigWithoutTransformers(unittest.TestCase):
             obj.van_granularity = mode
             per_row = eval(compile(ast.Expression(row_if), "row", "eval"), {"self": obj})
             self.assertEqual(per_row, {} if mode == "token" else obj.van_config())
+        for tar, van, pool, expected in ((True, True, False, "tar+van"), (True, True, True, "tar+van+pool"),
+                                        (True, False, True, "tar"), (False, True, False, "van")):
+            obj.tar, obj.van, obj.adaptive_pooling, obj.uniform_select = tar, van, pool, False
+            for mode, suffix in (("token", ""), ("frame", "+van_frame"), ("segment", "+van_segment4")):
+                obj.van_granularity = mode
+                self.assertEqual(obj.selection_label(), expected + suffix)
+            obj.van_granularity, obj.uniform_select = "token", True
+            self.assertEqual(obj.selection_label(), "uniform")
 
     def test_checker_and_cli(self):
         meta = dict(van_granularity="frame", van_segment_frames=1, van_agg="mean")
@@ -399,16 +450,12 @@ class TestTinyModels(unittest.TestCase):
     def test_all_three_paths_and_token_baseline_outputs(self):
         import qwen_inference_ovu as qwen
         ref_quant, ref_kv = frozen("quant_kv.py"), frozen("kvcache_utils.py")
-        def ref_process(*args, **kwargs):
-            for key in ("van_granularity", "van_segment_frames", "van_agg"):
-                kwargs.pop(key, None)
-            return ref_kv.process_kv_cache(*args, **kwargs)
         for bits in (16, 4, 2):
             inputs = self.inputs(frames=40, grid_h=8, grid_w=12)[0]
             ev = self.evaluator(bits, "token")
             response = ev.block_process(inputs)
             with contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(qwen, "process_kv_cache", ref_process))
+                stack.enter_context(mock.patch.object(qwen, "process_kv_cache", ref_kv.process_kv_cache))
                 for name, fn in vars(ref_quant.QuantKVLayer).items():
                     if callable(fn):
                         stack.enter_context(mock.patch.object(quant.QuantKVLayer, name, fn))

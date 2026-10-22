@@ -655,7 +655,10 @@ class QuantKVLayer:
                 if fit == keep:
                     break
                 keep = fit
-                if attempt == attempts - 1:  # legacy token mode fallback
+                if attempt == attempts - 1:
+                    if cache.van_granularity != "token":
+                        raise ValueError("KIVI unit selection failed to converge within its byte budget")
+                    # Preserve the legacy token mode fallback only.
                     sel = sel[:, :, :fit]
             core = self.last_core
             sel = sel.gather(2, all_pos.gather(2, sel).argsort(dim=2))
