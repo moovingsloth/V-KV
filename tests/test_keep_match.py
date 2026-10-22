@@ -14,14 +14,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 (ROOT / ".tmp").mkdir(exist_ok=True)
 sys.path.insert(0, str(ROOT))
-from keep_match import (
+from keep_match import (  # noqa: E402
     KeepReference,
     KeepTarget,
     cap_keep,
     check_budget,
     compact_ranked_selection,
 )
-from scripts.check_keep_match import check
+from scripts.check_keep_match import check  # noqa: E402
 
 
 def row(qid="q", **updates):
@@ -213,7 +213,7 @@ class TestCache(unittest.TestCase):
                 for seed, n in [(1, 3 + 24 * 8), (2, 6 * 8), (3, 6 * 8)]:
                     self.feed(c, seed, n)
                     c.compress((3 + 10 * 8) * c.fp16_token_bytes, 8, 2)
-            tensors = [{k: v.clone() for k, v in vars(l).items() if isinstance(v, torch.Tensor)} for l in c.layers]
+            tensors = [{k: v.clone() for k, v in vars(layer).items() if isinstance(v, torch.Tensor)} for layer in c.layers]
             query = torch.ones(1, 2, 1, 64, dtype=torch.float16)
             attention = c.layers[0].attend(query, 64 ** -0.5)
             snapshots.append((tensors, json.dumps(c.stats()), attention))
