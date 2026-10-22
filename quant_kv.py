@@ -61,6 +61,7 @@ from typing import Optional
 import torch
 
 from kvcache_utils import layer_pooling, pool_scores_at_positions
+from van_utils import check_van_budget, select_van_units, validate_van_options
 
 try:
     from flash_attn import flash_attn_func
@@ -493,6 +494,7 @@ class QuantKVLayer:
         stat_bytes = sum(t.numel() * t.element_size() for t in (self.k_mean, self.k_std) if t is not None)
         fp_bytes = 2 * H * D * self.fp_k.element_size() * (sys_len + recent_frames * T)
         budget = target_bytes - fp_bytes - stat_bytes
+        check_van_budget(fp_bytes + stat_bytes, target_bytes)
         keep = max(0, budget // (H * cache.quant_token_bytes))
         # Past tokens FP16 eviction would keep in the same bytes (the "core" of infinipot-v-randextra)
         self.core_keep = max(0, budget // (2 * H * D * self.fp_k.element_size()))
@@ -644,13 +646,16 @@ class QuantKVLayer:
             # Fit the token count to the bytes of the tokens and of the key groups they keep live: select, cut the
             # ranking where it stops fitting, select again with that count (a smaller budget can change the ranking)
             keep = min(n_cand, max(0, budget // token_bytes))
-            for attempt in range(KIVI_FIT_ATTEMPTS):
+            # Unit mode re-selects even at the final reduced count: changing the
+            # TaR quota or boundary unit must never devolve to a token top-k cut.
+            attempts = KIVI_FIT_ATTEMPTS if cache.van_granularity == "token" else keep + 1
+            for attempt in range(attempts):
                 sel = select(keep)
                 fit = self._kivi_fit(rows.gather(2, sel), all_groups.numel(), token_bytes, group_bytes, budget)
                 if fit == keep:
                     break
                 keep = fit
-                if attempt == KIVI_FIT_ATTEMPTS - 1:  # keep the best `fit` of the last ranking
+                if attempt == attempts - 1:  # legacy token mode fallback
                     sel = sel[:, :, :fit]
             core = self.last_core
             sel = sel.gather(2, all_pos.gather(2, sel).argsort(dim=2))
@@ -745,14 +750,19 @@ class QuantKVLayer:
             return order[:, :, picks]
         if method != "infinipot-v":
             raise ValueError(f"Unknown compression method: {method}")
+        if self.cache.van_granularity != "token":
+            return self._infinipot_score(keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T,
+                                         n_context, select_units=True)
         return self._infinipot_score(keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T,
                                      n_context).topk(keep, dim=2).indices
 
-    def _infinipot_score(self, keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T, n_context=None):
+    def _infinipot_score(self, keep, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T, n_context=None,
+                         select_units=False):
         """
         InfiniPot-V ranking of the candidates [1, H, N] for a budget of `keep` tokens: the top round(keep *
         tar_share) by TaR get +inf, everything else its VaN. Ablations: cache.tar off = VaN only (no +inf);
         cache.van off = the top `keep` by TaR get +inf, everything else 0 (tar_share ignored)
+        select_units=True returns unit-selected indices instead of the legacy combined score tensor.
         """
         cache = self.cache
         H = all_pos.shape[1]
@@ -785,6 +795,12 @@ class QuantKVLayer:
             # TaR only: no VaN, so nothing for adaptive pooling to pool
             van = torch.zeros(all_pos.shape, dtype=torch.float32, device=all_pos.device)
             n_tar = keep
+        if select_units:
+            protected = torch.zeros_like(van, dtype=torch.bool)
+            if n_tar > 0:
+                protected.scatter_(2, torch.cat(tar, dim=2).topk(n_tar, dim=2).indices, True)
+            return select_van_units(van, keep, all_pos.long() - cache.sys_len, T,
+                                    cache.van_granularity, cache.van_segment_frames, cache.van_agg, protected)
         if n_tar > 0:
             tar_idx = torch.cat(tar, dim=2).topk(n_tar, dim=2).indices
             van.scatter_(2, tar_idx, float("inf"))
@@ -877,7 +893,7 @@ class QuantizedKVCache:
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
                  oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
                  kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True,
-                 kivi_group_size: int = KIVI_GROUP):
+                 kivi_group_size: int = KIVI_GROUP, van_granularity="token", van_segment_frames=1, van_agg="mean"):
         """
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
@@ -891,6 +907,10 @@ class QuantizedKVCache:
             van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
         """
         assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
+        validate_van_options(van_granularity, van_segment_frames, van_agg)
+        self.van_granularity, self.van_segment_frames, self.van_agg = van_granularity, van_segment_frames, van_agg
+        if van_granularity != "token" and not van:
+            raise ValueError("VaN units require van on")
         if not (tar or van):
             raise ValueError("tar and van cannot both be off; use method 'uniform' for selection without scores")
         if quantizer == "oscar":
@@ -970,6 +990,8 @@ class QuantizedKVCache:
 
     def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str = "infinipot-v",
                  tar_share: float = 0.25) -> bool:
+        if self.van_granularity != "token" and method != "infinipot-v":
+            raise ValueError("VaN units require compression_method infinipot-v")
         per_layer = target_bytes // len(self.layers)
         if self.quantizer == "kivi":
             # Every layer's FP16 part must fit before any layer compresses: an infeasible target raises ValueError
@@ -978,6 +1000,7 @@ class QuantizedKVCache:
                 layer.kivi_plan(per_layer, token_per_frame, recent_frames)
         done = [layer.compress(per_layer, token_per_frame, recent_frames, method, tar_share)
                 for layer in self.layers]
+        check_van_budget(self.nbytes(), target_bytes)
         return any(done)
 
     def fill_recent_frames(self, fill_bytes: int, token_per_frame: int, recent_frames: int) -> int:

@@ -1,5 +1,6 @@
 import torch
 from typing import Tuple
+from van_utils import check_van_budget, select_van_units, validate_van_options
 
 # Layer-adaptive pooling of the VaN scores: pooling dims and kernel size per quarter of the layers (-1: no pooling)
 POOLING_FUNC_LIST = [3, 2, 1, -1]
@@ -155,7 +156,10 @@ def process_kv_cache(
     is_first_block: bool = False,
     is_last_block: bool = False,
     per_frame: bool = False,
-    quantizer=None
+    quantizer=None,
+    van_granularity="token",
+    van_segment_frames=1,
+    van_agg="mean",
 ) -> Tuple:
     """
     Compress KV cache by keeping only specified number of frames in vision tokens
@@ -181,6 +185,9 @@ def process_kv_cache(
             indices into the vision tokens before compression, or None if nothing was compressed
     """
     
+    validate_van_options(van_granularity, van_segment_frames, van_agg)
+    if van_granularity != "token" and method != "infinipot-v":
+        raise ValueError("VaN units require compression_method infinipot-v")
     if compress_frame_num <= 0:
         return past_key_values, None
     
@@ -290,18 +297,29 @@ def process_kv_cache(
                                              val_norm_score.shape[-1] // token_per_frame, patch_size)
             
             # Combine tar and Value norm scoring
-            if tar_indices is not None:
-                head_indices = torch.arange(num_heads, device=key_states.device).unsqueeze(1).expand(-1, tar_indices.size(1))
-                val_norm_score[head_indices, tar_indices] = val_norm_score.max() + 1
-            
-            # Final selection based on combined scores
-            all_indices = val_norm_score.topk(compress_frame_num * token_per_frame, dim=-1).indices
-            all_indices, _ = all_indices.sort(dim=-1)
+            if van_granularity != "token":
+                protected = torch.zeros_like(val_norm_score, dtype=torch.bool)
+                if tar_indices is not None:
+                    protected.scatter_(1, tar_indices, True)
+                positions = torch.arange(vision_length, device=key_states.device).expand(num_heads, -1)
+                all_indices = select_van_units(
+                    val_norm_score, total_tokens_to_keep, positions, token_per_frame,
+                    van_granularity, van_segment_frames, van_agg, protected).sort(dim=-1).values
+            else:
+                # Keep the original token path, including topk tie handling, byte-identical.
+                if tar_indices is not None:
+                    head_indices = torch.arange(num_heads, device=key_states.device).unsqueeze(1).expand(-1, tar_indices.size(1))
+                    val_norm_score[head_indices, tar_indices] = val_norm_score.max() + 1
+
+                all_indices = val_norm_score.topk(compress_frame_num * token_per_frame, dim=-1).indices
+                all_indices, _ = all_indices.sort(dim=-1)
             
         else:
             raise ValueError(f"Unknown compression method: {method}. Available methods: 'swa', 'uniform', 'tar', 'val_norm', 'tar_val'")
         
         # Apply compression using advanced indexing
+        if all_indices.shape[-1] != total_tokens_to_keep:
+            raise ValueError("KV token budget was not filled exactly")
         batch_indices = torch.zeros_like(all_indices)
         head_indices = torch.arange(num_heads, device=key_states.device).unsqueeze(1).expand(-1, all_indices.size(1))
         
@@ -320,6 +338,9 @@ def process_kv_cache(
         # Concatenate with system tokens
         new_k = torch.cat([key_states[:, :, :system_size, :], new_key_states_to_compress], dim=2)
         new_v = torch.cat([value_states[:, :, :system_size, :], new_value_states_to_compress], dim=2)
+        check_van_budget(new_k.numel() * new_k.element_size() + new_v.numel() * new_v.element_size(),
+                         (system_size + total_tokens_to_keep) * num_heads * head_dim *
+                         (new_k.element_size() + new_v.element_size()))
 
         past_key_values.layers[layer_idx].keys = new_k
         past_key_values.layers[layer_idx].values = new_v

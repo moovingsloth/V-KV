@@ -21,6 +21,7 @@ import subprocess
 
 # Import utilities
 from kvcache_utils import process_kv_cache
+from van_utils import validate_van_options
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
@@ -301,7 +302,8 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False):
+                 compress_timer=True, equal_bytes=False, van_granularity="token", van_segment_frames=1,
+                 van_agg="mean"):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -366,6 +368,13 @@ class OfflineVideoEval:
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
         """
+        validate_van_options(van_granularity, van_segment_frames, van_agg)
+        if van_granularity != "token":
+            if compression_method != "infinipot-v" or not van or uniform_select:
+                raise ValueError("VaN units require infinipot-v with van on and uniform_select off")
+            if not compress_timer:
+                raise ValueError("VaN unit experiments require compression timing on")
+        self.van_granularity, self.van_segment_frames, self.van_agg = van_granularity, van_segment_frames, van_agg
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
         if low_mem_prefill not in ("auto", "on", "off"):
@@ -847,7 +856,10 @@ class OfflineVideoEval:
                     is_first_block=is_first_block,
                     is_last_block=is_last_block,
                     per_frame=self.per_frame,
-                    quantizer=quantizer
+                    quantizer=quantizer,
+                    van_granularity=self.van_granularity,
+                    van_segment_frames=self.van_segment_frames,
+                    van_agg=self.van_agg,
                 )
                 if self.fake_quant is not None and kept_indices is not None:
                     self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
@@ -891,6 +903,9 @@ class OfflineVideoEval:
             kivi_group_size=self.kivi_group_size,
             tar=self.tar,
             van=self.van,
+            van_granularity=self.van_granularity,
+            van_segment_frames=self.van_segment_frames,
+            van_agg=self.van_agg,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1255,10 +1270,15 @@ class OfflineVideoEval:
         torch.save(dict(self.last_positions, **meta), tmp_path)
         os.replace(tmp_path, path)
 
+    def van_config(self):
+        return {"van_granularity": self.van_granularity, "van_segment_frames": self.van_segment_frames,
+                "van_agg": self.van_agg}
+
     def experiment_config(self, dataset_name):
         quantized = min(self.kv_bits, self.kept_kv_bits) < 16 or bool(self.fake_quant_bits)
         return {
             "dataset": dataset_name,
+            **self.van_config(),
             "model_path": self.model_path,
             "max_frames": self.max_frames_num,
             "block_size": self.block_size,
@@ -1395,6 +1415,7 @@ class OfflineVideoEval:
                 "block_size": self.block_size if use_block_processing else -1,
                 "compress_frame_num": self.compress_frame_num if use_block_processing else 0,
                 **self.last_stats,
+                **(self.van_config() if self.van_granularity != "token" else {}),
             }
             if torch.cuda.is_available():
                 # Everything PyTorch allocated on the GPU: weights, inputs, KV cache and metadata, temporaries
@@ -1424,6 +1445,12 @@ class OfflineVideoEval:
 
 
 def build_parser():
+    def positive_frames(value):
+        frames = int(value)
+        if frames < 1:
+            raise argparse.ArgumentTypeError("van_segment_frames must be >= 1")
+        return frames
+
     parser = argparse.ArgumentParser(description="Offline Video Understanding Evaluation")
     parser.add_argument("--model_path", type=str, default="Qwen/Qwen2-VL-7B-Instruct",
                         help="Path to the Qwen2VL model")
@@ -1459,6 +1486,12 @@ def build_parser():
                         help="Ratio of query frames for tar method")
     parser.add_argument("--adaptive_pooling", action="store_true",
                         help="Use adaptive pooling for KV cache compression")
+    parser.add_argument("--van_granularity", choices=["token", "frame", "segment"], default="token",
+                        help="VaN selection unit (infinipot-v only); token preserves the original selection")
+    parser.add_argument("--van_segment_frames", type=positive_frames, default=1,
+                        help="Consecutive frames per VaN segment (>= 1, default 1)")
+    parser.add_argument("--van_agg", choices=["mean", "max", "sum"], default="mean",
+                        help="Aggregate token VaN within a frame or segment")
     parser.add_argument("--per_frame", action="store_true",
                         help="Select complete frames instead of individual tokens (for val_norm method)")
     parser.add_argument("--verbose", action="store_true",
@@ -1564,6 +1597,8 @@ def main():
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
     if args.max_samples < 0:
         parser.error("--max_samples must be >= 0")
+    if args.van_segment_frames < 1:
+        parser.error("--van_segment_frames must be >= 1")
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1605,6 +1640,9 @@ def main():
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
+        van_granularity=args.van_granularity,
+        van_segment_frames=args.van_segment_frames,
+        van_agg=args.van_agg,
     )
 
     # Load dataset
