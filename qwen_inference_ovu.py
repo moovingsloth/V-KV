@@ -25,6 +25,7 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
+from keep_match import KeepReference, check_budget
 
 
 def git_repo_state(path=None):
@@ -301,7 +302,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False):
+                 compress_timer=True, equal_bytes=False, match_keep_from=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -373,6 +374,14 @@ class OfflineVideoEval:
         if equal_bytes and kv_bits == 16:
             raise ValueError("equal_bytes fills the INT KV path's byte budget; use it with kv_bits 4 or 2")
         self.equal_bytes = equal_bytes
+        if match_keep_from and (kv_bits != 4 or kv_quantizer != "kivi" or not adaptive_pooling
+                                or compression_method != "infinipot-v" or uniform_select or equal_bytes
+                                or not tar or not van or block_size <= 0 or compress_frame_num <= 0):
+            raise ValueError("match_keep_from requires block INT4 KIVI infinipot-v with TaR+VaN, adaptive_pooling "
+                             "and no equal_bytes/uniform_select")
+        self.match_keep_from = os.fspath(match_keep_from) if match_keep_from else None
+        self.keep_reference = KeepReference(match_keep_from) if match_keep_from else None
+        self.keep_match_target = None
         if kv_bits < 16 and kv_budget:
             raise NotImplementedError("kv_budget sets block_size per video; it is not supported with kv_bits < 16")
         if kv_bits == 16 and (compression_method in CORE_METHODS or dump_positions):
@@ -915,6 +924,16 @@ class OfflineVideoEval:
             raise ValueError(f"recent_fp16_frames ({R}) must be in [0, compress_frame_num={self.compress_frame_num})")
 
         cache = self._new_quant_cache(system_size)
+        match = self.keep_match_target
+        if self.keep_reference is not None and match is None:
+            raise ValueError("keep-match requires a question_id lookup before prefill")
+        if match is not None:
+            if (match.total_frames, match.token_per_frame, match.system_tokens, match.block_size,
+                match.compress_frame_num) != (total_frames, T, system_size, self.block_size, self.compress_frame_num):
+                raise ValueError(f"keep-match reference input/budget settings differ for {match.question_id}")
+            if len(match.per_layer) != len(cache.layers):
+                raise ValueError("keep-match reference layer count differs")
+            cache.keep_match_targets = match.per_layer
         vision_config = getattr(self.model.config, "vision_config", None)
         merge = getattr(vision_config, "spatial_merge_size", 2)
         rows, cols = (inputs["video_grid_thw"][0, 1:] // merge).tolist()
@@ -936,6 +955,10 @@ class OfflineVideoEval:
         budget_pre = (system_size + self.block_size * T) * token_bytes
         budget_post = (system_size + self.compress_frame_num * T) * token_bytes
 
+        final_match_frame = match.final_compression_frame(R_fp16, cache.group_size) if match else None
+        if match is not None and match.kv_budget_before_compress != budget_pre:
+            raise ValueError("keep-match model byte geometry/budget differs from reference")
+
         system_embeds = self.model.model.get_input_embeddings()(input_ids[:, :system_size])
         pixel_values_videos = inputs["pixel_values_videos"]
         video_grid_thw = inputs["video_grid_thw"]
@@ -950,8 +973,12 @@ class OfflineVideoEval:
                 fit = (budget_pre - used) // frame_bytes
                 entry = {"frame_start": cur_frame, "bytes_before": used, "compressed": False}
 
-                if fit < min(remaining, step):
+                final_match = final_match_frame is not None and cur_frame == final_match_frame
+                if final_match or fit < min(remaining, step):
                     target = max(budget_post, budget_pre - remaining * frame_bytes)
+                    if final_match:
+                        # Reserve exactly the reference FP16 tail. Any unused bytes stay unused.
+                        target = budget_pre - remaining * frame_bytes
                     target_frames = (target / token_bytes - system_size) / T
                     compress_start = time.time()
                     recent = R
@@ -966,6 +993,7 @@ class OfflineVideoEval:
                         recent_frames=recent,
                         method="uniform" if self.uniform_select else self.compression_method,
                         tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
+                        **({"keep_match_exact": final_match} if match else {}),
                     )
                     used = cache.nbytes()
                     if entry["compressed"] and used > target:
@@ -975,6 +1003,8 @@ class OfflineVideoEval:
                                  compress_time=time.time() - compress_start)
 
                 frames_in_block = min(remaining, fit)
+                if final_match_frame is not None and cur_frame < final_match_frame:
+                    frames_in_block = min(frames_in_block, final_match_frame - cur_frame)
                 if frames_in_block < 1:
                     raise RuntimeError(
                         f"KV budget cannot take a single frame: {used} B in cache after compression, "
@@ -1009,6 +1039,25 @@ class OfflineVideoEval:
                     raise RuntimeError(f"KV cache {entry['bytes_after_insert']} B exceeds the budget {budget_pre} B")
                 self.last_block_log.append(entry)
                 cur_frame = frame_end
+
+            if final_match_frame == total_frames:
+                # No tail block: still enforce exact counts before generation.
+                compress_start = time.time()
+                used_before = cache.nbytes()
+                compressed = self._timed_compress(
+                    cache.compress, target_bytes=budget_pre, token_per_frame=T, recent_frames=R,
+                    method=self.compression_method,
+                    tar_share=tar_share_of_past(self.tar_ratio, self.block_size, R_fp16), keep_match_exact=True)
+                used = cache.nbytes()
+                check_budget(used, budget_pre)
+                self.last_block_log.append(dict(frame_start=total_frames, frame_end=total_frames,
+                                                bytes_before=used_before, compressed=compressed,
+                                                target_bytes=budget_pre, bytes_after_compress=used,
+                                                bytes_after_insert=used, budget_pre=budget_pre, budget_post=budget_post,
+                                                compress_time=time.time() - compress_start, **cache.stats()))
+            if match is not None:
+                check_budget(cache.nbytes(), budget_pre)
+                match.metadata(cache.stats(), budget_pre)  # fail before generation/writing any prediction
 
         return cache, position_ids_full
 
@@ -1126,6 +1175,10 @@ class OfflineVideoEval:
                 inputs, input_ids, system_size, token_per_frame, total_frames
             )
             kv_stats = past_key_values.stats()
+            if self.keep_match_target is not None:
+                budget = (system_size + self.block_size * token_per_frame) * past_key_values.fp16_token_bytes
+                kv_stats.update(self.keep_match_target.metadata(kv_stats, budget),
+                                keep_match_compacted_layers=past_key_values.keep_match_compactions)
             if self.dump_positions:
                 self.last_positions = dict(past_key_values.positions(), total_frames=total_frames,
                                            token_per_frame=token_per_frame)
@@ -1296,6 +1349,7 @@ class OfflineVideoEval:
                if self.kv_bits < 16 else {}),
             # Only when on, so that the configs without it stay as before
             **({"equal_bytes": True} if self.equal_bytes else {}),
+            **({"match_keep_from": self.match_keep_from} if self.match_keep_from else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -1331,6 +1385,15 @@ class OfflineVideoEval:
                 results = [json.loads(line) for line in f if line.strip()]
             print(f"Resuming: {len(results)} samples already done in {partial_path}")
         done, legacy = finished_keys(results)
+        if self.keep_reference is not None:
+            # Validate selected ids up front, including resumed rows; never reuse an unmatched partial.
+            for item in dataset:
+                self.keep_reference.for_question(item.get("question_id"))
+            for row in results:
+                target = self.keep_reference.for_question(row.get("question_id"))
+                expected = target.metadata(row, row["kv_budget_before_compress"])
+                if any(row.get(k) != v for k, v in expected.items()):
+                    raise ValueError("keep-match cannot resume partial rows without matching metadata")
         last_question, last_response = None, None
 
         print(f"Starting evaluation on {dataset_name} with {len(dataset)} samples...")
@@ -1338,6 +1401,8 @@ class OfflineVideoEval:
         for idx, data_item in enumerate(tqdm(dataset, desc=f"Evaluating {dataset_name}", dynamic_ncols=True)):
             if is_finished(data_item, done, legacy):
                 continue
+            if self.keep_reference is not None:
+                self.keep_match_target = self.keep_reference.for_question(data_item.get("question_id"))
             is_first_sample = (idx == 0)
             question_text = format_question(data_item, dataset_name)
             if torch.cuda.is_available():
@@ -1425,6 +1490,8 @@ class OfflineVideoEval:
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Offline Video Understanding Evaluation")
+    parser.add_argument("--match_keep_from", type=str, default=None,
+                        help="Reference partial.jsonl: match final per-layer KIVI counts (requires INT4 + pooling)")
     parser.add_argument("--model_path", type=str, default="Qwen/Qwen2-VL-7B-Instruct",
                         help="Path to the Qwen2VL model")
     parser.add_argument("--dataset", type=str, required=True,
@@ -1605,6 +1672,7 @@ def main():
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
+        match_keep_from=args.match_keep_from,
     )
 
     # Load dataset

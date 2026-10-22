@@ -60,6 +60,7 @@ from typing import Optional
 
 import torch
 
+from keep_match import cap_keep, check_budget, compact_ranked_selection
 from kvcache_utils import layer_pooling, pool_scores_at_positions
 
 try:
@@ -638,7 +639,34 @@ class QuantKVLayer:
             return self._select(keep, m, tar_share, old_k, old_v, all_pos, recent_k, R, T, n_context=carry + R * T)
 
         core = None
-        if n_cand * token_bytes + all_groups.numel() * group_bytes <= budget:
+        match_target = None if cache.keep_match_targets is None else cache.keep_match_targets[self.layer_idx]
+        if match_target is not None:
+            # The normal KIVI re-fit must never grow past the reference count, including the all-fit shortcut.
+            keep = cap_keep(min(n_cand, max(0, budget // token_bytes)), match_target)
+            if cache.keep_match_exact and keep != match_target:
+                raise ValueError(f"keep-match layer {self.layer_idx}: need {match_target}, only {keep} fit/candidates")
+            for attempt in range(KIVI_FIT_ATTEMPTS):
+                sel = select(keep)
+                fit = self._kivi_fit(rows.gather(2, sel), all_groups.numel(), token_bytes, group_bytes, budget)
+                if fit == keep:
+                    break
+                if cache.keep_match_exact:
+                    # Re-rank all candidates with TaR's allocation fixed at the requested count, then restrict
+                    # live groups if the pooled prefix is too scattered to fit. Codes/FP16 split stay unchanged.
+                    score = self._infinipot_score(keep, tar_share, old_k, old_v, all_pos, recent_k, R, T,
+                                                n_context=carry + R * T)
+                    ranking = score.argsort(dim=2, descending=True, stable=True)
+                    ranked_groups = rows.gather(2, ranking)[0].cpu().tolist()
+                    picks, compacted = compact_ranked_selection(ranked_groups, keep, token_bytes, group_bytes, budget)
+                    picks = torch.tensor(picks, device=device, dtype=torch.long).unsqueeze(0)
+                    sel = ranking.gather(2, picks)
+                    cache.keep_match_compactions += int(compacted)
+                    break
+                keep = fit
+                if attempt == KIVI_FIT_ATTEMPTS - 1:
+                    sel = sel[:, :, :fit]
+            sel = sel.gather(2, all_pos.gather(2, sel).argsort(dim=2))
+        elif n_cand * token_bytes + all_groups.numel() * group_bytes <= budget:
             sel = torch.arange(n_cand, device=device).view(1, 1, -1).expand(1, H, -1)
         else:
             # Fit the token count to the bytes of the tokens and of the key groups they keep live: select, cut the
@@ -681,6 +709,8 @@ class QuantKVLayer:
         self.fp_v = torch.cat([self.fp_v[:, :, :sys_len], self.fp_v[:, :, sys_len + n_new:]], dim=2)
         self.fp_carry = carry
         del old_k, old_v, recent_k, new, prev, merged
+        if match_target is not None:
+            check_budget(self.nbytes(), target_bytes)
         return True
 
     @staticmethod
@@ -877,7 +907,7 @@ class QuantizedKVCache:
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
                  oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
                  kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True,
-                 kivi_group_size: int = KIVI_GROUP):
+                 kivi_group_size: int = KIVI_GROUP, keep_match_targets=None):
         """
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
@@ -936,6 +966,14 @@ class QuantizedKVCache:
         self.track_core = track_core  # record QuantKVLayer.core_mask (for positions())
         self.adaptive_pooling = adaptive_pooling
         self.tar, self.van = tar, van
+        if keep_match_targets is not None:
+            if quantizer != "kivi" or len(keep_match_targets) != num_layers:
+                raise ValueError("keep-match needs KIVI and one target per layer")
+            if any(type(t) is not int or t < 0 for t in keep_match_targets):
+                raise ValueError("keep-match targets must be nonnegative integers")
+        self.keep_match_targets = keep_match_targets
+        self.keep_match_exact = False
+        self.keep_match_compactions = 0
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
@@ -969,7 +1007,10 @@ class QuantizedKVCache:
         return sum(layer.nbytes() for layer in self.layers)
 
     def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str = "infinipot-v",
-                 tar_share: float = 0.25) -> bool:
+                 tar_share: float = 0.25, keep_match_exact: bool = False) -> bool:
+        self.keep_match_exact = keep_match_exact
+        if self.keep_match_targets is not None and method != "infinipot-v":
+            raise ValueError("keep-match supports infinipot-v selection only")
         per_layer = target_bytes // len(self.layers)
         if self.quantizer == "kivi":
             # Every layer's FP16 part must fit before any layer compresses: an infeasible target raises ValueError
