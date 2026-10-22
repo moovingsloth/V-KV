@@ -16,16 +16,18 @@ def cap_keep(proposed, target):
 
 
 def compact_ranked_selection(ranked_groups, target, token_bytes, group_bytes, budget):
-    """Return per-head rank indices, exactly target tokens, within the shared live-group budget.
+    """Return up to target rank indices per head within the shared live-group budget.
 
     Preserve the ranking's prefix if it fits. Otherwise prefer dense shared groups (minimum occupancy
     across heads), breaking ties by summed reciprocal rank, then group id. Within those groups retain
-    the original pooled ranking. This is a deterministic feasibility heuristic, not an optimal knapsack:
-    if it cannot supply every head, fail rather than overrun bytes or silently keep fewer tokens.
+    the original pooled ranking. On shortfall, keep the largest common count that fits a prefix of
+    that same group order. This is a deterministic feasibility heuristic, not an optimal knapsack.
     """
-    if target < 0 or not ranked_groups or any(len(head) < target for head in ranked_groups):
-        raise ValueError(f"keep-match needs {target} candidates per head")
-    check_budget(target * token_bytes, budget)
+    _count(target)
+    if not ranked_groups or token_bytes <= 0 or group_bytes <= 0:
+        raise ValueError("keep-match needs heads and positive token/group bytes")
+    check_budget(0, budget)
+    target = min(target, min(len(head) for head in ranked_groups), budget // token_bytes)
     prefix_groups = {g for head in ranked_groups for g in head[:target]}
     if target * token_bytes + len(prefix_groups) * group_bytes <= budget:
         return [list(range(target)) for head in ranked_groups], False
@@ -39,7 +41,32 @@ def compact_ranked_selection(ranked_groups, target, token_bytes, group_bytes, bu
     allowed = set(groups[:limit])
     selected = [[i for i, g in enumerate(head) if g in allowed][:target] for head in ranked_groups]
     if any(len(head) != target for head in selected):
-        raise ValueError(f"keep-match cannot fit {target} tokens/head in {budget} B with {limit} key groups")
+        # Freeing group bytes can make more tokens fit. Scan the fixed dense-group order once,
+        # rather than repeatedly re-ranking candidates at smaller targets.
+        available = [0] * len(counts)
+        keep, best_limit = 0, 0
+        for size, group in enumerate(groups, 1):
+            remaining = budget - size * group_bytes
+            if remaining < 0:
+                break
+            for h, count in enumerate(counts):
+                available[h] += count[group]
+            fit = min(target, min(available), remaining // token_bytes)
+            if fit > keep:
+                keep, best_limit = fit, size
+        allowed = set(groups[:best_limit])
+        selected = [[i for i, g in enumerate(head) if g in allowed][:keep] for head in ranked_groups]
+        # Never underfill below what the original ranked prefix already supplied.
+        live, prefix_fit = set(), 0
+        for rank in range(target):
+            live.update(head[rank] for head in ranked_groups)
+            if (rank + 1) * token_bytes + len(live) * group_bytes > budget:
+                break
+            prefix_fit = rank + 1
+        if prefix_fit >= keep:
+            keep = prefix_fit
+            selected = [list(range(keep)) for head in ranked_groups]
+        target = keep
     live = {ranked_groups[h][i] for h, head in enumerate(selected) for i in head}
     check_budget(target * token_bytes + len(live) * group_bytes, budget)
     return selected, True
@@ -95,21 +122,28 @@ class KeepTarget:
         return frame
 
     def metadata(self, stats, budget):
+        """Validate budget, per-layer caps and the unchanged FP16 tail; report any shortfall."""
         if budget != self.kv_budget_before_compress:
             raise ValueError(f"keep-match byte budget differs from reference for {self.question_id}")
         check_budget(stats["kv_bytes"], budget)
         actual = stats["quant_tokens_per_head_per_layer"]
-        ok = (list(self.per_layer) == actual and stats["quant_tokens_per_head"] == self.per_layer[0]
+        ok = (isinstance(actual, list) and len(actual) == len(self.per_layer)
+              and all(type(got) is int and 0 <= got <= need for got, need in zip(actual, self.per_layer))
+              and stats["quant_tokens_per_head"] == actual[0]
               and stats["fp16_tokens"] == self.fp16_tokens
-              and stats["retained_tokens_per_head"] == self.per_layer[0] + self.fp16_tokens)
+              and stats["retained_tokens_per_head"] == actual[0] + self.fp16_tokens)
         if not ok:
             raise ValueError(f"keep-match final token mismatch for {self.question_id}: {actual} vs {self.per_layer}; "
                              f"FP16 {stats['fp16_tokens']} vs {self.fp16_tokens}")
+        shortfall = [{"layer": layer, "need": need, "got": got}
+                     for layer, (need, got) in enumerate(zip(self.per_layer, actual)) if got < need]
         return {"keep_match_target_tokens_per_head": self.per_layer[0],
                 "keep_match_actual_tokens_per_head": stats["quant_tokens_per_head"],
                 "keep_match_target_tokens_per_head_per_layer": list(self.per_layer),
                 "keep_match_actual_tokens_per_head_per_layer": actual,
-                "keep_match_target_fp16_tokens": self.fp16_tokens, "keep_match_ok": True}
+                "keep_match_target_fp16_tokens": self.fp16_tokens, "keep_match_ok": True,
+                "keep_match_shortfall": shortfall, "keep_match_exact": not shortfall,
+                "keep_match_short_tokens": sum(s["need"] - s["got"] for s in shortfall)}
 
 
 class KeepReference:

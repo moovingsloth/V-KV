@@ -1,8 +1,9 @@
-# Equal final keep counts for INT4 KIVI pooling
+# Best-effort final keep matching for INT4 KIVI pooling
 
-`--adaptive_pooling --match_keep_from <rep2/partial.jsonl>` fixes the **final quantized
-tokens per KV head in every layer**, plus the reference FP16 tail. Consequently final
-retained tokens/head also match. It supports block INT4 KIVI, infinipot-v TaR+VaN,
+`--adaptive_pooling --match_keep_from <rep2/partial.jsonl>` caps the **final quantized
+tokens per KV head in every layer** at the reference count and preserves the reference
+FP16 tail. Final counts match when candidates and bytes permit; otherwise the question
+continues with a recorded shortfall. It supports block INT4 KIVI, infinipot-v TaR+VaN,
 with pooling enabled, and rejects equal_bytes/uniform selection. Efficiency and
 decode measurements remain enabled as before (including their existing timer option).
 
@@ -45,7 +46,7 @@ experiment_config and aggregates; efficiency.json stores aggregates.
 
 1. Read reference rows once, keyed by question_id; missing/duplicate/null ids,
    malformed counts and bad reference budgets are errors. Resolve every selected
-   question before prefill; resumed rows must already have matching counts and
+   question before prefill; resumed rows must already have valid capped counts and
    metadata. No positional or video-only fallback.
 2. Cap each layer's keep at its reference final count, including the all-fit path.
    Intermediate compressions may keep fewer when their smaller byte budget requires
@@ -55,27 +56,36 @@ experiment_config and aggregates; efficiency.json stores aggregates.
    It must be a KIVI group boundary. Split the incoming block at the corresponding
    compression frame (accounting for recent frames and carry), even if unused bytes
    would allow more frames. Reserve bytes for the exact remaining FP16 tail and
-   require the reference count in every layer at this final compression. Handle a
+   try to fill the reference count in every layer at this final compression. Handle a
    compression at the very end too and include it in compression time/count logs.
    The boundary was recoverable for all 540 supplied rep2 rows.
 4. **More pooled tokens:** select at the capped count; leave surplus bytes unused.
    **Fewer pooled tokens:** at the final compression, rank all available candidates
-   with the pooled scores and TaR allocation evaluated at the target count. If its
-   target-length prefix exceeds the group budget, prefer dense shared groups
+   with the pooled scores and TaR allocation evaluated at the capped count (limited
+   by available candidates and token bytes). If its capped-length prefix exceeds
+   the group budget, prefer dense shared groups
    (descending minimum occupancy across heads, then descending summed reciprocal
    rank, then group id), and retain the best target tokens/head within those groups.
    This exchanges scattered high-ranked tokens for denser groups, never fabricates
    tokens, re-quantizes codes, changes bit width, or enlarges the byte budget.
 5. The fallback is a deterministic feasibility heuristic, **not an optimal knapsack**.
-   If available candidates or its selected groups cannot supply the exact count,
-   raise before generation/writing the question, rather than underfill or overflow.
-   A different feasible group subset might exist even when the heuristic fails.
+   If candidates or fit are insufficient, keep as many as fit, never more than the
+   target. If the selected groups cannot supply the capped count, scan prefixes of
+   the same dense-group order for the largest common count across heads that fits.
+   Keep the original ranked prefix instead if it fits at least as many tokens.
+   Within selected groups preserve the pooled ranking. A different feasible group
+   subset might supply more tokens; no optimum is claimed. For example, layer 14
+   of Slurm 116150 needed 5164 tokens but had only 5149 fit/candidates; that shortfall
+   now continues and is recorded instead of raising. Actual budget overflow, including
+   an FP16 tail that cannot fit, still raises before generation.
 
 The final fallback's group limit is
-`floor((available_bytes - target * per_head_token_bytes * heads) / group_bytes)`.
+`floor((available_bytes - capped_target * per_head_token_bytes * heads) / group_bytes)`;
+the shortfall scan may use a smaller count to free bytes for additional groups.
 Real tensor bytes are checked after each matched layer compression. Existing checks
 still enforce every post-compression target and prefill insertion budget. Before
-generation, validate exact layer counts, FP16/retained counts and actual `nbytes()`
+generation, validate `0 <= actual <= target` in every layer, exact FP16 counts,
+retained counts (`actual layer 0 + FP16`) and actual `nbytes()`
 against the original reference prefill budget. These are **pre-generation KV bytes**;
 question/answer tokens appended during decoding have always been outside this metric.
 
@@ -85,7 +95,20 @@ Only matched runs add experiment_config.match_keep_from and question fields:
 keep_match_target_tokens_per_head, keep_match_actual_tokens_per_head,
 keep_match_target_tokens_per_head_per_layer,
 keep_match_actual_tokens_per_head_per_layer, keep_match_target_fp16_tokens,
-keep_match_ok, keep_match_compacted_layers (number of final layer fallbacks).
+keep_match_ok, keep_match_compacted_layers, keep_match_shortfall, keep_match_exact,
+keep_match_short_tokens.
+
+`keep_match_ok` means the question is within its byte budget with no layer above
+target (and FP16/retained counts pass validation); it does **not** imply exact matching.
+`keep_match_shortfall` lists `{layer, need, got}` for each layer with `got < need`,
+in layer order; it is `[]` when exact. `keep_match_exact` is true exactly when that
+list is empty, and `keep_match_short_tokens` sums `need - got` across layers.
+Counts and shortfall tokens are per KV head, summed over layers without multiplying
+by the head count. `keep_match_compacted_layers` is now a list of unique zero-based
+layer indices where the final group fallback ran, sorted when written (previously
+this field was only a fallback count). Its length gives the number of such layers.
+Old matched rows without these fields need regeneration before resuming or checking.
+
 With the option off, the original selection branch, prediction/record schema and
 efficiency code remain unchanged. CPU regression tests compare actual 50092c4
 methods, cache tensors, attention, and tiny-model predictions/serialized stats/config
@@ -101,9 +124,16 @@ bash scripts/smoke_keep_match.sh
 
 This uses smoke_decode_tps.sh's model/data/3K/g64 settings, one GPU, max_samples 20,
 pooling ON, rep2 counts and a new output directory. It ends with
-scripts/check_keep_match.py, which exits 1 on mismatches, missing ids/metadata,
-duplicate ids, invalid/enlarged budgets, or fewer than N unique expected questions.
-It checks every new row and requires the first N reference ids (order independent).
+scripts/check_keep_match.py, which prints separate counts of exactly matched and
+short questions, and the total shortfall token ratio:
+`sum(need - got) / sum(need)` over every layer and validated new question, including
+exact questions in the denominator (`0/0` reports zero). Short questions pass.
+It exits 1 on any layer above target, inconsistent/missing shortfall metadata,
+missing/invalid `keep_match_compacted_layers` (must be unique integer indices in the
+recorded layer range), FP16/retained mismatches, missing ids/metadata, duplicate ids,
+invalid/enlarged budgets or budget overflow (including prefill peaks), or fewer than
+N unique expected questions. It checks every new row and requires the first N reference
+ids (order independent). Summary statistics exclude invalid rows; errors still fail.
 
 Main dev540, 4 shards (documentation only; neither smoke nor submit was executed here):
 
@@ -123,8 +153,9 @@ Seraph full CPU suite:
 source env.sh && CUDA_VISIBLE_DEVICES= uv run --no-project --python /data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python --with pytest python -m pytest tests -q -p no:cacheprovider --continue-on-collection-errors
 ```
 
-Helper validation (CPU only): 16 new tests pass, one tiny-model test skips because
-the helper's cached Transformers is 5.2.0 rather than seraph's 4.57 API. Tests cover
+Previous helper validation before the best-effort fix (CPU only): 16 new tests passed,
+one tiny-model test skipped because the helper's cached Transformers was 5.2.0 rather
+than seraph's 4.57 API. Tests covered
 reference lookup/errors, caps including the all-fit shortcut, real KIVI compaction,
 infeasibility, budgets, exact prefill/tail/end-of-video matching, unchanged default
 cache/attention/synthetic predictions/serialized records against 50092c4, and checker
@@ -135,13 +166,33 @@ helper environment has exactly the same existing-test failure/error identities
 beyond the known seraph failures include Transformers 5 API changes and the existing
 smoke path test requiring a /data checkout. This does not replace the seraph suite.
 
-Ruff 0.16.6 passes for the new Python files. Both modified existing modules retain
-exactly their baseline diagnostics (quant_kv.py: 12; qwen_inference_ovu.py: 10),
-with no added diagnostics. py_compile, bash -n and git diff --check pass.
+That earlier validation used Ruff 0.16.6: the new Python files passed, and the modified
+existing modules retained their baseline diagnostics (quant_kv.py: 12;
+qwen_inference_ovu.py: 10). py_compile, bash -n and git diff --check passed.
 
-Unconfirmed until the real smoke/main run: feasibility for all actual model states,
+Best-effort fix validation in `/tmp/ipv-push` (CPU only):
+
+```bash
+python -m unittest discover -s tests -p test_keep_match.py -v
+python -S -m unittest discover -s tests -p test_keep_match.py -v
+python -m py_compile keep_match.py quant_kv.py qwen_inference_ovu.py scripts/check_keep_match.py tests/test_keep_match.py
+git diff --check
+```
+
+The first run passed 23 tests and skipped one tiny-model test because Transformers
+is unavailable. The `-S` run, without site packages, passed all 14 standard-library
+tests and skipped 10 dependency-based tests. Coverage includes candidate/fit shortfalls,
+the 5164/5149 case, real CPU KIVI compression, final prefill validation with a tail
+and at end of video, over-target and budget errors, shortfall metadata/ratios, checker
+exit codes, compacted layer validation, and the existing option-off regression tests.
+py_compile and git diff --check passed. Ruff is not installed in this environment.
+The full suite and actual model smoke/main runs still need seraph.
+
+Unconfirmed until the real smoke/main run: shortfall frequency for actual model states,
 accuracy, runtime overhead, and decode speed. Final matching does **not** reconstruct
 the reference's unknown intermediate keep history: block scheduling, earlier counts
-and hidden states may differ. The result controls final per-layer context size;
+and hidden states may differ. The result caps final per-layer context size;
 it is not a replay of every token-count decision in rep2. Compacted layers additionally
-use a group-constrained pooled ranking, so report the fallback count with accuracy.
+use a group-constrained pooled ranking, so report compacted layers, exact/short question
+counts and the token shortfall ratio with accuracy. A short run does not establish equal
+final context sizes.

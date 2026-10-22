@@ -1041,7 +1041,7 @@ class OfflineVideoEval:
                 cur_frame = frame_end
 
             if final_match_frame == total_frames:
-                # No tail block: still enforce exact counts before generation.
+                # No tail block: still enforce the reference caps and budget before generation.
                 compress_start = time.time()
                 used_before = cache.nbytes()
                 compressed = self._timed_compress(
@@ -1178,7 +1178,7 @@ class OfflineVideoEval:
             if self.keep_match_target is not None:
                 budget = (system_size + self.block_size * token_per_frame) * past_key_values.fp16_token_bytes
                 kv_stats.update(self.keep_match_target.metadata(kv_stats, budget),
-                                keep_match_compacted_layers=past_key_values.keep_match_compactions)
+                                keep_match_compacted_layers=sorted(past_key_values.keep_match_compacted_layers))
             if self.dump_positions:
                 self.last_positions = dict(past_key_values.positions(), total_frames=total_frames,
                                            token_per_frame=token_per_frame)

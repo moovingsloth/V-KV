@@ -643,8 +643,6 @@ class QuantKVLayer:
         if match_target is not None:
             # The normal KIVI re-fit must never grow past the reference count, including the all-fit shortcut.
             keep = cap_keep(min(n_cand, max(0, budget // token_bytes)), match_target)
-            if cache.keep_match_exact and keep != match_target:
-                raise ValueError(f"keep-match layer {self.layer_idx}: need {match_target}, only {keep} fit/candidates")
             for attempt in range(KIVI_FIT_ATTEMPTS):
                 sel = select(keep)
                 fit = self._kivi_fit(rows.gather(2, sel), all_groups.numel(), token_bytes, group_bytes, budget)
@@ -660,7 +658,8 @@ class QuantKVLayer:
                     picks, compacted = compact_ranked_selection(ranked_groups, keep, token_bytes, group_bytes, budget)
                     picks = torch.tensor(picks, device=device, dtype=torch.long).unsqueeze(0)
                     sel = ranking.gather(2, picks)
-                    cache.keep_match_compactions += int(compacted)
+                    if compacted:
+                        cache.keep_match_compacted_layers.add(self.layer_idx)
                     break
                 keep = fit
                 if attempt == KIVI_FIT_ATTEMPTS - 1:
@@ -973,7 +972,7 @@ class QuantizedKVCache:
                 raise ValueError("keep-match targets must be nonnegative integers")
         self.keep_match_targets = keep_match_targets
         self.keep_match_exact = False
-        self.keep_match_compactions = 0
+        self.keep_match_compacted_layers = set()
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     # FP16 bytes of one token over all layers and KV heads (K and V)

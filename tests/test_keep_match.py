@@ -4,6 +4,7 @@ import ast
 import copy
 import importlib.util
 import json
+import random
 import subprocess
 import sys
 import tempfile
@@ -67,7 +68,13 @@ class TestReference(unittest.TestCase):
         m = target.metadata(row(), 1000)
         self.assertTrue(m["keep_match_ok"])
         self.assertEqual(m["keep_match_target_tokens_per_head_per_layer"], [12, 10])
-        for bad in [row(kv_bytes=1001), row(quant_tokens_per_head_per_layer=[12, 9]), row(fp16_tokens=18)]:
+        self.assertEqual(m["keep_match_shortfall"], [])
+        self.assertIs(m["keep_match_exact"], True)
+        self.assertEqual(m["keep_match_short_tokens"], 0)
+        for bad in [row(kv_bytes=1001), row(quant_tokens_per_head_per_layer=[12, 11]), row(fp16_tokens=18),
+                    row(quant_tokens_per_head_per_layer=[13, 10]), row(quant_tokens_per_head_per_layer=[12]),
+                    row(quant_tokens_per_head_per_layer=[12, -1]), row(quant_tokens_per_head_per_layer=[12, True]),
+                    row(quant_tokens_per_head=11), row(retained_tokens_per_head=30)]:
             with self.assertRaises(ValueError):
                 target.metadata(bad, 1000)
         with self.assertRaises(ValueError):
@@ -76,6 +83,19 @@ class TestReference(unittest.TestCase):
         for value in [-1, 1001, None]:
             with self.assertRaises(ValueError):
                 check_budget(value, 1000)
+
+    def test_metadata_accepts_and_records_per_layer_shortfalls(self):
+        target = KeepTarget.from_row(row())
+        for actual in ([12, 9], [11, 7], [0, 0]):
+            stats = row(quant_tokens_per_head=actual[0], quant_tokens_per_head_per_layer=actual,
+                        retained_tokens_per_head=actual[0] + 19)
+            m = target.metadata(stats, 1000)
+            self.assertTrue(m["keep_match_ok"])
+            self.assertIs(m["keep_match_exact"], False)
+            self.assertEqual(m["keep_match_shortfall"],
+                             [dict(layer=i, need=need, got=got)
+                              for i, (need, got) in enumerate(zip([12, 10], actual)) if got < need])
+            self.assertEqual(m["keep_match_short_tokens"], 22 - sum(actual))
 
 
 class TestFit(unittest.TestCase):
@@ -98,11 +118,39 @@ class TestFit(unittest.TestCase):
         self.assertTrue(compacted)
         self.assertEqual(compact_ranked_selection(ranking, 2, 4, 8, 16), (picks, compacted))
 
-    def test_impossible_fails_instead_of_underfilling_or_overrunning(self):
-        for target, budget in [(3, 16), (5, 100), (2, 7)]:
-            with self.assertRaises(ValueError):
-                compact_ranked_selection([[0, 1, 2, 2], [1, 0, 2, 2]], target, 4, 8, budget)
+    def test_shortfall_fills_candidates_and_budget_without_raising(self):
+        ranking = [[0, 1, 2, 2], [1, 0, 2, 2]]
+        self.assertEqual(compact_ranked_selection(ranking, 3, 4, 8, 16), ([[2, 3], [2, 3]], True))
+        self.assertEqual(compact_ranked_selection(ranking, 5, 4, 8, 100),
+                         ([list(range(4)), list(range(4))], False))
+        self.assertEqual(compact_ranked_selection(ranking, 2, 4, 8, 7), ([[], []], True))
+        self.assertEqual(compact_ranked_selection([[0, 0], [0]], 5, 4, 8, 100), ([[0], [0]], False))
+        self.assertEqual(compact_ranked_selection([[], []], 5, 4, 8, 100), ([[], []], False))
         self.assertEqual(compact_ranked_selection([[0], [1]], 0, 4, 8, 0), ([[], []], False))
+        for target, budget in [(-1, 16), (2, -1)]:
+            with self.assertRaises(ValueError):
+                compact_ranked_selection(ranking, target, 4, 8, budget)
+
+    def test_main_run_candidate_shortfall(self):
+        ranking = [list(range(5149))] * 2
+        picks, _ = compact_ranked_selection(ranking, 5164, 4, 8, 10**8)
+        self.assertEqual(picks, [list(range(5149))] * 2)
+
+    def test_fill_preserves_ranking_caps_and_budget_across_shortfalls(self):
+        rng = random.Random(116150)
+        for _ in range(200):
+            ranking = [[rng.randrange(5) for _ in range(rng.randrange(1, 15))] for _ in range(3)]
+            target, budget = rng.randrange(20), rng.randrange(150)
+            picks, _ = compact_ranked_selection(ranking, target, 4, 8, budget)
+            got = len(picks[0])
+            self.assertTrue(all(len(head) == got and head == sorted(set(head)) for head in picks))
+            self.assertLessEqual(got, min(target, min(map(len, ranking))))
+            live = {ranking[h][i] for h, head in enumerate(picks) for i in head}
+            self.assertLessEqual(got * 4 + len(live) * 8, budget)
+            for keep in range(min(target, min(map(len, ranking))) + 1):
+                live = {g for head in ranking for g in head[:keep]}
+                if keep * 4 + len(live) * 8 <= budget:
+                    self.assertGreaterEqual(got, keep)
 
 
 class TestChecker(unittest.TestCase):
@@ -111,7 +159,7 @@ class TestChecker(unittest.TestCase):
             ref, new = Path(tmp) / "ref.jsonl", Path(tmp) / "new.jsonl"
             refs = [row("a"), row("b")]
             ref.write_text("".join(json.dumps(r) + "\n" for r in refs))
-            good = [dict(r, **KeepTarget.from_row(r).metadata(r, 1000)) for r in refs]
+            good = [dict(r, **KeepTarget.from_row(r).metadata(r, 1000), keep_match_compacted_layers=[]) for r in refs]
 
             def verify(rows, n=2):
                 new.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -120,9 +168,14 @@ class TestChecker(unittest.TestCase):
             self.assertEqual(verify(good), [])
             command = [sys.executable, str(ROOT / "scripts/check_keep_match.py"), "--new", str(new),
                        "--ref", str(ref), "--n", "2"]
-            self.assertEqual(subprocess.run(command, capture_output=True, check=False).returncode, 0)
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("exactly matched questions: 2", result.stdout)
+            self.assertIn("short questions: 0", result.stdout)
+            self.assertIn("total shortfall token ratio: 0/44 = 0.00000000", result.stdout)
             for rows in [good[:1], good + [good[0]], [dict(good[0], question_id="other"), good[1]],
                          [dict(good[0], kv_bytes=1001), good[1]], [dict(good[0], keep_match_ok=False), good[1]],
+                         [dict(good[0], quant_tokens_per_head_per_layer=[12, 11]), good[1]],
                          [dict(good[0], quant_tokens_per_head_per_layer=[12, 9]), good[1]],
                          [dict(good[0], kv_budget_before_compress=2000), good[1]]]:
                 self.assertTrue(verify(rows))
@@ -131,6 +184,61 @@ class TestChecker(unittest.TestCase):
             del bad[0]["keep_match_ok"]
             self.assertTrue(verify(bad))
             self.assertEqual(subprocess.run(command, capture_output=True, check=False).returncode, 1)
+
+    def test_shortfalls_pass_with_aggregate_ratio_and_compacted_layer_validation(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as tmp:
+            ref, new = Path(tmp) / "ref.jsonl", Path(tmp) / "new.jsonl"
+            refs = [row("a"), row("b"), row("c")]
+            ref.write_text("".join(json.dumps(r) + "\n" for r in refs))
+            good = []
+            for r, actual in zip(refs, ([12, 10], [11, 7], [12, 9])):
+                stats = dict(r, quant_tokens_per_head=actual[0], quant_tokens_per_head_per_layer=actual,
+                             retained_tokens_per_head=actual[0] + 19)
+                good.append(dict(stats, **KeepTarget.from_row(r).metadata(stats, 1000),
+                                 keep_match_compacted_layers=[0, 1]))
+            command = [sys.executable, str(ROOT / "scripts/check_keep_match.py"), "--new", str(new),
+                       "--ref", str(ref), "--n", "3"]
+
+            def run(rows):
+                new.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                return subprocess.run(command, capture_output=True, text=True, check=False)
+
+            result = run(good)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("exactly matched questions: 1", result.stdout)
+            self.assertIn("short questions: 2", result.stdout)
+            self.assertIn("total shortfall token ratio: 5/66 = 0.07575758", result.stdout)
+            for changes in [dict(keep_match_shortfall=[]), dict(keep_match_exact=True),
+                            dict(keep_match_short_tokens=3), dict(keep_match_short_tokens=4.0),
+                            dict(keep_match_shortfall=[dict(layer=0, need=12, got=10)]),
+                            dict(max_kv_bytes_before_compress=1001),
+                            dict(quant_tokens_per_head_per_layer=[11, 11])]:
+                with self.subTest(changes=changes):
+                    result = run([good[0], dict(good[1], **changes), good[2]])
+                    self.assertEqual(result.returncode, 1, result.stdout)
+            for invalid in (None, 0, 2, True, "0", {}, [True], [0.0], [-1], [2], [0, 0], [[]]):
+                with self.subTest(compacted=invalid):
+                    result = run([dict(good[0], keep_match_compacted_layers=invalid), *good[1:]])
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("keep_match_compacted_layers", result.stderr)
+            for field in ("keep_match_compacted_layers", "keep_match_shortfall", "keep_match_exact",
+                          "keep_match_short_tokens"):
+                bad = copy.deepcopy(good)
+                del bad[0][field]
+                self.assertEqual(run(bad).returncode, 1, field)
+
+    def test_zero_target_ratio_is_defined(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / ".tmp") as tmp:
+            ref, new = Path(tmp) / "ref.jsonl", Path(tmp) / "new.jsonl"
+            r = row(quant_tokens_per_head=0, quant_tokens_per_head_per_layer=[0, 0], retained_tokens_per_head=19)
+            ref.write_text(json.dumps(r) + "\n")
+            new.write_text(json.dumps(dict(r, **KeepTarget.from_row(r).metadata(r, 1000),
+                                           keep_match_compacted_layers=[])) + "\n")
+            command = [sys.executable, str(ROOT / "scripts/check_keep_match.py"), "--new", str(new),
+                       "--ref", str(ref), "--n", "1"]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("total shortfall token ratio: 0/0 = 0.00000000", result.stdout)
 
 
 def baseline_method(path, cls, name, namespace):
@@ -175,8 +283,22 @@ class TestCache(unittest.TestCase):
         self.assertLessEqual(c.nbytes(), 10**8)
         c = self.cache([1000, 1000])
         self.feed(c, 1, 3 + 24 * 8)
-        with self.assertRaisesRegex(ValueError, "need 1000"):
-            c.compress(10**8, 8, 2, keep_match_exact=True)
+        c.compress(10**8, 8, 2, keep_match_exact=True)
+        self.assertEqual(c.stats()["quant_tokens_per_head_per_layer"], [176, 176])
+        self.assertLessEqual(c.nbytes(), 10**8)
+
+    def test_final_fit_shortfall_and_fp16_overflow(self):
+        c = self.cache([1000, 1000])
+        self.feed(c, 1, 3 + 24 * 8)
+        fp_bytes = (3 + 16) * c.fp16_token_bytes
+        budget = fp_bytes + 2 * (2 * c.quant_token_bytes + c.kivi_group_bytes)
+        c.compress(budget, 8, 2, keep_match_exact=True)
+        self.assertEqual(c.stats()["quant_tokens_per_head_per_layer"], [1, 1])
+        self.assertLessEqual(c.nbytes(), budget)
+        c = self.cache([1000, 1000])
+        self.feed(c, 1, 3 + 24 * 8)
+        with self.assertRaisesRegex(ValueError, "FP16"):
+            c.compress(fp_bytes - 1, 8, 2, keep_match_exact=True)
 
     def test_exact_compaction_in_real_kivi_compressor(self):
         import torch
@@ -197,7 +319,7 @@ class TestCache(unittest.TestCase):
         with mock.patch.object(q.QuantKVLayer, "_infinipot_score", scattered_score):
             c.compress(2 * per_layer, 8, 2, keep_match_exact=True)
         self.assertEqual(c.stats()["quant_tokens_per_head_per_layer"], [20, 20])
-        self.assertEqual(c.keep_match_compactions, 2)
+        self.assertEqual(c.keep_match_compacted_layers, {0, 1})
         self.assertLessEqual(c.nbytes(), 2 * per_layer)
 
     def test_off_cache_tensors_stats_and_attention_equal_50092c4(self):
@@ -320,6 +442,28 @@ class TestPrefill(unittest.TestCase):
         self.assertTrue(target.metadata(actual, actual["kv_budget_before_compress"])["keep_match_ok"])
         self.assertEqual(log[-1]["frame_start"], 76)
         self.assertTrue(log[-1]["compressed"])
+
+    def test_prefill_shortfall_before_generation_with_tail_and_terminal_compression(self):
+        for terminal in (False, True):
+            with self.subTest(terminal=terminal):
+                frames = 76 if terminal else 75
+                cache, ref, _ = self.prefill(False, frames=frames)
+                if terminal:
+                    cache.compress(ref["kv_budget_before_compress"], 6, 2)
+                    ref.update(cache.stats())
+                ref.update(question_id="short", quant_tokens_per_head=10000,
+                           quant_tokens_per_head_per_layer=[10000, 10000],
+                           retained_tokens_per_head=10000 + ref["fp16_tokens"])
+                target = KeepTarget.from_row(ref)
+                cache, actual, _ = self.prefill(True, target, frames=frames)
+                metadata = target.metadata(actual, actual["kv_budget_before_compress"])
+                self.assertTrue(metadata["keep_match_ok"])
+                self.assertFalse(metadata["keep_match_exact"])
+                self.assertEqual(len(metadata["keep_match_shortfall"]), 2)
+                self.assertEqual(metadata["keep_match_short_tokens"],
+                                 20000 - sum(actual["quant_tokens_per_head_per_layer"]))
+                self.assertEqual(actual["fp16_tokens"], target.fp16_tokens)
+                self.assertLessEqual(cache.nbytes(), actual["kv_budget_before_compress"])
 
     def test_reference_geometry_and_layer_errors(self):
         _, ref, _ = self.prefill(False, frames=48)
