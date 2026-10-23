@@ -21,7 +21,8 @@ import hashlib
 import subprocess
 
 # Import utilities
-from kvcache_utils import process_kv_cache
+from kvcache_utils import layer_pooling, process_kv_cache
+from force_keep import ForceKeepMismatch, ForceKeepReplay, apply_kept_indices, pack_keep_mask, reference_dir
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
@@ -259,7 +260,8 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False, dump_retained_tokens=False):
+                 compress_timer=True, equal_bytes=False, dump_retained_tokens=False, dump_keep_steps=False,
+                 force_keep_indices_from=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -326,7 +328,14 @@ class OfflineVideoEval:
             dump_retained_tokens: Save the (frame, row, col) of the vision tokens kept after prefill, per question,
                 for retained_dump_layers() x every KV head, split FP16 / quantized, to
                 <output>/retained_tokens/<question_id>.npz (scripts/retained_token_summary.py). Block path only;
-                not with kept_kv_bits / fake_quant_bits
+                not with kept_kv_bits / fake_quant_bits. Also the global positions (L{l}_H{h}_kv_idx), the KV
+                tokens before / after every compression and the adaptive pooling metadata (_retained_tokens)
+            dump_keep_steps: With dump_retained_tokens (kv_bits 16): dump every layer and the keep mask of every
+                compression step (force_keep.py), the reference for force_keep_indices_from
+            force_keep_indices_from: Directory of the retained_tokens npz of a reference run with dump_keep_steps:
+                every compression keeps exactly the reference's tokens per layer and head (no TaR / VaN / pooling)
+                and kv_bits 4 / 2 quantize them (QuantKVLayer.compress_forced). Same blocks as the FP16 path; a
+                missing question or any difference from the reference raises
         """
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
@@ -382,6 +391,23 @@ class OfflineVideoEval:
             raise NotImplementedError("dump_retained_tokens splits FP16 / INT storage of kv_bits 16 / 4 / 2; "
                                       "kept_kv_bits and fake_quant_bits are not supported")
         self.dump_retained_tokens = dump_retained_tokens
+        if dump_keep_steps and not (dump_retained_tokens and kv_bits == 16):
+            raise ValueError("dump_keep_steps records the FP16 path's compression steps; use it with "
+                             "dump_retained_tokens and kv_bits 16")
+        self.dump_keep_steps = dump_keep_steps
+        if force_keep_indices_from is not None:
+            if kept_kv_bits < 16 or fake_quant_bits:
+                raise NotImplementedError("force_keep_indices_from with kept_kv_bits / fake_quant_bits")
+            if equal_bytes:
+                raise ValueError("force_keep_indices_from fixes the kept tokens; equal_bytes would keep others FP16")
+            if not os.path.isdir(force_keep_indices_from):
+                raise FileNotFoundError(f"force_keep_indices_from: no directory {force_keep_indices_from}")
+        self.force_keep_dir = force_keep_indices_from
+        self.force_replay = None  # ForceKeepReplay of the current question
+        self.force_ref = self.force_ref_name = None  # its reference npz (dict) and file name
+        self.force_stats = None
+        self.keep_masks = None
+        self.kv_steps = None  # (frames seen, KV tokens before, after) of every compression (dump_retained_tokens)
         self.retained_snapshot = None  # kept token positions at the end of prefill (dump_retained_tokens)
         self.retained_pending = None  # (snapshot, position ids, ...) for _retained_tokens after the timings
         self.last_retained = None
@@ -711,13 +737,16 @@ class OfflineVideoEval:
         
         self.fake_quant = (FakeQuantEviction(self._new_quant_cache(system_size, self.fake_quant_bits),
                                              self.recent_fp16_frames) if self.fake_quant_bits else None)
-        # dump_retained_tokens: global positions [KV heads, cached vision tokens] of the dumped layers' cache, in
-        # cache order (process_kv_cache's kept_indices index the same vision part)
+        # dump_retained_tokens / force_keep_indices_from (FP16 cache): global positions [KV heads, cached vision
+        # tokens] of the dumped (forced: all) layers' cache, in cache order (process_kv_cache's kept_indices index the
+        # same vision part). A QuantizedKVCache (forced INT run) knows its positions itself.
+        replay = self.force_replay
         track = None
-        if self.dump_retained_tokens:
+        if (self.dump_retained_tokens or replay is not None) and not isinstance(past_key_values, QuantizedKVCache):
             num_layers, num_kv_heads, _ = self._kv_shape()
             track = {l: torch.empty(num_kv_heads, 0, dtype=torch.long, device=position_ids_full.device)
-                     for l in retained_dump_layers(num_layers)}
+                     for l in self._dump_layers(num_layers)}
+        keep_masks = [] if self.dump_keep_steps else None
 
         # Calculate how many frames to process per block
         # Considering compression: actual new frames = block_size - compress_frame_num (except first block)
@@ -798,29 +827,40 @@ class OfflineVideoEval:
                 
                 # Apply KV cache compression
                 n_vis_before = past_key_values.get_seq_length() - system_size
-                past_key_values, kept_indices = self._timed_compress(
-                    process_kv_cache,
-                    past_key_values=past_key_values,
-                    model=self.model,
-                    system_size=system_size,
-                    inst_size=inst_size,
-                    token_per_frame=token_per_frame,
-                    compress_frame_num=compress_frame_num,
-                    method=self.compression_method,
-                    tar_ratio=self.tar_ratio,
-                    query_ratio=self.query_ratio,
-                    adaptive_pooling=self.adaptive_pooling,
-                    is_first_block=is_first_block,
-                    is_last_block=is_last_block,
-                    per_frame=self.per_frame,
-                    quantizer=quantizer
-                )
+                if replay is not None:
+                    kept_indices = self._timed_compress(self._force_compress, past_key_values, track, frame_end,
+                                                        system_size, token_per_frame)
+                else:
+                    past_key_values, kept_indices = self._timed_compress(
+                        process_kv_cache,
+                        past_key_values=past_key_values,
+                        model=self.model,
+                        system_size=system_size,
+                        inst_size=inst_size,
+                        token_per_frame=token_per_frame,
+                        compress_frame_num=compress_frame_num,
+                        method=self.compression_method,
+                        tar_ratio=self.tar_ratio,
+                        query_ratio=self.query_ratio,
+                        adaptive_pooling=self.adaptive_pooling,
+                        is_first_block=is_first_block,
+                        is_last_block=is_last_block,
+                        per_frame=self.per_frame,
+                        quantizer=quantizer
+                    )
                 if self.fake_quant is not None and kept_indices is not None:
                     self._timed_compress(self.fake_quant.apply, past_key_values, kept_indices, n_vis_before,
                                          token_per_frame)
                 if track is not None and kept_indices is not None:
                     for l in track:
                         track[l] = track[l].gather(1, kept_indices[l].to(track[l].device))
+                if self.kv_steps is not None and kept_indices is not None:
+                    self.kv_steps.append((frame_end, system_size + n_vis_before, past_key_values.get_seq_length()))
+                if keep_masks is not None and kept_indices is not None:
+                    # Converted to CPU after the timings (_retained_tokens)
+                    keep_masks.append(torch.stack([
+                        torch.zeros(idx.shape[0], n_vis_before, dtype=torch.bool, device=idx.device).scatter_(
+                            1, idx, True) for idx in kept_indices]))
 
             # Move to next block
             cur_frame = frame_end
@@ -830,10 +870,47 @@ class OfflineVideoEval:
                 if pos.shape[1] != past_key_values.layers[l].keys.shape[2] - system_size:
                     raise RuntimeError(f"layer {l}: {pos.shape[1]} tracked positions for "
                                        f"{past_key_values.layers[l].keys.shape[2] - system_size} cached vision tokens")
-            self.retained_snapshot = {l: (pos, None) for l, pos in track.items()}
+            if self.dump_retained_tokens:
+                self.retained_snapshot = {l: (pos, None) for l, pos in track.items()}
+        self.keep_masks = keep_masks
+        if replay is not None:
+            self.force_stats = replay.finish(self._force_positions(past_key_values, track))
 
         # Return the last position for generation stage
         return past_key_values, position_ids_full
+
+    def _dump_layers(self, num_layers):
+        """Layers the retained token dump covers: every layer for dump_keep_steps / force_keep_indices_from"""
+        if self.dump_keep_steps or self.force_keep_dir is not None:
+            return list(range(num_layers))
+        return retained_dump_layers(num_layers)
+
+    @staticmethod
+    def _force_positions(past_key_values, track):
+        """Global positions [L, H, n] of the kept vision tokens of every layer (sorted per head)"""
+        if track is not None:
+            pos = [track[l] for l in sorted(track)]
+        else:
+            pos = [layer.kept_positions() for layer in past_key_values.layers]
+        if len({tuple(p.shape) for p in pos}) != 1:
+            raise ForceKeepMismatch(f"the layers keep different numbers of tokens: {[tuple(p.shape) for p in pos]}")
+        return torch.stack(pos)
+
+    def _force_compress(self, past_key_values, track, frame_end, system_size, token_per_frame):
+        """
+        A compression step of force_keep_indices_from after the block ending at frame_end: the reference's kept
+        tokens (FP16: gathered like process_kv_cache; INT: QuantizedKVCache.compress_forced). Returns the per-layer
+        [H, k] indices into the vision tokens before the step, or None if the reference did not compress here.
+        """
+        out = self.force_replay.step(frame_end, self._force_positions(past_key_values, track))
+        if out is None:
+            return None
+        keep, idx = out
+        if isinstance(past_key_values, QuantizedKVCache):
+            past_key_values.compress_forced(list(keep), token_per_frame, self.recent_fp16_frames)
+        else:
+            apply_kept_indices(past_key_values, system_size, idx)
+        return list(idx)
 
     def _kv_shape(self):
         """(layers, KV heads, head_dim) of the language model"""
@@ -935,6 +1012,7 @@ class OfflineVideoEval:
                         # Room the final block leaves: only a compression right before it can fill (<= target)
                         recent = cache.fill_recent_frames(budget_pre - remaining * frame_bytes, T, R)
                         entry["fp16_fill_frames"] = recent - R_fp16 if recent != R else 0
+                    kv_before = cache.get_seq_length()
                     entry["compressed"] = self._timed_compress(
                         cache.compress,
                         target_bytes=target,
@@ -943,6 +1021,8 @@ class OfflineVideoEval:
                         method="uniform" if self.uniform_select else self.compression_method,
                         tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
                     )
+                    if self.kv_steps is not None and entry["compressed"]:
+                        self.kv_steps.append((cur_frame, kv_before, cache.get_seq_length()))
                     used = cache.nbytes()
                     if entry["compressed"] and used > target:
                         raise RuntimeError(f"KV cache {used} B after compression exceeds the target {target} B")
@@ -1075,6 +1155,16 @@ class OfflineVideoEval:
 
         # Step 1: Block-wise Prefill with integrated vision encoding
         self.retained_snapshot = None
+        self.kv_steps = [] if self.dump_retained_tokens else None
+        self.keep_masks = self.force_stats = None
+        if self.force_keep_dir is not None:
+            if self.force_ref is None:
+                raise RuntimeError("force_keep_indices_from: no reference dump loaded for this question")
+            num_layers, num_kv_heads, _ = self._kv_shape()
+            self.force_replay = ForceKeepReplay(self.force_ref, num_layers, num_kv_heads, system_size,
+                                                token_per_frame, total_frames, device=input_ids.device,
+                                                name=self.force_ref_name)
+            self.force_ref = None  # loaded again for every question (_load_force_ref)
         self.compress_time_s = 0.0
         self._sync()
         prefill_start = time.time()
@@ -1098,15 +1188,24 @@ class OfflineVideoEval:
             if self.fake_quant is not None:
                 kv_stats.update(self.fake_quant.stats(past_key_values))
         else:
-            past_key_values, position_ids_full = self._block_wise_prefill_quant(
-                inputs, input_ids, system_size, token_per_frame, total_frames
-            )
+            if self.force_replay is not None:
+                # The FP16 path's blocks and compression steps, with the reference's tokens stored INT
+                past_key_values, position_ids_full = self._block_wise_prefill(
+                    inputs, input_ids, self._new_quant_cache(system_size), system_size, inst_size, token_per_frame,
+                    vision_length, total_frames
+                )
+            else:
+                past_key_values, position_ids_full = self._block_wise_prefill_quant(
+                    inputs, input_ids, system_size, token_per_frame, total_frames
+                )
             kv_stats = past_key_values.stats()
             if self.dump_positions:
                 self.last_positions = dict(past_key_values.positions(), total_frames=total_frames,
                                            token_per_frame=token_per_frame)
             if self.dump_retained_tokens:
-                self.retained_snapshot = self.quant_retained_snapshot(past_key_values)
+                self.retained_snapshot = self.quant_retained_snapshot(
+                    past_key_values, self._dump_layers(len(past_key_values.layers)))
+        self.force_replay = None
         self._sync()
         decode_start = time.time()
 
@@ -1126,7 +1225,9 @@ class OfflineVideoEval:
                 compress_time_s=self.compress_time_s,
                 compress_overhead_pct=self.compress_time_s / self.last_stats["prefill_time"] * 100,
             )
-        if self.kv_bits < 16:
+        if self.force_stats is not None:
+            self.last_stats.update(self.force_stats)
+        if self.kv_bits < 16 and self.force_keep_dir is None:
             log = self.last_block_log
             self.last_stats.update(
                 num_blocks=len(log),
@@ -1146,26 +1247,43 @@ class OfflineVideoEval:
         if self.retained_snapshot is not None:
             # Converted by evaluate_dataset after inference_time: the CPU copies are not part of any timing
             self.retained_pending = (self.retained_snapshot, position_ids_full, system_size, token_per_frame,
-                                     total_frames)
+                                     total_frames, {"kv_steps": self.kv_steps, "keep_masks": self.keep_masks})
             self.retained_snapshot = None
         self._print(f"KV stats: {kv_stats}")
 
         return response
 
     @staticmethod
-    def quant_retained_snapshot(cache):
+    def quant_retained_snapshot(cache, layers=None):
         """{layer: (FP16 positions [H, n], quantized positions [1, H, m] or None)} of a QuantizedKVCache's dumped
-        layers. Taken before decoding: generation appends to the FP16 part (fp_positions would then include the
-        question) but never replaces pos; the CPU copies wait until after decoding"""
+        layers (default retained_dump_layers). Taken before decoding: generation appends to the FP16 part
+        (fp_positions would then include the question) but never replaces pos; the CPU copies wait until after
+        decoding"""
+        if layers is None:
+            layers = retained_dump_layers(len(cache.layers))
         return {l: (cache.layers[l].fp_positions().unsqueeze(0).expand(cache.num_kv_heads, -1), cache.layers[l].pos)
-                for l in retained_dump_layers(len(cache.layers))}
+                for l in layers}
 
-    def _retained_tokens(self, snapshot, position_ids_full, system_size, token_per_frame, total_frames):
+    def _retained_tokens(self, snapshot, position_ids_full, system_size, token_per_frame, total_frames,
+                         extra=None):
         """
         Arrays of the vision tokens kept after prefill, from snapshot {layer: (FP16 positions [H, n], quantized
         positions [1, H, m] or None)} of global token positions: per layer l and KV head h, int16
         L{l}_H{h}_{fp,quant}_{frame,row,col} from the tokens' M-RoPE position ids (vision_token_grid). System
         tokens are dropped; at the end of prefill every other cached token is a vision token.
+
+        Also:
+        - L{l}_H{h}_kv_idx int32: global positions of all kept vision tokens (FP16 and quantized), sorted: the index
+          into the uncompressed prefill sequence, system tokens first (vision token v is at system_size + v).
+        - system_size; with extra["kv_steps"], step_frames_seen / step_kv_tokens_before / step_kv_tokens_after
+          [S] int32: frames prefilled and KV tokens per head (layer 0, system tokens included) at every compression.
+        - Adaptive pooling: adaptive_pooling (as configured), pool_nd / pool_kernel per dumped layer
+          (kvcache_utils.layer_pooling; -1 / 1 without it), pooled_grid_h / pooled_grid_w, and per frame
+          frame_pooled / frame_pool_factor. Pooling here averages the VaN scores over the grid; it never merges
+          tokens, so every kept token is one cell of the original grid: pooled_grid_* = grid_*, frame_pooled is
+          all False, frame_pool_factor all 1 (coordinates need no mapping back).
+        - With extra["keep_masks"] (dump_keep_steps): keep_steps, num_steps, step_keep_n and S{s}_keep, the packed
+          keep mask [L, H, n] of every compression step (force_keep.py).
         """
         n_vis = total_frames * token_per_frame
         frame, row, col = vision_token_grid(position_ids_full[:, 0, system_size:system_size + n_vis].cpu(),
@@ -1176,6 +1294,7 @@ class OfflineVideoEval:
             heads = fp.shape[0]
             parts = {"fp": fp.cpu().long(),
                      "quant": quant[0].cpu().long() if quant is not None else torch.empty(heads, 0, dtype=torch.long)}
+            kept = [[] for _ in range(heads)]
             for split, pos in parts.items():
                 for h in range(heads):
                     vis = pos[h][pos[h] >= system_size] - system_size
@@ -1184,6 +1303,30 @@ class OfflineVideoEval:
                                            f"past the {n_vis} vision tokens")
                     for name, grid in (("frame", frame), ("row", row), ("col", col)):
                         out[f"L{l}_H{h}_{split}_{name}"] = grid[vis].numpy().astype(np.int16)
+                    kept[h].append(vis + system_size)
+            for h in range(heads):
+                out[f"L{l}_H{h}_kv_idx"] = torch.cat(kept[h]).sort().values.numpy().astype(np.int32)
+
+        out["system_size"] = system_size
+        num_layers = self._kv_shape()[0]
+        pooling = [layer_pooling(l, num_layers) if self.adaptive_pooling else (-1, 1) for l in sorted(snapshot)]
+        out.update(adaptive_pooling=bool(self.adaptive_pooling),
+                   pool_nd=np.array([p[0] for p in pooling], dtype=np.int16),
+                   pool_kernel=np.array([p[1] for p in pooling], dtype=np.int16),
+                   pooled_grid_h=out["grid_h"], pooled_grid_w=out["grid_w"],
+                   frame_pooled=np.zeros(total_frames, dtype=bool),
+                   frame_pool_factor=np.ones(total_frames, dtype=np.int16))
+        extra = extra or {}
+        steps = extra.get("kv_steps") or []
+        for i, name in enumerate(("step_frames_seen", "step_kv_tokens_before", "step_kv_tokens_after")):
+            out[name] = np.array([int(st[i]) for st in steps], dtype=np.int32)
+        masks = extra.get("keep_masks")
+        out["keep_steps"] = masks is not None
+        if masks is not None:
+            out["num_steps"] = len(masks)
+            out["step_keep_n"] = np.array([m.shape[2] for m in masks], dtype=np.int32)
+            for i, m in enumerate(masks):
+                out[f"S{i}_keep"] = pack_keep_mask(m.cpu().numpy())
         return out
 
     @staticmethod
@@ -1197,6 +1340,20 @@ class OfflineVideoEval:
             name = str(qid)
         return os.path.join(output_path, "retained_tokens", name.replace(os.sep, "_") + ".npz")
 
+    def _load_force_ref(self, data_item, use_block_processing):
+        """force_keep_indices_from: this question's reference npz into force_ref; raises if it is missing"""
+        if not use_block_processing:
+            raise RuntimeError(f"force_keep_indices_from: question {data_item.get('question_id')} does not go "
+                               f"through block processing")
+        ref_dir = reference_dir(self.force_keep_dir)
+        path = os.path.join(ref_dir, os.path.basename(self.retained_path(ref_dir, data_item)))
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"force_keep_indices_from: no reference dump {path} for question "
+                                    f"{data_item.get('question_id')}")
+        with np.load(path) as f:
+            self.force_ref = dict(f)
+        self.force_ref_name = path
+
     def _dump_retained(self, output_path, data_item, result):
         """retained_path() of this question's last_retained"""
         qid = data_item.get("question_id")
@@ -1207,7 +1364,9 @@ class OfflineVideoEval:
             "duration": str(result.get("duration") or data_item.get("duration") or ""),
             "correct": bool(result["is_correct"]), "total_frames": int(result["frame_count"]),
             "token_per_frame": int(result["token_per_frame"]), "kv_bits": self.kv_bits,
-            "num_kv_heads": self._kv_shape()[1],
+            "num_kv_heads": self._kv_shape()[1], "block_size": int(result.get("block_size", -1)),
+            "compress_frame_num": int(result.get("compress_frame_num", 0)),
+            "force_keep": self.force_keep_dir is not None,
         }
         tmp_path = f"{path}.tmp{os.getpid()}.npz"
         np.savez_compressed(tmp_path, **meta, **self.last_retained)
@@ -1319,6 +1478,9 @@ class OfflineVideoEval:
                if self.kv_bits < 16 else {}),
             # Only when on, so that the configs without it stay as before
             **({"equal_bytes": True} if self.equal_bytes else {}),
+            **({"dump_keep_steps": True} if self.dump_keep_steps else {}),
+            **({"force_keep_indices_from": os.path.abspath(reference_dir(self.force_keep_dir))}
+               if self.force_keep_dir is not None else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -1401,6 +1563,8 @@ class OfflineVideoEval:
             self.last_stats = {}
             self.last_positions = None
             self.last_retained = self.retained_pending = None
+            if self.force_keep_dir is not None:
+                self._load_force_ref(data_item, use_block_processing)
             response = self.block_process(inputs) if use_block_processing else self.generate(inputs)
             self._sync()
             inference_time = time.time() - start_time
@@ -1575,6 +1739,14 @@ def build_parser():
                         help="Save the (frame, row, col) of the vision tokens kept after prefill, per question, for "
                              "layers 0, L//2, L-1 x every KV head (FP16 / quantized apart) to "
                              "<output>/retained_tokens/<question_id>.npz; scripts/retained_token_summary.py")
+    parser.add_argument("--dump_keep_steps", action="store_true",
+                        help="With --dump_retained_tokens and --kv_bits 16: dump every layer and the keep mask of every "
+                             "compression step, the reference for --force_keep_indices_from")
+    parser.add_argument("--force_keep_indices_from", type=str, default=None,
+                        help="Directory of the retained_tokens npz (or the run directory) of a --dump_keep_steps "
+                             "reference run: every compression keeps exactly its tokens per layer and head (no TaR / "
+                             "VaN / pooling); with --kv_bits 4 / 2 they are stored INT. A missing question or any "
+                             "difference raises. Per question force_keep_ok and counts in the results")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
                              "their torch.cuda.synchronize() calls")
@@ -1654,6 +1826,8 @@ def main():
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
         dump_retained_tokens=args.dump_retained_tokens,
+        dump_keep_steps=args.dump_keep_steps,
+        force_keep_indices_from=args.force_keep_indices_from,
     )
 
     # Load dataset
