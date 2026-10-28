@@ -14,6 +14,7 @@ import time
 from tqdm import tqdm
 from transformers import Qwen2VLForConditionalGeneration, AutoProcessor, Qwen2_5_VLForConditionalGeneration
 from transformers import DynamicCache
+from transformers.generation.streamers import BaseStreamer
 from qwen_vl_utils import process_vision_info
 import argparse
 import subprocess
@@ -44,6 +45,74 @@ EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_t
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
 
 
+def _id_set(token_id):
+    """Token id(s) as a set: an int, a list of ints (generation_config.eos_token_id may be either) or None"""
+    if token_id is None:
+        return set()
+    if isinstance(token_id, (list, tuple, set)):
+        return {int(t) for t in token_id}
+    return {int(token_id)}
+
+
+def count_generated_tokens(token_ids, eos_token_id=None, pad_token_id=None):
+    """Newly generated tokens in token_ids (1-D, prompt already removed): up to and including the first EOS, and
+    stopping before padding (model.generate pads rows that finished early). An id in both sets counts as EOS."""
+    if torch.is_tensor(token_ids):
+        token_ids = token_ids.reshape(-1).tolist()
+    eos, pad = _id_set(eos_token_id), _id_set(pad_token_id)
+    count = 0
+    for token in token_ids:
+        token = int(token)
+        if token in eos:
+            return count + 1
+        if token in pad:
+            break
+        count += 1
+    return count
+
+
+def tokens_per_second(tokens, decode_time_s):
+    """tokens / decode_time_s; None if either is missing, no token was timed or the time is not positive"""
+    if tokens is None or decode_time_s is None or tokens <= 0 or decode_time_s <= 0:
+        return None
+    return tokens / decode_time_s
+
+
+def decode_summary(results):
+    """Means of the per-question decode fields over the rows that have them (rows of a partial.jsonl written before
+    they were logged have none) and the total rate sum(decode_timed_tokens) / sum(decode_time_s); None without data"""
+    summary = {}
+    for key, name in (("gen_tokens", "decode_gen_tokens_mean"), ("decode_time_s", "decode_time_s_mean"),
+                      ("decode_tok_per_s", "decode_tok_per_s_mean")):
+        values = [r[key] for r in results if r.get(key) is not None]
+        summary[name] = sum(values) / len(values) if values else None
+    pairs = [(r["decode_timed_tokens"], r["decode_time_s"]) for r in results
+             if r.get("decode_timed_tokens") is not None and r.get("decode_time_s") is not None]
+    summary["decode_tok_per_s_total"] = tokens_per_second(sum(n for n, _ in pairs), sum(t for _, t in pairs))
+    return summary
+
+
+class FirstTokenTimer(BaseStreamer):
+    """model.generate streamer that only takes a timestamp: generate puts the prompt first, then each new token;
+    first_token_time is the perf_counter time (after a GPU synchronization) when the first new token arrives"""
+
+    def __init__(self, sync=None):
+        self.sync = sync
+        self.prompt_seen = False
+        self.first_token_time = None
+
+    def put(self, value):
+        if not self.prompt_seen:
+            self.prompt_seen = True
+        elif self.first_token_time is None:
+            if self.sync is not None:
+                self.sync()
+            self.first_token_time = time.perf_counter()
+
+    def end(self):
+        pass
+
+
 def _compute_accuracy(stats_dict):
     """Compute accuracy from stats dict with correct/total counts"""
     return {k: v["correct"] / v["total"] if v["total"] > 0 else 0 for k, v in stats_dict.items()}
@@ -63,13 +132,15 @@ def _create_summary(stats_dict):
 
 
 def _efficiency_summary(results):
-    """Mean of the per-sample efficiency fields (max for peak memory) over the samples that have them"""
+    """Mean of the per-sample efficiency fields (max for peak memory) over the samples that have them, and the decode
+    speed fields (decode_summary)"""
     summary = {"num_samples": len(results)}
     for key in EFFICIENCY_KEYS:
         values = [r[key] for r in results if r.get(key) is not None]
         if not values:
             continue
         summary[key] = max(values) if key.startswith("peak_mem") else sum(values) / len(values)
+    summary.update(decode_summary(results))
     return summary
 
 
@@ -590,12 +661,27 @@ class OfflineVideoEval:
         with torch.no_grad():
             inputs.pop("second_per_grid_ts", None) # for qwen2
             inputs["pixel_values_videos"] = inputs["pixel_values_videos"].to(self.model.device)
-            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS)
-            
+            # Prefill and decode share this one call. Decode boundary: the streamer only timestamps the first new
+            # token, i.e. the end of the prefill forward that emits it, so the window holds the other gen_tokens - 1
+            # forwards: decode_tok_per_s divides those (decode_timed_tokens) and is null for a one-token answer (the
+            # block path's window also holds the forward emitting the first token: see block_process)
+            timer = FirstTokenTimer(self._sync)
+            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS, streamer=timer)
+            self._sync()
+            decode_end = time.perf_counter()
+
             # Decode output (same as original code)
             generated_ids_trimmed = [
                 out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)
             ]
+            gen_config = self.model.generation_config
+            gen_tokens = count_generated_tokens(generated_ids_trimmed[0], gen_config.eos_token_id,
+                                                gen_config.pad_token_id)
+            if timer.first_token_time is None:
+                self.last_stats = self._decode_stats(gen_tokens, None, 0)
+            else:
+                self.last_stats = self._decode_stats(gen_tokens, decode_end - timer.first_token_time,
+                                                     max(gen_tokens - 1, 0))
             output_text = self.processor.batch_decode(
                 generated_ids_trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
             )
@@ -981,7 +1067,7 @@ class OfflineVideoEval:
         position_ids = (position_ids + position_ids_full[0, 0, -1] + 1).unsqueeze(0).expand(3, -1, -1)
         
         # Get EOS token ID once
-        eos_token_id = getattr(self.processor.tokenizer, 'eos_token_id', self.DEFAULT_EOS_TOKEN_ID)
+        eos_token_id = self._eos_token_id()
         
         # Generation loop
         for _ in range(self.MAX_GEN_TOKENS):
@@ -1000,6 +1086,7 @@ class OfflineVideoEval:
         
         # Decode generated tokens (excluding instruction)
         output_ids = input_ids_save[:, input_len:]
+        self.last_generated_ids = output_ids[0]
         return self.processor.tokenizer.decode(output_ids[0], skip_special_tokens=True, clean_up_tokenization_spaces=False)
     
     def block_process(self, inputs):
@@ -1069,10 +1156,17 @@ class OfflineVideoEval:
                                            token_per_frame=token_per_frame)
         self._sync()
         decode_start = time.time()
+        # Decode boundary (decode_time_s): the same prefill / decode split as prefill_time / decode_time. The window
+        # opens once the block-wise video prefill and every KV compression have finished on the GPU and closes after
+        # _generation_stage: every forward that emits a generated token, the first one too (that forward also runs
+        # the question tokens after the video, a few dozen tokens against the compressed cache), plus detokenizing
+        # the answer, so it holds gen_tokens forwards.
+        decode_start_s = time.perf_counter()
 
         # Step 2: Generation Stage
         response = self._generation_stage(inputs, past_key_values, position_ids_full)
         self._sync()
+        decode_time_s = time.perf_counter() - decode_start_s
 
         self.last_stats = {
             "prefill_time": decode_start - prefill_start,
@@ -1080,6 +1174,8 @@ class OfflineVideoEval:
             "total_frames": total_frames,
             "token_per_frame": token_per_frame,
             **kv_stats,
+            **self._decode_stats(count_generated_tokens(self.last_generated_ids, self._eos_token_id()),
+                                 decode_time_s),
         }
         if self.compress_timer:
             self.last_stats.update(
@@ -1110,6 +1206,18 @@ class OfflineVideoEval:
     def _sync(self):
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+
+    def _eos_token_id(self):
+        return getattr(self.processor.tokenizer, 'eos_token_id', self.DEFAULT_EOS_TOKEN_ID)
+
+    @staticmethod
+    def _decode_stats(gen_tokens, decode_time_s, timed_tokens=None):
+        """Per-question decode speed fields of partial.jsonl. timed_tokens (default gen_tokens): the generated tokens
+        whose forwards fall inside the decode_time_s window, the numerator of decode_tok_per_s"""
+        if timed_tokens is None:
+            timed_tokens = gen_tokens
+        return {"gen_tokens": gen_tokens, "decode_timed_tokens": timed_tokens, "decode_time_s": decode_time_s,
+                "decode_tok_per_s": tokens_per_second(timed_tokens, decode_time_s)}
 
     def _timed_compress(self, fn, *args, **kwargs):
         """fn(*args, **kwargs); with compress_timer, its time between GPU synchronizations adds to compress_time_s"""
@@ -1480,6 +1588,9 @@ def build_parser():
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
                         help="Shard evaluated by this process")
+    parser.add_argument("--max_samples", type=int, default=0,
+                        help="Evaluate only the first N samples, in dataset order, after --video_list and sharding "
+                             "(0: all; e.g. smoke runs)")
     return parser
 
 
@@ -1488,6 +1599,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
+    if args.max_samples < 0:
+        parser.error("--max_samples must be >= 0")
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1549,6 +1662,10 @@ def main():
         dataset.data = shard_by_video(dataset.data, args.num_shards, args.shard_index)
         shard_tag = f"shard_{args.shard_index:02d}_of_{args.num_shards:02d}"
         print(f"Shard {args.shard_index}/{args.num_shards}: {len(dataset)} of {total} samples")
+    if args.max_samples > 0:
+        total = len(dataset)
+        dataset.data = dataset.data[:args.max_samples]
+        print(f"Max samples {args.max_samples}: the first {len(dataset)} of {total} samples")
 
     if args.verbose:
         print(f"Dataset: {args.dataset}")
