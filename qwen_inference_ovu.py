@@ -45,8 +45,13 @@ EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_t
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
 
 
+DUMP_ALL_LAYERS = False  # --dump_all_layers
+
+
 def retained_dump_layers(num_layers):
-    """Layers whose kept tokens --dump_retained_tokens saves: first, middle, last"""
+    """Layers whose kept tokens --dump_retained_tokens saves: first, middle, last (every layer with --dump_all_layers)"""
+    if DUMP_ALL_LAYERS:
+        return list(range(num_layers))
     return sorted({0, num_layers // 2, num_layers - 1})
 
 
@@ -1184,6 +1189,19 @@ class OfflineVideoEval:
                                            f"past the {n_vis} vision tokens")
                     for name, grid in (("frame", frame), ("row", row), ("col", col)):
                         out[f"L{l}_H{h}_{split}_{name}"] = grid[vis].numpy().astype(np.int16)
+        if DUMP_ALL_LAYERS:
+            # Layer average: per vision token, the fraction of KV heads keeping it (FP16 or quantized) per layer
+            # [layers, frames, grid_h, grid_w], and its mean over layers [frames, grid_h, grid_w]
+            gh, gw = out["grid_h"], out["grid_w"]
+            per_layer = np.zeros((len(snapshot), total_frames, gh, gw), dtype=np.float32)
+            for i, (l, (fp, _)) in enumerate(sorted(snapshot.items())):
+                heads = fp.shape[0]
+                for h in range(heads):
+                    for split in ("fp", "quant"):
+                        f_, r_, c_ = (out[f"L{l}_H{h}_{split}_{n}"].astype(np.int64) for n in ("frame", "row", "col"))
+                        np.add.at(per_layer[i], (f_, r_, c_), 1.0 / heads)
+            out["keep_frac_per_layer"] = per_layer.astype(np.float16)
+            out["keep_frac_layer_mean"] = per_layer.mean(axis=0).astype(np.float16)
         return out
 
     @staticmethod
@@ -1575,6 +1593,9 @@ def build_parser():
                         help="Save the (frame, row, col) of the vision tokens kept after prefill, per question, for "
                              "layers 0, L//2, L-1 x every KV head (FP16 / quantized apart) to "
                              "<output>/retained_tokens/<question_id>.npz; scripts/retained_token_summary.py")
+    parser.add_argument("--dump_all_layers", action="store_true",
+                        help="With --dump_retained_tokens: dump every layer, plus keep_frac_layer_mean / "
+                             "keep_frac_per_layer maps (fraction of KV heads keeping each patch)")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
                              "their torch.cuda.synchronize() calls")
@@ -1657,6 +1678,8 @@ def main():
     )
 
     # Load dataset
+    global DUMP_ALL_LAYERS
+    DUMP_ALL_LAYERS = args.dump_all_layers
     dataset = evaluator.load_dataset(args.dataset, args.data_path)
     if args.video_list:
         total = len(dataset)
