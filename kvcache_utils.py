@@ -1,3 +1,4 @@
+import os
 import torch
 from typing import Tuple
 
@@ -282,6 +283,8 @@ def process_kv_cache(
             
             # Value norm part
             val_norm_score = value_states_to_compress.norm(dim=-1)[0, :, :]  # [head, seq_len]
+            if os.environ.get("IPV_VAN_REVERSE") == "1":  # Figure-3 style ablation: keep the LOWEST value norms
+                val_norm_score = -val_norm_score
             
             # Apply pooling if enabled
             if avg_pooling_nd > 0:
