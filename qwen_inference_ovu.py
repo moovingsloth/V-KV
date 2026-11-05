@@ -323,8 +323,8 @@ class OfflineVideoEval:
                 <output>/retained_tokens/<question_id>.npz (scripts/retained_token_summary.py). Block path only;
                 not with kept_kv_bits / fake_quant_bits
         """
-        if kv_bits not in (16, 4, 2):
-            raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
+        if kv_bits not in (16, 8, 4, 2):
+            raise ValueError(f"kv_bits must be 16, 8, 4 or 2, got {kv_bits}")
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
         if kv_bits < 16 and kv_budget:
