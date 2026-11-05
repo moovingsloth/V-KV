@@ -1491,7 +1491,7 @@ def build_parser():
                         help="Verbose output")
 
     # Mixed-precision KV storage
-    parser.add_argument("--kv_bits", type=int, default=16, choices=[16, 4, 2],
+    parser.add_argument("--kv_bits", type=int, default=16, choices=[16, 8, 4, 2],
                         help="16: FP16 eviction (original). 4 / 2: keep the selected past tokens in INT4 / INT2 and "
                              "the recent frames in FP16; block_size / compress_frame_num become FP16-equivalent "
                              "byte budgets before / after compression")

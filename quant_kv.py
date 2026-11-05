@@ -865,7 +865,7 @@ class QuantizedKVCache:
         tar, van: InfiniPot-V ranking components (ablations). tar=False: no TaR, the whole past budget by VaN;
             van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
         """
-        assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
+        assert bits in (2, 4, 8), f"kv bits must be 2, 4 or 8, got {bits}"
         if not (tar or van):
             raise ValueError("tar and van cannot both be off; use method 'uniform' for selection without scores")
         if quantizer == "oscar":
