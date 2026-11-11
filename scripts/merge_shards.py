@@ -33,17 +33,28 @@ def main():
     if len(paths) != num_shards:
         sys.exit(f"Only {len(paths)} of {num_shards} shards have finished")
 
-    results, configs = [], []
+    results, configs, provenances = [], [], []
     for path in paths:
         with open(path) as f:
             shard = json.load(f)
         results.extend(shard["results"])
         configs.append({k: v for k, v in shard["experiment_config"].items() if k not in PER_PROCESS_KEYS})
+        provenances.append(shard.get("provenance"))
     if any(c != configs[0] for c in configs):
         sys.exit("Shards were run with different experiment configs")
 
     config = {**configs[0], "num_shards": num_shards}
     final_results = summarize_results(results, config["dataset"], config)
+    if any(provenances):
+        # Shards differ in --shard_index only; dirty if any shard ran from a dirty tree
+        known = [p for p in provenances if p]
+        args0 = {k: v for k, v in known[0]["args"].items() if k != "shard_index"}
+        final_results = {"provenance": {
+            "git_commit": known[0]["git_commit"] if len({p["git_commit"] for p in known}) == 1 else None,
+            "git_dirty": any(p["git_dirty"] for p in known),
+            "args": args0,
+            "shards": provenances,
+        }, **final_results}
     save_results(final_results, config["dataset"], args.run_dir)
     stats = final_results["accuracy_statistics"]
     print(f"Merged {num_shards} shards: {stats['total_correct']}/{stats['total_questions']} "
