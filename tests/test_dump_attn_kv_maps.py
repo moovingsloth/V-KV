@@ -138,6 +138,44 @@ class TestTokenMetadata(unittest.TestCase):
             math_mod.token_metadata(ids, 99, 1, 2, 2, None, 5)
 
 
+class TestCompressedTokenMetadata(unittest.TestCase):
+    # (system, kept vision = 46 frames x tokens/frame, question, tokens/frame, uncompressed vision)
+    # from job 123124 slots 0-3 (fullkv meta.json + infinipot-v_error.txt).
+    CASES = [(15, 46 * 130, 55, 130, 49920), (15, 46 * 130, 76, 130, 49920),
+             (15, 46 * 312, 83, 312, 23088), (15, 46 * 120, 94, 120, 46080)]
+    ERR_COUNTS = [6035, 6056, 14435, 5614]
+
+    def test_truncated_ids_reproduce_123124_error(self):
+        # Old path: token_metadata on input_ids[:cache_len] of the uncompressed prompt.
+        for (sys_n, kept, n_q, tpf, vis_full), err in zip(self.CASES, self.ERR_COUNTS):
+            ids = torch.tensor([[1] * sys_n + [99] * vis_full + [2] * n_q])
+            cache_len = sys_n + kept + n_q
+            with self.assertRaisesRegex(ValueError, f"vision token count {err} is not divisible by {tpf}"):
+                math_mod.token_metadata(ids, 99, sys_n, 1, tpf, None, cache_len)
+
+    def test_layout_types(self):
+        for sys_n, kept, n_q, _tpf, _ in self.CASES:
+            cache_len = sys_n + kept + n_q
+            rope = torch.arange(3 * cache_len).view(3, 1, cache_len)
+            meta = math_mod.compressed_token_metadata(sys_n, sys_n + kept, cache_len, rope)
+            t = meta["type"]
+            self.assertEqual(t.shape[0], cache_len)
+            self.assertEqual(int((t == math_mod.TOKEN_SYSTEM).sum()), sys_n)
+            self.assertEqual(int((t == math_mod.TOKEN_VISION).sum()), kept)
+            self.assertEqual(int((t == math_mod.TOKEN_TEXT).sum()), n_q)
+            self.assertTrue(torch.all(t[sys_n:sys_n + kept] == math_mod.TOKEN_VISION))
+            self.assertTrue(torch.all(meta["frame"] == -1))
+            self.assertEqual(tuple(meta["rope_pos"].shape), (3, cache_len))
+            # masses now split by segment instead of all landing on "system"
+            row = torch.full((2, cache_len), 1.0 / cache_len)
+            m = math_mod.segment_mass_and_entropy(row, t)["mass_system_vision_text"]
+            self.assertAlmostEqual(float(m[0, 1]), kept / cache_len, places=5)
+
+    def test_rejects_bad_layout(self):
+        with self.assertRaises(ValueError):
+            math_mod.compressed_token_metadata(10, 5, 20, None)
+
+
 class TestKvDistribution(unittest.TestCase):
     def test_shapes_and_absmax(self):
         x = torch.zeros(2, 10, 4)

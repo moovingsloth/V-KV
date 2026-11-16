@@ -60,6 +60,7 @@ from attn_kv_math import (  # noqa: E402
     TOKEN_VISION,
     accumulate_block_map,
     chunked_attn_weights,
+    compressed_token_metadata,
     finalize_block_map,
     kv_distribution,
     segment_bounds,
@@ -460,21 +461,15 @@ def analyze_one_mode(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    tokens = token_metadata(input_ids, vid, system_size, grid_rows, grid_cols, rope_all, cache_len)
-    # If compression shortened the cache, token_metadata on full input_ids will not match.
+    # If compression shortened the cache, input_ids[:cache_len] cuts the vision span mid-frame
+    # (job 123124: e.g. 6035 vision ids vs 130 per frame), so token_metadata must not run on it.
+    # Use the compressed cache layout [system | kept vision | question] instead.
     compressed = cache_len != total_len
     if compressed:
-        # Keep a length-L type array of -1 except we cannot recover positions without kept indices.
-        tokens = {
-            "type": torch.full((cache_len,), -1, dtype=torch.int8),
-            "frame": torch.full((cache_len,), -1, dtype=torch.int32),
-            "row": torch.full((cache_len,), -1, dtype=torch.int32),
-            "col": torch.full((cache_len,), -1, dtype=torch.int32),
-            "rope_pos": rope_all[:, 0, :cache_len].cpu() if rope_all is not None else torch.zeros(3, cache_len),
-        }
-        typ_for_mass = torch.zeros(cache_len, dtype=torch.int8)
+        tokens = compressed_token_metadata(system_size, cache_after_prefill, cache_len, rope_all)
     else:
-        typ_for_mass = tokens["type"]
+        tokens = token_metadata(input_ids, vid, system_size, grid_rows, grid_cols, rope_all, cache_len)
+    typ_for_mass = tokens["type"]
 
     for last, mean in zip(last_rows, mean_rows):
         st_last = segment_mass_and_entropy(last.float(), typ_for_mass)
@@ -532,7 +527,10 @@ def analyze_one_mode(
     _save_npz(os.path.join(tmp_dir, "attn.npz"), attn_payload)
     _save_npz(os.path.join(tmp_dir, "kv_dist.npz"), dist_payload)
 
-    bounds = segment_bounds(system_size, vis_tokens, n_q)
+    if compressed:
+        bounds = segment_bounds(system_size, cache_after_prefill - system_size, cache_len - cache_after_prefill)
+    else:
+        bounds = segment_bounds(system_size, vis_tokens, n_q)
     meta = {
         "mode": mode_name,
         "video": item.get("video"),
@@ -555,6 +553,7 @@ def analyze_one_mode(
         "grid_cols": grid_cols,
         "system_tokens": system_size,
         "vision_tokens": vis_tokens,
+        "vision_tokens_kept": cache_after_prefill - system_size,
         "question_tokens": n_q,
         "cache_len": cache_len,
         "cache_after_prefill": cache_after_prefill,

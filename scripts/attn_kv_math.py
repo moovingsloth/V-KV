@@ -163,6 +163,33 @@ def token_metadata(
     return out
 
 
+def compressed_token_metadata(
+    system_size: int,
+    cache_after_prefill: int,
+    cache_len: int,
+    rope_pos: torch.Tensor | None,
+) -> dict[str, torch.Tensor]:
+    """Token types for a cache shortened by eviction (InfiniPot-V).
+
+    The compressed cache keeps the layout [system | kept vision | question]: the
+    compressor concatenates the untouched system prefix with the kept vision KV,
+    and the question is appended after prefill. Types are recoverable from those
+    bounds; frame/row/col are not (kept indices are not returned), so they stay -1.
+    """
+    if not 0 < system_size <= cache_after_prefill <= cache_len:
+        raise ValueError(
+            f"bad compressed layout: system {system_size}, after prefill {cache_after_prefill}, cache {cache_len}"
+        )
+    ttype = torch.full((cache_len,), TOKEN_TEXT, dtype=torch.int8)
+    ttype[:system_size] = TOKEN_SYSTEM
+    ttype[system_size:cache_after_prefill] = TOKEN_VISION
+    minus = torch.full((cache_len,), -1, dtype=torch.int32)
+    out = {"type": ttype, "frame": minus.clone(), "row": minus.clone(), "col": minus.clone()}
+    if rope_pos is not None:
+        out["rope_pos"] = rope_pos[:, 0, :cache_len].cpu() if rope_pos.ndim == 3 else rope_pos[:, :cache_len].cpu()
+    return out
+
+
 def segment_mass_and_entropy(attn_row: torch.Tensor, token_type: torch.Tensor) -> dict[str, torch.Tensor]:
     """Per-head mass on system / vision / text tokens and Shannon entropy (nats) of a [Hq, L] attention row."""
     if attn_row.ndim != 2 or token_type.ndim != 1 or attn_row.shape[1] != token_type.shape[0]:
