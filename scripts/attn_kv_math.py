@@ -1,0 +1,221 @@
+"""CPU-safe helpers for layer/head attention maps and KV distributions.
+
+All functions run on whatever device the tensors are on. Unit tests use small
+CPU tensors and compare the chunked softmax against a full-matrix reference.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Iterable
+
+import torch
+import torch.nn.functional as F
+
+TOKEN_SYSTEM, TOKEN_VISION, TOKEN_TEXT = 0, 1, 2
+QUANTILES = (0.0, 0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99, 1.0)
+
+
+def kv_group_repeat(k: torch.Tensor, n_q_heads: int) -> torch.Tensor:
+    """Repeat KV heads so K/V align with query heads (GQA). k: [Hkv, L, D] -> [Hq, L, D]."""
+    n_kv = k.shape[0]
+    if n_kv == n_q_heads:
+        return k
+    if n_q_heads % n_kv != 0:
+        raise ValueError(f"query heads {n_q_heads} must be a multiple of KV heads {n_kv}")
+    return k.repeat_interleave(n_q_heads // n_kv, dim=0)
+
+
+def chunked_attn_weights(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    scale: float | None = None,
+    q_chunk: int = 128,
+    k_tile: int = 4096,
+    causal: bool = False,
+    q_offset: int = 0,
+) -> torch.Tensor:
+    """softmax(Q K^T / sqrt(d)) in tiles so a long L does not allocate an N×N matrix at once.
+
+    q: [Hq, Q, D], k: [Hkv, L, D] (Hkv may be smaller than Hq; GQA is expanded here).
+    Returns float32 weights [Hq, Q, L]. If causal, key positions > q_offset + i are masked.
+    """
+    if q.ndim != 3 or k.ndim != 3:
+        raise ValueError(f"expected q [Hq,Q,D] and k [Hkv,L,D], got {tuple(q.shape)} {tuple(k.shape)}")
+    if q.shape[-1] != k.shape[-1]:
+        raise ValueError(f"head dim mismatch: q {tuple(q.shape)} k {tuple(k.shape)}")
+    if q_chunk < 1 or k_tile < 1:
+        raise ValueError("q_chunk and k_tile must be >= 1")
+
+    hq, n_q, head_dim = q.shape
+    length = k.shape[1]
+    k_aligned = kv_group_repeat(k, hq)
+    if scale is None:
+        scale = 1.0 / math.sqrt(head_dim)
+
+    out = torch.empty(hq, n_q, length, dtype=torch.float32, device=q.device)
+    qf = q.float()
+    kf = k_aligned.float()
+    for qs in range(0, n_q, q_chunk):
+        qe = min(n_q, qs + q_chunk)
+        qc = qf[:, qs:qe]
+        logits = torch.empty(hq, qe - qs, length, dtype=torch.float32, device=q.device)
+        for ks in range(0, length, k_tile):
+            ke = min(length, ks + k_tile)
+            logits[:, :, ks:ke] = torch.matmul(qc, kf[:, ks:ke].transpose(-1, -2)) * scale
+        if causal:
+            q_pos = torch.arange(qs, qe, device=q.device) + q_offset
+            k_pos = torch.arange(length, device=q.device)
+            logits = logits.masked_fill(k_pos[None, None, :] > q_pos[None, :, None], float("-inf"))
+        out[:, qs:qe] = F.softmax(logits, dim=-1)
+    return out
+
+
+def block_average_map(attn: torch.Tensor, n_bins: int = 256, q_offset: int = 0, total_len: int | None = None) -> torch.Tensor:
+    """Downsample attention [Hq, Q, L] to a [Hq, n_bins, n_bins] mean over position bins.
+
+    q_offset / total_len place this query slice into a global [0, total_len) axis
+    (for accumulating prefill chunks). Empty bins are 0.
+    """
+    if attn.ndim != 3:
+        raise ValueError(f"expected [Hq,Q,L], got {tuple(attn.shape)}")
+    if n_bins < 1:
+        raise ValueError("n_bins must be >= 1")
+    hq, n_q, length = attn.shape
+    total = length if total_len is None else total_len
+    if total < 1:
+        raise ValueError("total_len must be >= 1")
+    q_pos = torch.arange(n_q, device=attn.device) + q_offset
+    k_pos = torch.arange(length, device=attn.device)
+    q_bin = torch.div(q_pos * n_bins, total, rounding_mode="floor").clamp(0, n_bins - 1)
+    k_bin = torch.div(k_pos * n_bins, total, rounding_mode="floor").clamp(0, n_bins - 1)
+    flat_idx = q_bin[:, None] * n_bins + k_bin[None, :]  # [Q, L]
+    sums = torch.zeros(hq, n_bins * n_bins, dtype=torch.float64, device=attn.device)
+    counts = torch.zeros(n_bins * n_bins, dtype=torch.float64, device=attn.device)
+    idx = flat_idx.reshape(-1)
+    ones = torch.ones(n_q * length, dtype=torch.float64, device=attn.device)
+    counts.scatter_add_(0, idx, ones)
+    for h in range(hq):
+        sums[h].scatter_add_(0, idx, attn[h].reshape(-1).double())
+    safe = counts.clamp_min(1.0)
+    out = (sums / safe).float().view(hq, n_bins, n_bins)
+    out = torch.where(counts.view(1, n_bins, n_bins) > 0, out, torch.zeros_like(out))
+    return out
+
+
+def accumulate_block_map(
+    acc_sum: torch.Tensor,
+    acc_count: torch.Tensor,
+    attn: torch.Tensor,
+    n_bins: int,
+    q_offset: int,
+    total_len: int,
+) -> None:
+    """Add a [Hq, Q, L] chunk into running [Hq, n_bins, n_bins] sums and [n_bins, n_bins] counts."""
+    hq, n_q, length = attn.shape
+    q_pos = torch.arange(n_q, device=attn.device) + q_offset
+    k_pos = torch.arange(length, device=attn.device)
+    q_bin = torch.div(q_pos * n_bins, total_len, rounding_mode="floor").clamp(0, n_bins - 1)
+    k_bin = torch.div(k_pos * n_bins, total_len, rounding_mode="floor").clamp(0, n_bins - 1)
+    flat_idx = (q_bin[:, None] * n_bins + k_bin[None, :]).reshape(-1)
+    ones = torch.ones(n_q * length, dtype=acc_count.dtype, device=attn.device)
+    acc_count.view(-1).scatter_add_(0, flat_idx, ones)
+    for h in range(hq):
+        acc_sum[h].view(-1).scatter_add_(0, flat_idx, attn[h].reshape(-1).to(acc_sum.dtype))
+
+
+def finalize_block_map(acc_sum: torch.Tensor, acc_count: torch.Tensor) -> torch.Tensor:
+    """Mean map [Hq, B, B] from running sums; empty bins stay 0."""
+    safe = acc_count.clamp_min(1)
+    out = (acc_sum / safe.unsqueeze(0)).to(torch.float32)
+    return torch.where(acc_count.unsqueeze(0) > 0, out, torch.zeros_like(out))
+
+
+def token_metadata(
+    input_ids: torch.Tensor,
+    video_token_id: int,
+    system_size: int,
+    grid_rows: int,
+    grid_cols: int,
+    rope_pos: torch.Tensor | None,
+    cache_len: int,
+) -> dict[str, torch.Tensor]:
+    """Per cache position: type, frame, row, col, optional M-RoPE ids (same convention as dump_kv_analysis)."""
+    ids = input_ids[0, :cache_len].cpu()
+    is_vis = ids == video_token_id
+    ttype = torch.full((cache_len,), TOKEN_TEXT, dtype=torch.int8)
+    ttype[:system_size] = TOKEN_SYSTEM
+    ttype[is_vis] = TOKEN_VISION
+    frame = torch.full((cache_len,), -1, dtype=torch.int32)
+    row, col = frame.clone(), frame.clone()
+    vis_idx = torch.arange(int(is_vis.sum()), dtype=torch.int32)
+    tokens_per_frame = grid_rows * grid_cols
+    if tokens_per_frame <= 0:
+        raise ValueError(f"grid_rows * grid_cols must be > 0, got {grid_rows} x {grid_cols}")
+    if int(is_vis.sum()) % tokens_per_frame != 0:
+        raise ValueError(f"vision token count {int(is_vis.sum())} is not divisible by {tokens_per_frame}")
+    frame[is_vis] = vis_idx // tokens_per_frame
+    row[is_vis] = (vis_idx % tokens_per_frame) // grid_cols
+    col[is_vis] = vis_idx % grid_cols
+    out = {"type": ttype, "frame": frame, "row": row, "col": col}
+    if rope_pos is not None:
+        out["rope_pos"] = rope_pos[:, 0, :cache_len].cpu() if rope_pos.ndim == 3 else rope_pos[:, :cache_len].cpu()
+    return out
+
+
+def segment_mass_and_entropy(attn_row: torch.Tensor, token_type: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Per-head mass on system / vision / text tokens and Shannon entropy (nats) of a [Hq, L] attention row."""
+    if attn_row.ndim != 2 or token_type.ndim != 1 or attn_row.shape[1] != token_type.shape[0]:
+        raise ValueError(f"shape mismatch: attn {tuple(attn_row.shape)} type {tuple(token_type.shape)}")
+    typ = token_type.to(attn_row.device)
+    masses = torch.stack(
+        [
+            attn_row[:, typ == TOKEN_SYSTEM].sum(dim=-1) if (typ == TOKEN_SYSTEM).any() else torch.zeros(attn_row.shape[0], device=attn_row.device),
+            attn_row[:, typ == TOKEN_VISION].sum(dim=-1) if (typ == TOKEN_VISION).any() else torch.zeros(attn_row.shape[0], device=attn_row.device),
+            attn_row[:, typ == TOKEN_TEXT].sum(dim=-1) if (typ == TOKEN_TEXT).any() else torch.zeros(attn_row.shape[0], device=attn_row.device),
+        ],
+        dim=-1,
+    )
+    p = attn_row.clamp_min(1e-12)
+    entropy = -(p * p.log()).sum(dim=-1)
+    return {"mass_system_vision_text": masses, "entropy": entropy}
+
+
+def kv_distribution(x: torch.Tensor, n_samples: int = 20000, seed: int = 0) -> dict[str, torch.Tensor]:
+    """Channel abs mean/max, token L2, quantiles, and a random value sample. x: [H, L, D]."""
+    if x.ndim != 3:
+        raise ValueError(f"expected [H, L, D], got {tuple(x.shape)}")
+    xf = x.float()
+    absx = xf.abs()
+    tok_l2 = torch.linalg.vector_norm(xf, dim=-1)
+    q = torch.tensor(QUANTILES, dtype=torch.float32)
+    chan_abs_q = torch.quantile(absx.reshape(absx.shape[0], absx.shape[1], -1), q, dim=1).permute(1, 0, 2)
+    # quantile over tokens -> [n_q, H, D] then permute to [H, n_q, D]
+    tok_l2_q = torch.quantile(tok_l2, q.to(tok_l2.device), dim=-1).permute(1, 0)  # [H, n_q]
+    h, length, dim = xf.shape
+    flat = xf.reshape(h, -1)
+    n = min(int(n_samples), flat.shape[1])
+    g = torch.Generator(device="cpu")
+    g.manual_seed(seed)
+    idx = torch.randint(0, flat.shape[1], (h, n), generator=g)
+    samples = flat.cpu().gather(1, idx)
+    return {
+        "chan_absmean": absx.mean(dim=1).cpu(),
+        "chan_absmax": absx.amax(dim=1).cpu(),
+        "token_l2": tok_l2.cpu(),
+        "token_l2_quantiles": tok_l2_q.cpu(),
+        "quantile_levels": q,
+        "chan_abs_quantiles": chan_abs_q.cpu(),
+        "samples": samples,
+    }
+
+
+def segment_bounds(system_size: int, vision_tokens: int, question_tokens: int) -> dict[str, int]:
+    return {
+        "system_start": 0,
+        "system_end": system_size,
+        "vision_start": system_size,
+        "vision_end": system_size + vision_tokens,
+        "question_start": system_size + vision_tokens,
+        "question_end": system_size + vision_tokens + question_tokens,
+    }
