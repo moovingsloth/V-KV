@@ -385,5 +385,196 @@ class TestQtfig2Hook(unittest.TestCase):
             hooks.setup_qtfig2([5], torch.tensor([1, 3]), 10, 4, 8)
 
 
+def _fake_hooks(n_layers=3):
+    from types import SimpleNamespace
+    mods = [SimpleNamespace(name=f"attn{i}") for i in range(n_layers)]
+    layers = [SimpleNamespace(self_attn=m) for m in mods]
+    model = SimpleNamespace(model=SimpleNamespace(language_model=SimpleNamespace(layers=layers)))
+    return dump.AttentionHooks(model, collect_attn2d=False), mods, model
+
+
+def _qkv(n_layers, hq, hkv, n, dim, seed):
+    g = torch.Generator().manual_seed(seed)
+    q = torch.randn(n_layers, hq, n, dim, generator=g)
+    k = torch.randn(n_layers, hkv, n, dim, generator=g)
+    v = torch.randn(n_layers, hkv, n, dim, generator=g)
+    prob = torch.stack([_full_attn(q[i], k[i], causal=True) for i in range(n_layers)])          # [L, Hq, N, N]
+    out = torch.stack([torch.matmul(prob[i], _hf_repeat_kv(v[i], hq // hkv)) for i in range(n_layers)])  # [L, Hq, N, D]
+    return q, k, v, prob, out
+
+
+class TestQtVdimMath(unittest.TestCase):
+    def test_output_is_prob_times_v(self):
+        # (3) o_i = sum_j a_ij v_j, rebuilt from fake (1) probs and (2) V of one head
+        g = torch.Generator().manual_seed(11)
+        prob = torch.softmax(torch.randn(76, 300, generator=g), dim=-1)
+        v = torch.randn(300, 128, generator=g)
+        o = torch.einsum("ij,jd->id", prob.double(), v.double()).float()
+        got = math_mod.head_attn_output(prob, v)
+        self.assertEqual(got.shape, (76, 128))
+        self.assertTrue(torch.allclose(got, o, atol=1e-5))
+        stats = math_mod.check_head_output(prob.half(), v.half(), o.half(), rel_tol=0.01)
+        self.assertLess(stats["rel_l2_err"], 0.01)
+
+    def test_check_rejects_wrong_output(self):
+        g = torch.Generator().manual_seed(12)
+        prob = torch.softmax(torch.randn(5, 40, generator=g), dim=-1)
+        v = torch.randn(40, 8, generator=g)
+        o = prob @ v
+        with self.assertRaises(AssertionError):
+            math_mod.check_head_output(prob, v, o + 0.5 * o.norm() / o.numel() ** 0.5)
+        with self.assertRaises(AssertionError):  # rows that do not sum to 1
+            math_mod.check_head_output(prob * 0.9, v, (prob * 0.9) @ v)
+        with self.assertRaises(ValueError):
+            math_mod.head_attn_output(prob, v[:-1])
+
+    def test_raw_bytes_needle11(self):
+        b = math_mod.qt_vdim_raw_bytes(28, 28, 76, 50011, 128, 28)
+        self.assertEqual(b["prob"], 28 * 28 * 76 * 50011 * 2)  # ~5.96 GB with every head
+        self.assertEqual(b["v"], 28 * 50011 * 128 * 2)
+        self.assertEqual(b["attn_out_head"], 28 * 76 * 128 * 2)
+        self.assertEqual(math_mod.qt_vdim_raw_bytes(28, 1, 76, 50011, 128, 28)["prob"], 28 * 76 * 50011 * 2)
+
+
+class TestQtVdimHook(unittest.TestCase):
+    def test_question_rows_every_layer(self):
+        n_layers, hq, hkv, dim, n, n_q = 3, 28, 4, 8, 30, 6
+        q, k, v, prob, out = _qkv(n_layers, hq, hkv, n, dim, seed=13)
+        hooks, mods, _ = _fake_hooks(n_layers)
+        q_start = n - n_q
+        pos = torch.arange(q_start, n)
+        hooks.setup_qt_vdim(pos, n, hq, dim, list(range(hq)), row_chunk=4, k_tile=7)
+        for mode, (s, e) in (("prefill", (0, 11)), ("prefill", (11, q_start)), ("text", (q_start, n))):
+            hooks.mode = mode
+            for li, m in enumerate(mods):
+                o = (out[li][:, s:e].transpose(0, 1).unsqueeze(0), None)  # [1, S, Hq, D]
+                hooks.record_qt_vdim(m, q[li][None, :, s:e], k[li][None, :, :e], o, None)
+        hooks.mode = None
+        qv = hooks.qv
+        head, kv_head = 14, 14 // (hq // hkv)
+        self.assertEqual(kv_head, 2)
+        for li in range(n_layers):
+            self.assertTrue(bool(qv["rows_done"][li].all()))
+            self.assertTrue(torch.allclose(qv["prob"][li].float(), prob[li][:, pos].transpose(0, 1), atol=1e-3))
+            self.assertTrue(torch.allclose(qv["out"][li].float(), out[li][:, pos].transpose(0, 1), atol=2e-3))
+            # (3) == (1) @ (2) on the saved fp16 arrays
+            stats = math_mod.check_head_output(qv["prob"][li][:, head], v[li][kv_head].half(), qv["out"][li][:, head],
+                                               rel_tol=0.01)
+            self.assertLess(stats["rel_l2_err"], 0.01)
+
+    def test_subset_heads(self):
+        n_layers, hq, hkv, dim, n = 2, 28, 4, 8, 20
+        q, k, _v, prob, out = _qkv(n_layers, hq, hkv, n, dim, seed=14)
+        hooks, mods, _ = _fake_hooks(n_layers)
+        pos = torch.arange(15, n)
+        hooks.setup_qt_vdim(pos, n, hq, dim, [14], row_chunk=2)
+        hooks.mode = "text"
+        for li, m in enumerate(mods):
+            hooks.record_qt_vdim(m, q[li][None, :, 15:], k[li][None], (out[li][:, 15:].transpose(0, 1)[None], None), None)
+        self.assertEqual(tuple(hooks.qv["prob"][0].shape), (5, 1, n))
+        self.assertTrue(torch.allclose(hooks.qv["prob"][1][:, 0].float(), prob[1][14, 15:], atol=1e-3))
+
+    def test_rejects_bad_setup(self):
+        hooks, _, _ = _fake_hooks()
+        with self.assertRaises(ValueError):
+            hooks.setup_qt_vdim(torch.tensor([3, 1]), 10, 4, 8, [0])
+        with self.assertRaises(ValueError):
+            hooks.setup_qt_vdim(torch.tensor([1, 3]), 10, 4, 8, [4])
+
+
+class TestQtVdimEndToEnd(unittest.TestCase):
+    """analyze_qt_vdim with a fake model/cache: prefill chunks + question forward, checks, files, meta."""
+
+    def _run(self, out_dir, corrupt_layer=None, prob_heads=None):
+        from types import SimpleNamespace
+        n_layers, hq, hkv, dim = 2, 28, 4, 8
+        vid, frames, rows, cols = 99, 2, 2, 3
+        ids = [1, 2, 3, 98] + [vid] * (frames * rows * cols) + [97, 4, 5, 6, 7, 8]
+        input_ids = torch.tensor([ids])
+        n = len(ids)
+        q_start = 4 + frames * rows * cols
+        q, k, v, prob, out = _qkv(n_layers, hq, hkv, n, dim, seed=15)
+        if corrupt_layer is not None:
+            out[corrupt_layer, 14] += 1.0
+        hooks, mods, model = _fake_hooks(n_layers)
+        model.config = SimpleNamespace(video_token_id=vid, text_config=SimpleNamespace(
+            num_attention_heads=hq, num_key_value_heads=hkv, hidden_size=hq * dim))
+
+        class Cache:
+            def __init__(self):
+                self.len = 0
+                self.layers = [SimpleNamespace(values=v[i][None]) for i in range(n_layers)]
+
+            def get_seq_length(self):
+                return self.len
+
+        def run_rows(cache, s, e):
+            for li, m in enumerate(mods):
+                o = (out[li][:, s:e].transpose(0, 1).unsqueeze(0), None)
+                hooks.record_qt_vdim(m, q[li][None, :, s:e], k[li][None, :, :e], o, None)
+            cache.len = e
+
+        def prefill(inputs, input_ids_, cache, system_size, *rest):
+            cache = Cache()  # stands in for the DynamicCache the real prefill fills
+            for s, e in ((0, 7), (7, q_start)):
+                run_rows(cache, s, e)
+            return cache, torch.zeros(3, 1, q_start, dtype=torch.long)
+
+        class Model:
+            config = model.config
+
+            def __call__(self, post, past_key_values=None, position_ids=None):
+                run_rows(past_key_values, q_start, n)
+
+        ev = SimpleNamespace(model=Model(), _block_wise_prefill=prefill)
+        inputs = {"input_ids": input_ids, "video_grid_thw": torch.tensor([[frames, rows * 2, cols * 2]])}
+        meta = dump.analyze_qt_vdim(ev, hooks, inputs, {"video": "fake.mp4", "dataset": "mlvu"}, out_dir,
+                                    head=14, prob_heads=prob_heads, row_chunk=3, k_tile=5, formatted_question="Q?")
+        return meta, prob, v, out, q_start, n
+
+    def test_files_meta_and_reload(self):
+        import tempfile
+
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            meta, _prob, v, _out, q_start, n = self._run(d)
+            self.assertEqual(meta["question_start"], q_start)
+            self.assertEqual(meta["question_tokens"], n - q_start)
+            self.assertEqual((meta["head"], meta["kv_head"]), (14, 2))
+            self.assertTrue(meta["prob_heads_all"])
+            self.assertIn("commit", meta["repo"])
+            with open(os.path.join(d, "meta.json")) as f:
+                self.assertEqual(json.load(f)["arrays"]["qt_vdim.npz:v"]["shape"], [2, n, 8])
+            self.assertEqual(sorted(os.listdir(d)), sorted(dump.qt_vdim_file_names(2) + ["meta.json"]))
+            z = np.load(os.path.join(d, "qt_vdim.npz"))
+            self.assertEqual(z["v"].shape, (2, n, 8))
+            self.assertEqual(z["v"].dtype, np.float16)
+            self.assertEqual(z["attn_out"].shape, (2, n - q_start, 8))
+            for li in range(2):
+                p = np.load(os.path.join(d, f"qt_prob_L{li:02d}.npz"))["prob"]
+                self.assertEqual(p.shape, (n - q_start, 28, n))
+                self.assertEqual(p.dtype, np.float16)
+                # (3) rebuilt from the saved (1) and (2)
+                recon = p[:, 14].astype(np.float32) @ z["v"][li].astype(np.float32)
+                self.assertTrue(np.allclose(recon, z["attn_out"][li].astype(np.float32), atol=5e-3))
+                self.assertTrue(np.allclose(z["v"][li], v[li][2].numpy(), atol=2e-3))
+
+    def test_head14_only(self):
+        import tempfile
+
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            meta, *_ = self._run(d, prob_heads=[14])
+            self.assertFalse(meta["prob_heads_all"])
+            self.assertEqual(np.load(os.path.join(d, "qt_prob_L00.npz"))["prob"].shape[1], 1)
+
+    def test_mismatch_writes_nothing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(AssertionError):
+                self._run(d, corrupt_layer=1)
+            self.assertEqual(os.listdir(d), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -385,3 +385,56 @@ def qtfig2_check_rows(query_kind: torch.Tensor, per_kind: int = 3) -> list[int]:
     if n:
         idx.add(n - 1)
     return sorted(idx)
+
+
+# --- Question-token attention / V / per-head output dump (qt_vdim, 2026-11-17) ---
+
+
+def head_attn_output(prob: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Attention output of one query head: o[r] = sum_k prob[r, k] * v[k].
+
+    prob: [R, N] softmax rows of that head; v: [N, D] values of the KV head it reads
+    (query head h reads KV head h // (Hq // Hkv)). Returns float32 [R, D].
+    """
+    if prob.ndim != 2 or v.ndim != 2 or prob.shape[1] != v.shape[0]:
+        raise ValueError(f"shape mismatch prob {tuple(prob.shape)} v {tuple(v.shape)}")
+    return torch.matmul(prob.float(), v.float())
+
+
+def output_match(recon: torch.Tensor, stored: torch.Tensor) -> dict[str, float]:
+    """Relative L2 and max-abs error between a recomputed and a stored attention output."""
+    if recon.shape != stored.shape:
+        raise ValueError(f"shape mismatch recon {tuple(recon.shape)} stored {tuple(stored.shape)}")
+    r, s = recon.float(), stored.float()
+    diff = r - s
+    return {
+        "rel_l2_err": float(diff.norm() / s.norm().clamp_min(1e-12)),
+        "max_abs_err": float(diff.abs().max()) if diff.numel() else 0.0,
+        "finite": bool(torch.isfinite(r).all()) and bool(torch.isfinite(s).all()),
+    }
+
+
+def check_head_output(prob_h: torch.Tensor, v_h: torch.Tensor, out_h: torch.Tensor, rel_tol: float = 0.05) -> dict:
+    """Assert out_h == prob_h @ v_h (relative L2 <= rel_tol) and that prob rows sum to 1.
+
+    prob_h: [R, N], v_h: [N, D], out_h: [R, D]. Raises AssertionError on mismatch; returns the stats.
+    """
+    stats = output_match(head_attn_output(prob_h, v_h), out_h)
+    sums = prob_h.float().sum(-1)
+    stats.update({"rel_tol": float(rel_tol), "prob_row_sum_min": float(sums.min()), "prob_row_sum_max": float(sums.max())})
+    assert stats["finite"], f"non-finite values: {stats}"
+    assert stats["rel_l2_err"] <= rel_tol, f"o != P·V: {stats}"
+    assert abs(stats["prob_row_sum_min"] - 1) <= 0.02 and abs(stats["prob_row_sum_max"] - 1) <= 0.02, \
+        f"prob rows do not sum to 1: {stats}"
+    return stats
+
+
+def qt_vdim_raw_bytes(n_layers: int, n_prob_heads: int, n_rows: int, n_keys: int, head_dim: int,
+                      n_q_heads: int, itemsize: int = 2) -> dict[str, int]:
+    """Uncompressed sizes of the qt_vdim arrays (fp16 by default)."""
+    return {
+        "prob": n_layers * n_prob_heads * n_rows * n_keys * itemsize,
+        "v": n_layers * n_keys * head_dim * itemsize,
+        "attn_out_head": n_layers * n_rows * head_dim * itemsize,
+        "attn_out_all_heads": n_layers * n_rows * n_q_heads * head_dim * itemsize,
+    }

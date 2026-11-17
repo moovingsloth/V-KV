@@ -32,6 +32,11 @@ tiles, because SDPA/FlashAttention do not return weights. Queries of the
 question tokens are captured at the question forward; keys come from the
 FP16 cache (post-M-RoPE). Pre-RoPE K is recorded by wrapping
 apply_multimodal_rotary_pos_emb.
+
+--qt_vdim (Full KV only) instead writes, for every layer, the softmax rows of
+all question tokens (qt_prob_LXX.npz, [Q, Hq, N] fp16), the cache V of one KV
+head and the per-head attention output before o_proj (qt_vdim.npz), and checks
+o == P·V for --qt_vdim_head on every layer before saving (scripts/dump_qt_vdim.sbatch).
 """
 
 from __future__ import annotations
@@ -60,6 +65,7 @@ from attn_kv_math import (  # noqa: E402
     TOKEN_VISION,
     accumulate_block_map,
     attn_output_from_probs,
+    check_head_output,
     chunked_attn_weights,
     compressed_token_metadata,
     finalize_block_map,
@@ -67,6 +73,7 @@ from attn_kv_math import (  # noqa: E402
     parse_index_ranges,
     qtfig2_check_rows,
     qtfig2_query_positions,
+    qt_vdim_raw_bytes,
     segment_bounds,
     selected_attn_rows,
     segment_mass_and_entropy,
@@ -219,6 +226,7 @@ class AttentionHooks:
         self._orig_attn = {}
         self._rope_wrapped = []
         self.qt = None  # Figure-2 style dump state (setup_qtfig2)
+        self.qv = None  # question-token probs / per-head output state (setup_qt_vdim)
         self.capture_pre_rope = True
 
     def reset(self):
@@ -328,6 +336,68 @@ class AttentionHooks:
             qt["rows_done"][layer][rs:re_] = True
             del probs
 
+    def setup_qt_vdim(self, query_pos: torch.Tensor, total_len: int, n_heads: int, head_dim: int,
+                      prob_heads: list[int], row_chunk: int = 16, k_tile: int = 8192):
+        """Buffers for question-token rows on every layer: probs [R, len(prob_heads), N], output [R, Hq, D]."""
+        pos = query_pos.to(torch.int64).cpu()
+        if pos.numel() == 0 or bool((pos[1:] <= pos[:-1]).any()) or int(pos[-1]) >= total_len or int(pos[0]) < 0:
+            raise ValueError("query_pos must be sorted, unique and inside [0, total_len)")
+        heads = [int(h) for h in prob_heads]
+        if not heads or sorted(set(heads)) != heads or heads[0] < 0 or heads[-1] >= n_heads:
+            raise ValueError(f"prob_heads must be sorted unique heads in 0..{n_heads - 1}, got {prob_heads}")
+        n_rows = int(pos.numel())
+        n = self.n_layers
+        self.qv = {
+            "pos": pos,
+            "total_len": int(total_len),
+            "heads": heads,
+            "row_chunk": int(row_chunk),
+            "k_tile": int(k_tile),
+            "prob": [torch.zeros(n_rows, len(heads), total_len, dtype=torch.float16) for _ in range(n)],
+            "out": [torch.zeros(n_rows, n_heads, head_dim, dtype=torch.float16) for _ in range(n)],
+            "rows_done": [torch.zeros(n_rows, dtype=torch.bool) for _ in range(n)],
+        }
+
+    def record_qt_vdim(self, module, query, key, out, scaling):
+        qv = self.qv
+        if qv is None or self.mode is None:
+            return
+        layer = self.layer_of.get(id(module))
+        if layer is None:
+            return
+        attn_output = out[0] if isinstance(out, (tuple, list)) else out
+        n_heads, n_new = query.shape[1], query.shape[2]
+        length = key.shape[2]
+        q_start = length - n_new
+        if length > qv["total_len"] or q_start < 0:
+            raise RuntimeError(f"qt_vdim layer {layer}: key length {length} / new {n_new} outside N={qv['total_len']}")
+        pos = qv["pos"]
+        lo = int(torch.searchsorted(pos, q_start))
+        hi = int(torch.searchsorted(pos, length))
+        if hi <= lo:
+            return
+        if tuple(attn_output.shape[:3]) != (1, n_new, n_heads):
+            raise RuntimeError(f"qt_vdim layer {layer}: unexpected attention output shape {tuple(attn_output.shape)}")
+        local_all = (pos[lo:hi] - q_start).to(attn_output.device)
+        # attention output before o_proj, [B, S, Hq, D] -> rows [r, Hq, D]
+        qv["out"][layer][lo:hi] = attn_output[0].index_select(0, local_all).detach().to("cpu", dtype=torch.float16)
+        scale = float(scaling) if scaling is not None else (1.0 / (query.shape[-1] ** 0.5))
+        q0, k0 = query[0], key[0]
+        heads = torch.tensor(qv["heads"], device=q0.device)
+        all_heads = len(qv["heads"]) == n_heads
+        step = qv["row_chunk"]
+        for rs in range(lo, hi, step):
+            re_ = min(hi, rs + step)
+            rows = pos[rs:re_]
+            local = (rows - q_start).to(q0.device)
+            probs = selected_attn_rows(q0.index_select(1, local), k0, rows, scale=scale,
+                                       row_chunk=step, k_tile=qv["k_tile"])  # [r, Hq, length] fp32
+            if not all_heads:
+                probs = probs.index_select(1, heads)
+            qv["prob"][layer][rs:re_, :, :length] = probs.to("cpu", dtype=torch.float16)
+            qv["rows_done"][layer][rs:re_] = True
+            del probs
+
     def record_pre_rope(self, k):
         # k: [B, Hkv, S, D] new tokens, pre-RoPE
         if self.mode is None or not self.capture_pre_rope:
@@ -356,6 +426,7 @@ class AttentionHooks:
                 self.record_attn(module, query, key, scaling)
                 out = _original(module, query, key, value, attention_mask, *args, **kwargs)
                 self.record_qtfig2(module, query, key, out, scaling)
+                self.record_qt_vdim(module, query, key, out, scaling)
                 return out
 
             AttentionInterface.register(name, forward)
@@ -866,6 +937,245 @@ def analyze_qtfig2(
     return meta
 
 
+QT_VDIM_META = "meta.json"
+QT_VDIM_KIND = "qt_vdim (question-token attention probs / V of one KV head / per-head output, all layers)"
+
+
+def qt_vdim_file_names(n_layers: int) -> list[str]:
+    return [f"qt_prob_L{layer:02d}.npz" for layer in range(n_layers)] + ["qt_vdim.npz"]
+
+
+def analyze_qt_vdim(
+    ev,
+    hooks: AttentionHooks,
+    inputs,
+    item: dict,
+    out_dir: str,
+    *,
+    head: int,
+    prob_heads: list[int] | None,
+    row_chunk: int,
+    k_tile: int,
+    formatted_question: str,
+    rel_tol: float = 0.05,
+) -> dict:
+    """Question-token attention dump on the Full-KV cache, every layer.
+
+    Writes, for each layer l, qt_prob_L{l:02d}.npz with
+      prob        [Q, Hp, N] fp16  causal softmax rows of the Q question tokens (Hp = prob_heads)
+    and qt_vdim.npz with
+      v           [L, N, D] fp16   cache V of KV head head // gqa_group (no RoPE on V)
+      attn_out    [L, Q, D] fp16   attention output of query head `head` before o_proj (FA-2, bf16 -> fp16)
+      attn_out_all_heads [L, Q, Hq, D] fp16  same for every query head
+      query_pos [Q], prob_heads [Hp], token_type [N], token_frame [N]
+    plus meta.json (question_start, token counts, head, shapes, dtypes, checks, commit).
+    Before anything is saved, every layer is checked: attn_out == prob[:, head] @ v
+    (relative L2 <= rel_tol, rows sum to 1); with all heads stored, every head is checked
+    against the full cache V as well. A failed check raises and writes nothing.
+    """
+    model = ev.model
+    input_ids = inputs["input_ids"]
+    vid = model.config.video_token_id
+    frames = int(inputs["video_grid_thw"][0, 0].item())
+    merge = 2
+    grid_rows = int(inputs["video_grid_thw"][0, 1].item() // merge)
+    grid_cols = int(inputs["video_grid_thw"][0, 2].item() // merge)
+    mask_idx = (input_ids[0] == vid).nonzero(as_tuple=True)[0]
+    system_size = int(input_ids[0, :mask_idx[0] - 1].shape[-1] + 1)
+    inst_size = int(input_ids[0, mask_idx[-1] + 2:].shape[-1] + 1)
+    tokens_per_frame = int((input_ids == vid).sum() // frames)
+    if tokens_per_frame != grid_rows * grid_cols:
+        raise RuntimeError(f"tokens_per_frame {tokens_per_frame} != {grid_rows}*{grid_cols}")
+    vis_tokens = frames * tokens_per_frame
+    post = input_ids[:, mask_idx[-1] + 1:]
+    n_q = int(post.shape[1])
+    total_len = system_size + vis_tokens + n_q
+    bounds = segment_bounds(system_size, vis_tokens, n_q)
+    q_start = bounds["question_start"]
+
+    cfg = getattr(model.config, "text_config", model.config)
+    n_q_heads = cfg.num_attention_heads
+    n_kv_heads = cfg.num_key_value_heads
+    head_dim = cfg.hidden_size // cfg.num_attention_heads
+    n_layers = hooks.n_layers
+    group = n_q_heads // n_kv_heads
+    if not 0 <= head < n_q_heads:
+        raise ValueError(f"head {head} outside 0..{n_q_heads - 1}")
+    kv_head = head // group
+    heads = list(range(n_q_heads)) if prob_heads is None else sorted({int(h) for h in prob_heads})
+    if head not in heads:
+        raise ValueError(f"prob_heads {heads} must include head {head} for the o = P·V check")
+    head_idx = heads.index(head)
+    query_pos = torch.arange(q_start, total_len, dtype=torch.int64)
+    raw = qt_vdim_raw_bytes(n_layers, len(heads), n_q, total_len, head_dim, n_q_heads)
+    print(f"qt_vdim: N={total_len} question_start={q_start} Q={n_q} layers={n_layers} head={head} kv_head={kv_head} "
+          f"prob_heads={len(heads)} raw_bytes={raw}", flush=True)
+
+    os.makedirs(out_dir, exist_ok=True)
+    restore_attn2d = hooks.collect_attn2d
+    hooks.collect_attn2d = False
+    hooks.total_len = total_len
+    hooks.reset()
+    restore_pre_rope = hooks.capture_pre_rope
+    hooks.capture_pre_rope = False
+    hooks.setup_qt_vdim(query_pos, total_len, n_q_heads, head_dim, heads, row_chunk=row_chunk, k_tile=k_tile)
+
+    hooks.mode = "prefill"
+    hooks.begin_forward()
+    t0 = time.time()
+    try:
+        with torch.inference_mode():
+            from transformers import DynamicCache
+            pkv, pos_full = ev._block_wise_prefill(
+                inputs, input_ids, DynamicCache(), system_size, inst_size,
+                tokens_per_frame, input_ids.shape[1] - system_size - inst_size, frames,
+            )
+    finally:
+        hooks.mode = None
+    prefill_s = time.time() - t0
+    cache_after_prefill = pkv.get_seq_length()
+    if cache_after_prefill != q_start:
+        raise RuntimeError(f"cache after prefill {cache_after_prefill} != question_start {q_start}: not a Full-KV cache")
+
+    pos = torch.arange(n_q, device=post.device).expand(1, -1)
+    pos = (pos + pos_full[0, 0, -1] + 1).unsqueeze(0).expand(3, -1, -1)
+    hooks.mode = "text"
+    hooks.begin_forward()
+    t1 = time.time()
+    try:
+        with torch.inference_mode():
+            _ = model(post, past_key_values=pkv, position_ids=pos)
+    finally:
+        hooks.mode = None
+    question_s = time.time() - t1
+    cache_len = pkv.get_seq_length()
+    if cache_len != total_len:
+        raise RuntimeError(f"cache_len {cache_len} != {total_len}")
+
+    qv = hooks.qv
+    # Check every layer before writing anything
+    t2 = time.time()
+    v_head = torch.empty(n_layers, total_len, head_dim, dtype=torch.float16)
+    checks: dict[str, dict] = {}
+    for layer in range(n_layers):
+        if not bool(qv["rows_done"][layer].all()):
+            raise RuntimeError(f"qt_vdim layer {layer}: {int((~qv['rows_done'][layer]).sum())} question rows missing")
+        v_dev = pkv.layers[layer].values[0].detach().to(dtype=torch.float16)  # [Hkv, N, D], the stored dtype
+        if tuple(v_dev.shape) != (n_kv_heads, total_len, head_dim):
+            raise RuntimeError(f"qt_vdim layer {layer}: cache V shape {tuple(v_dev.shape)}")
+        v_head[layer] = v_dev[kv_head].to("cpu")
+        prob_h = qv["prob"][layer][:, head_idx].to(v_dev.device)
+        chk = check_head_output(prob_h, v_dev[kv_head], qv["out"][layer][:, head].to(v_dev.device), rel_tol=rel_tol)
+        entry = {"head": chk}
+        if len(heads) == n_q_heads:
+            prob_all = qv["prob"][layer].to(v_dev.device)
+            recon = attn_output_from_probs(prob_all, v_dev)  # [Q, Hq, D]
+            stored = qv["out"][layer].to(v_dev.device).float()
+            rel_h = ((recon - stored).norm(dim=(0, 2)) / stored.norm(dim=(0, 2)).clamp_min(1e-12)).cpu()
+            sums = prob_all.float().sum(-1)
+            entry["all_heads"] = {"rel_l2_err_max": float(rel_h.max()), "worst_head": int(rel_h.argmax()),
+                                  "prob_row_sum_min": float(sums.min()), "prob_row_sum_max": float(sums.max())}
+            assert float(rel_h.max()) <= rel_tol and abs(float(sums.min()) - 1) <= 0.02 \
+                and abs(float(sums.max()) - 1) <= 0.02, f"qt_vdim layer {layer}: all-head P·V check failed {entry}"
+            del prob_all, recon, stored, sums
+        checks[str(layer)] = entry
+        del v_dev, prob_h
+    check_s = time.time() - t2
+    print(f"qt_vdim: all {n_layers} layers pass o == P·V (tol {rel_tol}); "
+          f"worst head-{head} rel_l2={max(c['head']['rel_l2_err'] for c in checks.values()):.3e}", flush=True)
+
+    tokens = token_metadata(input_ids, vid, system_size, grid_rows, grid_cols, None, cache_len)
+    files: dict[str, int] = {}
+    t3 = time.time()
+    for layer in range(n_layers):
+        name = f"qt_prob_L{layer:02d}.npz"
+        files[name] = _save_npz_atomic(os.path.join(out_dir, name), {
+            "prob": qv["prob"][layer],
+            "query_pos": query_pos,
+            "prob_heads": torch.tensor(heads),
+            "layer": torch.tensor(layer),
+        })
+        qv["prob"][layer] = None  # free host memory as we go
+        print(f"qt_vdim: wrote {name} ({files[name]} bytes)", flush=True)
+    out_all = torch.stack(qv["out"])  # [L, Q, Hq, D]
+    files["qt_vdim.npz"] = _save_npz_atomic(os.path.join(out_dir, "qt_vdim.npz"), {
+        "v": v_head,
+        "attn_out": out_all[:, :, head].contiguous(),
+        "attn_out_all_heads": out_all,
+        "query_pos": query_pos,
+        "prob_heads": torch.tensor(heads),
+        "token_type": tokens["type"],
+        "token_frame": tokens["frame"],
+        "head": torch.tensor(head),
+        "kv_head": torch.tensor(kv_head),
+    })
+    save_s = time.time() - t3
+
+    meta = {
+        "kind": QT_VDIM_KIND,
+        "video": item.get("video"),
+        "dataset": item.get("dataset"),
+        "question_id": item.get("question_id"),
+        "question": item.get("questions"),
+        "formatted_question": formatted_question,
+        "frames_sampled": frames,
+        "tokens_per_frame": tokens_per_frame,
+        "grid_rows": grid_rows,
+        "grid_cols": grid_cols,
+        "system_tokens": system_size,
+        "vision_tokens": vis_tokens,
+        "question_tokens": n_q,
+        "question_start": q_start,
+        "question_end": total_len,
+        "cache_len": cache_len,
+        "segment_bounds": bounds,
+        "layers": n_layers,
+        "query_heads": n_q_heads,
+        "kv_heads": n_kv_heads,
+        "head_dim": head_dim,
+        "gqa_group": group,
+        "head": head,
+        "kv_head": kv_head,
+        "gqa": "query head h uses KV head h // gqa_group",
+        "prob_heads": heads,
+        "prob_heads_all": len(heads) == n_q_heads,
+        "arrays": {
+            "qt_prob_LXX.npz:prob": {"shape": [n_q, len(heads), total_len], "dtype": "float16",
+                                     "layout": "prob[i, j, k] = softmax_k(q_i k_k / sqrt(D)) of question token i "
+                                               "(position question_start + i), head prob_heads[j]; causal, zeros "
+                                               "after the query position; recomputed in fp32 from the hooked "
+                                               "post-RoPE Q/K, stored fp16"},
+            "qt_vdim.npz:v": {"shape": [n_layers, total_len, head_dim], "dtype": "float16",
+                              "layout": f"v[l, k] = cache V of KV head {kv_head} (bf16 -> fp16, no RoPE)"},
+            "qt_vdim.npz:attn_out": {"shape": [n_layers, n_q, head_dim], "dtype": "float16",
+                                     "layout": f"o[l, i] = sum_k prob[i, head {head}, k] v[l, k], captured "
+                                               "from the attention interface before o_proj (bf16 -> fp16)"},
+            "qt_vdim.npz:attn_out_all_heads": {"shape": [n_layers, n_q, n_q_heads, head_dim], "dtype": "float16"},
+            "qt_vdim.npz:query_pos": {"shape": [n_q], "dtype": "int64"},
+            "qt_vdim.npz:token_type": {"shape": [total_len], "dtype": "int8", "values": "0 system, 1 vision, 2 text"},
+            "qt_vdim.npz:token_frame": {"shape": [total_len], "dtype": "int32"},
+        },
+        "raw_bytes": raw,
+        "pv_check": checks,
+        "files_bytes": files,
+        "timings_s": {"prefill": prefill_s, "question_forward": question_s, "check": check_s, "save": save_s},
+        "video_grid_thw": inputs["video_grid_thw"][0].tolist(),
+        "repo": git_state(ROOT),
+        "config": {"head": head, "prob_heads": heads, "rel_tol": rel_tol},
+    }
+    meta_tmp = os.path.join(out_dir, QT_VDIM_META + ".tmp")
+    with open(meta_tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    os.replace(meta_tmp, os.path.join(out_dir, QT_VDIM_META))
+    hooks.qv = None
+    hooks.collect_attn2d = restore_attn2d
+    hooks.capture_pre_rope = restore_pre_rope
+    del pkv
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return meta
+
+
 def block_downsample_keys(attn: torch.Tensor, n_bins: int) -> torch.Tensor:
     """Mean-pool the key axis of [Hq, Q, L] into n_bins (last bin may be shorter)."""
     hq, n_q, length = attn.shape
@@ -932,6 +1242,14 @@ def main():
     ap.add_argument("--qtfig2_extra_ranges", default="",
                     help="Extra query positions, inclusive ranges (e.g. 5274-5860)")
     ap.add_argument("--qtfig2_row_chunk", type=int, default=16, help="Probability rows per GPU softmax tile")
+    ap.add_argument("--qt_vdim", action="store_true",
+                    help="Runs only the question-token dump on Full KV: probs of every question token on all "
+                         "layers (qt_prob_LXX.npz), V of the --qt_vdim_head KV head and per-head outputs "
+                         "(qt_vdim.npz), meta.json")
+    ap.add_argument("--qt_vdim_head", type=int, default=14, help="Query head whose V / output are saved")
+    ap.add_argument("--qt_vdim_prob_heads", default="all",
+                    help="'all' or comma-separated query heads to keep in prob (must include --qt_vdim_head)")
+    ap.add_argument("--qt_vdim_rel_tol", type=float, default=0.05, help="Relative L2 tolerance for o == P·V")
     args = ap.parse_args()
     if not os.path.realpath(args.out).startswith("/data/dlehddnjs245/"):
         ap.error("--out must resolve to a path under /data/dlehddnjs245/")
@@ -948,6 +1266,18 @@ def main():
         ap.error("--qtfig2_layers runs on Full KV only; pass --modes fullkv")
     if args.qtfig2_row_chunk < 1:
         ap.error("--qtfig2_row_chunk must be >= 1")
+    qv_prob_heads = None
+    if args.qt_vdim:
+        if qt_layers:
+            ap.error("--qt_vdim and --qtfig2_layers are separate dumps; pass one")
+        if modes != ["fullkv"]:
+            ap.error("--qt_vdim runs on Full KV only; pass --modes fullkv")
+        if args.qt_vdim_prob_heads.strip().lower() != "all":
+            qv_prob_heads = sorted({int(x) for x in args.qt_vdim_prob_heads.split(",") if x.strip()})
+            if args.qt_vdim_head not in qv_prob_heads:
+                ap.error("--qt_vdim_prob_heads must include --qt_vdim_head")
+        if not 0 < args.qt_vdim_rel_tol < 1:
+            ap.error("--qt_vdim_rel_tol must be in (0, 1)")
 
     manifest = load_manifest(args.manifest)
     if args.slot < 0 or args.slot >= len(manifest):
@@ -1015,6 +1345,42 @@ def main():
             else:
                 apply_mode_settings(ev, mode, args.ipv_block_size, args.ipv_compress_frames, args.tar_ratio, args.query_ratio)
                 mode_dir = os.path.join(slot_dir, "infinipot_v")
+            if args.qt_vdim:
+                done_marker = os.path.join(mode_dir, QT_VDIM_META)
+                want_files = qt_vdim_file_names(len(ev.model.model.language_model.layers))
+                want_cfg = {"head": args.qt_vdim_head, "rel_tol": args.qt_vdim_rel_tol}
+                if os.path.isfile(done_marker):
+                    with open(done_marker) as f:
+                        done = json.load(f)
+                    cfg_done = done.get("config", {})
+                    same = (done.get("kind") == QT_VDIM_KIND
+                            and all(cfg_done.get(k) == v for k, v in want_cfg.items())
+                            and (qv_prob_heads is None) == bool(done.get("prob_heads_all"))
+                            and (qv_prob_heads is None or cfg_done.get("prob_heads") == qv_prob_heads)
+                            and all(os.path.isfile(os.path.join(mode_dir, n)) for n in want_files))
+                    if not same:
+                        raise RuntimeError(f"{done_marker} exists with another config {cfg_done} or missing files; "
+                                           "use a new --out instead of overwriting")
+                    print(f"slot {args.slot} qt_vdim already saved at {mode_dir}", flush=True)
+                    results.append({"mode": mode, "qt_vdim": True, "skipped": True, "dir": mode_dir})
+                    continue
+                stale = [n for n in want_files if os.path.exists(os.path.join(mode_dir, n))]
+                if stale:
+                    raise RuntimeError(f"partial qt_vdim files {stale[:3]}... in {mode_dir} without {QT_VDIM_META}; "
+                                       "use a new --out instead of overwriting")
+                print(f"slot {args.slot} starting qt_vdim head={args.qt_vdim_head} "
+                      f"prob_heads={'all' if qv_prob_heads is None else qv_prob_heads} video={item.get('video')}",
+                      flush=True)
+                meta = analyze_qt_vdim(
+                    ev, hooks, inputs, item, mode_dir, head=args.qt_vdim_head, prob_heads=qv_prob_heads,
+                    row_chunk=args.qtfig2_row_chunk, k_tile=args.k_tile, formatted_question=formatted,
+                    rel_tol=args.qt_vdim_rel_tol,
+                )
+                print(f"slot {args.slot} qt_vdim done files={sum(meta['files_bytes'].values())} bytes "
+                      f"timings={meta['timings_s']}", flush=True)
+                results.append({"mode": mode, "qt_vdim": True, "dir": mode_dir, "files_bytes": meta["files_bytes"],
+                                "timings_s": meta["timings_s"]})
+                continue
             if qt_layers:
                 done_marker = os.path.join(mode_dir, "qtfig2_meta.json")
                 want_files = [f"qtfig2_L{x}.npz" for x in sorted(set(qt_layers))]
