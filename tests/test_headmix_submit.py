@@ -281,6 +281,58 @@ class TestSubmitScripts(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("WAVE must be", res.stderr)
 
+    def test_dep(self):
+        """DEP: the first submitted wave's --dependency (entropy25 behind the top75 jobs, from a second worktree with
+        the original RESULTS); later waves wait for the previous one; refused with STAGE1_JOB or malformed"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            repo, sha, _ = self._repo(d)
+            results = os.path.join(d, "orig", "results", "headmix_20261117")
+            assign = os.path.join(results, "assign")
+            os.makedirs(assign)
+            self._entropy_assignment(d, assign)
+            # cwd is not the worktree: everything must run in WT
+            res = subprocess.run(["bash", os.path.join(SCRIPTS, "submit_headmix_eval.sh")], capture_output=True,
+                                 text=True, cwd=d, env={**os.environ, "PYTHON_BIN": sys.executable, "WT": repo,
+                                                        "RESULTS": results, "EXPECTED_SHA": sha, "DRY_RUN": "1",
+                                                        "WAVE": "entropy25", "DEP": "afterany:111:222:333"})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cmds = self._cmds(res.stdout)
+            self.assertEqual(len(cmds), 2)
+            for c in cmds:
+                self.assertIn("--dependency=afterany:111:222:333 ", c)
+                self.assertIn(f"--head_bits {assign}/headmix_entropy25.json", c)
+            self.assertIn(f"WT={repo}", res.stdout)
+            # WAVE=all with DEP: wave 1 waits for DEP, wave 2 for wave 1
+            for cfg in ("top25", "top50", "top75", "rand25", "rand50", "rand75"):
+                open(os.path.join(assign, f"headmix_{cfg}.json"), "w").close()
+            res = self._submit(WT=repo, RESULTS=results, EXPECTED_SHA=sha, DRY_RUN="1", DEP="afterok:9")
+            cmds = self._cmds(res.stdout)
+            self.assertEqual(len(cmds), 14)
+            self.assertTrue(all("--dependency=afterok:9 " in c for c in cmds[:4]))
+            self.assertIn("--dependency=afterany:<headmix_top50_videomme", cmds[4])
+            # Without DEP no dependency on the first wave (unchanged)
+            res = self._submit(WT=repo, RESULTS=results, EXPECTED_SHA=sha, DRY_RUN="1", WAVE="top50")
+            self.assertFalse(any("--dependency" in c for c in self._cmds(res.stdout)))
+            res = self._submit(WT=repo, RESULTS=results, EXPECTED_SHA=sha, DRY_RUN="1", DEP="afterok:9",
+                               STAGE1_JOB="5")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("either STAGE1_JOB or DEP", res.stderr)
+            for bad in ("111", "afterany:", "afterany:1;rm", "singleton"):
+                res = self._submit(WT=repo, RESULTS=results, EXPECTED_SHA=sha, DRY_RUN="1", DEP=bad)
+                self.assertNotEqual(res.returncode, 0, bad)
+                self.assertIn("DEP must look like", res.stderr)
+            # Real submission path: the manifest goes to the original RESULTS
+            os.makedirs(os.path.join(d, "rot"))
+            log = os.path.join(d, "sbatch.log")
+            res = self._submit(WT=repo, RESULTS=results, EXPECTED_SHA=sha, WAVE="entropy25", DEP="afterany:7:8",
+                               ROT_DIR=os.path.join(d, "rot"), SBATCH_LOG=log,
+                               PATH=self._fake_sbatch(d) + os.pathsep + os.environ["PATH"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with open(log) as f:
+                self.assertTrue(all("--dependency=afterany:7:8" in line.split() for line in f))
+            with open(os.path.join(results, "submitted_eval_jobs.tsv")) as f:
+                self.assertEqual(len(f.readlines()), 2)
+
     def _assign_job(self, d, sens, assign, **env):
         """scripts/headmix_assign.sbatch run as SLURM would (no sbatch): a scratch submit dir with the real
         headmix_assign.py, a headmix_aggregate.py stub that only logs its call, TMPDIR moved off /data"""

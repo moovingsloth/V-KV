@@ -10,6 +10,15 @@
 #   EXPECTED_SHA=<short sha> WAVE=all STAGE1_JOB=<array job id> bash scripts/submit_headmix_eval.sh
 #       also chains scripts/headmix_assign.sbatch after the stage-1 array (afterok) and the first wave after it, so
 #       the assignment files need not exist yet
+#   EXPECTED_SHA=<short sha> WAVE=entropy25 DEP=afterany:<job>:<job>... bash scripts/submit_headmix_eval.sh
+#       DEP (only without STAGE1_JOB): the --dependency of the first submitted wave, e.g. to queue entropy25 behind
+#       the jobs of the top75 wave; later waves still wait for the previous wave
+#
+# From a second worktree (stage 1 + chain submitted from the original one at an older commit, docs/headmix.md
+# "Seraph procedure"): WT=<second worktree> RESULTS=<original results/headmix_20261117> EXPECTED_SHA=<its sha>
+# WAVE=entropy25 DEP=... . The SHA / clean-tree checks, qwen_inference_ovu.py checks, --check_report and the
+# sbatch submission all run in WT (the script cds there); ASSIGN_DIR defaults to $RESULTS/assign, the manifest
+# goes to $RESULTS, eval results to $WT/results/ovu.
 #
 # Waves (WAVE=top50|top25|top75|entropy25|all; default all), in this order:
 #   top50      headmix_top50 + its random control headmix_rand50 (same count, numpy seed 0) x {Video-MME, MLVU}
@@ -17,7 +26,8 @@
 #   top75      headmix_top75 + headmix_rand75, x {Video-MME, MLVU}
 #   entropy25  headmix_entropy25 x {Video-MME, MLVU} (scripts/headmix_assign.py --rule entropy). Its random control is
 #              headmix_rand25 of the top25 wave (same count, same file and EXP_TAG), not run twice. Skipped, with
-#              the reason, if entropy25_report.json says "shortfall" or (WAVE=all) if the file does not exist yet.
+#              the reason, (WAVE=all) if the file does not exist yet, or if entropy25_report.json says "shortfall"
+#              (only reports of the old share-filtered rule; the current rule has no shortfall).
 #              The file is used only if entropy25_report.json has status "ok" and matches it (headmix_assign.py
 #              --check_report: file sha256, rule settings, source table sha256); otherwise the script refuses
 #              before submitting anything
@@ -112,7 +122,10 @@ submit() {
 }
 
 [[ -n "${STAGE1_JOB:-}" && "$WAVE" == entropy25 ]] && die "WAVE=entropy25 needs the assignment, not STAGE1_JOB"
-dep=""  # afterany / afterok list the next submitted wave waits for
+[[ -n "${STAGE1_JOB:-}" && -n "${DEP:-}" ]] && die "set either STAGE1_JOB or DEP, not both"
+dep_re='^(after|afterany|afterok|afternotok):[0-9_]+(:[0-9_]+)*([,?](after|afterany|afterok|afternotok):[0-9_]+(:[0-9_]+)*)*$'
+[[ -z "${DEP:-}" || "$DEP" =~ $dep_re ]] || die "DEP must look like afterany:<job>[:<job>...] (got $DEP)"
+dep="${DEP:-}"  # afterany / afterok list the next submitted wave waits for
 if [[ -n "${STAGE1_JOB:-}" ]]; then
     ((dry)) || mkdir -p logs
     submit assign env SENS_DIR="$RESULTS/sensitivity" ASSIGN_DIR="$ASSIGN_DIR" \
@@ -140,7 +153,7 @@ if [[ " ${WAVES[*]} " == *" entropy25 "* ]]; then
     fi
 fi
 
-echo "commit: $(git log --oneline -1)  PYTHON_BIN=$PYTHON_BIN  ASSIGN_DIR=$ASSIGN_DIR  WAVE=$WAVE"
+echo "commit: $(git log --oneline -1)  WT=$WT  PYTHON_BIN=$PYTHON_BIN  ASSIGN_DIR=$ASSIGN_DIR  WAVE=$WAVE${dep:+  first dependency=$dep}"
 ((dry)) || mkdir -p logs
 manifest="$RESULTS/submitted_eval_jobs.tsv"
 table=()
