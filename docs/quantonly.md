@@ -110,26 +110,27 @@ slightly pessimistic after subtracting; for pure latency use a run with `SPARSIT
 - The Video-MME prompt asks for the letter alone (dataset_utils.py:207, "Respond with only the letter (A, B, C, or D)
   of the correct option."); the observed answers are gen_tokens = 2 (the letter and EOS). So S = 2 sparsity steps per
   question: the question forward and the letter's forward.
-- `--answer_mode reason` (default `letter`, Video-MME only) replaces that instruction with "Explain your reasoning
-  briefly, then finish with a final line of the form "Answer: X", where X is the letter (A, B, C, or D) of the correct
-  option." The prediction is the LAST "Answer: X" (case-insensitive "answer"; `**`, `(`, `[` around X allowed), else the
-  last standalone option letter, else none (counted wrong). `letter` mode extraction is unchanged. Recorded in
-  experiment_config (`answer_mode`, `max_new_tokens`, only when not the defaults) and in the results.json provenance
-  args. Cost: decode time grows about linearly with the generated tokens (each step attends ~8.3K+ keys in 28
-  layers); with tens to a few hundred tokens per answer instead of 2, decode can take as long as or longer than
-  prefill, and with `--attn_sparsity_dir` every step adds its side computation and S grows to gen_tokens. Raise
-  `--max_new_tokens` if answers are cut off (an answer cut before "Answer: X" falls back to the last letter).
+- Decision (Dongwon 11/17 18:57, "이유 설명까지 길게 생성하는 설정으로 해."): this experiment runs `--answer_mode reason
+  --max_new_tokens 512` (the defaults of scripts/submit_quantonly_eval.sh; qwen_inference_ovu.py keeps `letter` / 300 as
+  its own defaults so other experiments do not change). reason (Video-MME only) replaces the instruction with
+  "Respond with the letter (A, B, C, or D) of the correct option first, then explain why it is the correct answer."
+  (dataset_utils.VIDEOMME_REASON_INSTRUCTION). The prediction is the FIRST standalone option letter of the response
+  (dataset_utils.extract_reason_answer: A-D not inside a word, so "B.", "(B)", "**B**" count, the "A" of "Answer" does
+  not); no letter = wrong. Recorded in experiment_config (`answer_mode`, `max_new_tokens`) and the provenance args;
+  run tags get `_reason`, job names `-reason`.
+- Cost: decode grows about linearly with the generated tokens; S (sparsity steps) = gen_tokens. See Runtime estimate.
 
 ## Commands (seraph login node)
 
 ```bash
 cd /data/dlehddnjs245/projects/InfiniPot-V-wt/quantonly        # this branch, clean tree
-EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/submit_quantonly_eval.sh   # 24 commands, checks REF_DIR
+EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/submit_quantonly_eval.sh   # 30 commands, checks REF_DIR
 EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/submit_quantonly_eval.sh
-EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_eval.sh             # submits (NICE 100)
+EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_eval.sh             # submits (reason, 512 tokens, NICE 0)
+SMOKE=1 CONDS=tok-red4_blue2 SPLITS=long EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh  # 1 job, 2 questions
 # optional FP16 sparsity baseline / long answers:
 CONDS=tok-fp16 EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh
-ANSWER_MODE=reason MAX_NEW_TOKENS=512 EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh  # tags get _reason
+ANSWER_MODE= MAX_NEW_TOKENS= EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh  # short letter answers instead
 
 # tables (after the runs merged; unfinished runs are read from their shards)
 $PYTHON_BIN scripts/quantonly_summary.py results/quantonly_20261117 \
@@ -148,9 +149,13 @@ video_name, question_id, decode_step, layer, sparsity_head_mean).
 
 ## Runtime estimate
 
-TBD: fill in from the 121812 / 121813 per-question `inference_time` (Video-MME long and short) once known. Layout: long
-900 questions over 6 shards, short 900 over 2 shards, one GPU each, TIME_LIMIT 04:00:00 per shard; the sparsity side
-computation adds 2 steps x 28 layers per question (measured per question as `attn_sparsity_time_s`).
+Measured with letter answers (gen_tokens = 2), same replay path, 1 GPU: 121812 INT4 KIVI g64 short 9.60 s / long 20.36
+s per question, 121813 INT2 OSCAR 9.57 / 20.02 s; decode 12.8 tok/s (121812 decode_tok_per_s). Reason answers add
+gen_tokens / decode speed: about 150 tokens at 8-12.8 tok/s (sparsity side computation dequantizes the INT keys again
+each step) = +12-19 s per question, so long ~32-39 s, short ~22-29 s. Layout: long 900 over 6 shards (150 per shard,
+~1.3-1.7 h), short 900 over 4 shards (225 per shard, ~1.4-1.8 h); 30 one-GPU jobs, ~46 GPU-hours, ~3-3.5 h on 16 GPUs.
+Worst case every answer 512 tokens at 8 tok/s (+64 s): long shard 3.5 h, short shard 4.6 h; TIME_LIMIT 06:00:00.
+Partial results resume from partial.jsonl if a shard is resubmitted.
 
 ## Open points to review
 

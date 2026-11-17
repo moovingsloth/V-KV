@@ -7,7 +7,8 @@ This module contains:
 - extract_answer: Extract answers from model responses
 
 answer_mode (--answer_mode, docs/quantonly.md): "letter" (default) asks for the option letter alone; "reason"
-(Video-MME only) asks for a brief explanation that ends with a line "Answer: X", parsed by extract_reason_answer.
+(Video-MME only) asks for the letter first and then an explanation of why; extract_reason_answer takes the first
+standalone option letter.
 """
 
 import os
@@ -205,8 +206,8 @@ class EvalDataset(torch.utils.data.IterableDataset):
 
 ANSWER_MODES = ("letter", "reason")
 VIDEOMME_LETTER_INSTRUCTION = "Respond with only the letter (A, B, C, or D) of the correct option."
-VIDEOMME_REASON_INSTRUCTION = ("Explain your reasoning briefly, then finish with a final line of the form "
-                               "\"Answer: X\", where X is the letter (A, B, C, or D) of the correct option.")
+VIDEOMME_REASON_INSTRUCTION = ("Respond with the letter (A, B, C, or D) of the correct option first, then explain "
+                               "why it is the correct answer.")
 
 
 def format_question(data_item, dataset_name, answer_mode="letter"):
@@ -216,7 +217,7 @@ def format_question(data_item, dataset_name, answer_mode="letter"):
     Args:
         data_item: Single data item from dataset
         dataset_name: Name of the dataset
-        answer_mode: "letter" (default prompt) or "reason" (Video-MME only: explain briefly, end with "Answer: X")
+        answer_mode: "letter" (default prompt) or "reason" (Video-MME only: the letter first, then why)
         
     Returns:
         Formatted question string
@@ -246,15 +247,12 @@ def format_question(data_item, dataset_name, answer_mode="letter"):
 
 def extract_reason_answer(response, letters="ABCD"):
     """
-    answer_mode reason: the letter of the LAST "Answer: X" (case-insensitive "answer", optional ** / ( / [ around
-    X); without one, the last standalone option letter (not part of a word); None if there is neither
+    answer_mode reason (Dongwon 11/17 18:57: letter first, then the explanation; scored by the first option letter):
+    the FIRST standalone option letter of the response (not part of a word, e.g. "B", "(B)", "B." or "**B**");
+    None if there is none
     """
-    cls = f"[{letters}]"
-    found = re.findall(rf"(?i:answer)\s*:\s*[\*\(\[\s]*({cls})(?![A-Za-z0-9])", response)
-    if found:
-        return found[-1]
-    found = re.findall(rf"(?<![A-Za-z0-9])({cls})(?![A-Za-z0-9])", response)
-    return found[-1] if found else None
+    found = re.search(rf"(?<![A-Za-z0-9])([{letters}])(?![A-Za-z0-9])", response)
+    return found.group(1) if found else None
 
 
 def extract_answer(response, dataset_name, answer_mode="letter"):

@@ -130,9 +130,15 @@ class TestSubmitQuantonly(unittest.TestCase):
     def _run(self, fake_slurm=False, **env):
         base = {k: v for k, v in os.environ.items() if k not in (
             "VIRTUAL_ENV", "PYTHON_BIN", "CONDS", "SPLITS", "SPARSITY", "ANSWER_MODE", "MAX_NEW_TOKENS", "NICE",
-            "OUTPUT_DIR", "REF_DIR", "WT", "DRY_RUN", "TEST_ONLY", "SHARDS_SUBSET", "MAX_JOBS")}
+            "OUTPUT_DIR", "REF_DIR", "WT", "DRY_RUN", "TEST_ONLY", "SHARDS_SUBSET", "MAX_JOBS", "SMOKE",
+            "SMOKE_SAMPLES", "LONG_SHARDS", "SHORT_SHARDS", "TIME_LIMIT")}
         base.update(EXPECTED_SHA=self.sha, EXPECT_PER_SPLIT="3", SBATCH_LOG=self.sbatch_log,
                     SQUEUE_OUT=self.squeue_out)
+        # Most tests check the letter-mode commands: "" leaves --answer_mode / --max_new_tokens out
+        # (test_dry_run_reason_default runs with both unset, the real defaults)
+        base.update(ANSWER_MODE="", MAX_NEW_TOKENS="", SHORT_SHARDS="2")  # 2 short shards keep the fixtures small
+        for k in env.pop("unset", ()):
+            base.pop(k, None)
         if fake_slurm:
             base["PATH"] = self.bin + os.pathsep + base["PATH"]
         return subprocess.run(["bash", self.script], capture_output=True, text=True, check=False,
@@ -146,11 +152,11 @@ class TestSubmitQuantonly(unittest.TestCase):
         subprocess.run(["bash", "-n", SCRIPT], check=True)
 
     def test_dry_run_default(self):
-        res = self._run(DRY_RUN="1")
+        res = self._run(DRY_RUN="1", unset=("SHORT_SHARDS",))
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("long: 3 reference questions, 0 without a retained_tokens dump", res.stdout)
         cmds = self._cmds(res.stdout)
-        self.assertEqual(len(cmds), 24)
+        self.assertEqual(len(cmds), 30)
         out_dir = os.path.join(self.wt, "results", "quantonly_20261117")
         expected = {
             "tok-all4": "--kv_bits 4 --kv_quantizer kivi --kivi_group_size 64 --force_keep_indices_from "
@@ -175,8 +181,8 @@ class TestSubmitQuantonly(unittest.TestCase):
                          f"EXP_TAG={tag} OUTPUT_DIR={out_dir} TOTAL_SHARDS={n}",
                          f"PYTHON_BIN={self.data}/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python",
                          f"VIRTUAL_ENV={self.data}/projects/InfiniPot-V-wt/dev-queue/.venv",
-                         f"sbatch --parsable --export=ALL --array={i} --ntasks=1 --gpus-per-task=1 -t 04:00:00",
-                         f"-J qo-{self.sha}-{cond}-{split}-{i}of{n} --nice=100 scripts/eval_ovu_slurm.sbatch",
+                         f"sbatch --parsable --export=ALL --array={i} --ntasks=1 --gpus-per-task=1 -t 06:00:00",
+                         f"-J qo-{self.sha}-{cond}-{split}-{i}of{n} --nice=0 scripts/eval_ovu_slurm.sbatch",
                          "scripts/eval_ovu_slurm.sbatch " + expected[cond],
                          "--adaptive_pooling --video_max_pixels 0 --video_total_pixels 19267584 --query_ratio 0.125 "
                          f"--tar_ratio 0.5 --durations {split} --attn_sparsity_dir "
@@ -188,11 +194,36 @@ class TestSubmitQuantonly(unittest.TestCase):
             self.assertNotIn("--mixed_2bit_quantizer", cmd)
             self.assertNotIn(" --kv_bits 2 --kv_quantizer kivi", cmd)
         self.assertEqual(seen, [(c, s, i, n) for c in ("tok-all4", "tok-all2", "tok-red4_blue2")
-                                for s, n in (("long", 6), ("short", 2)) for i in range(n)])
+                                for s, n in (("long", 6), ("short", 4)) for i in range(n)])
         # DRY_RUN creates nothing
         self.assertFalse(os.path.exists(os.path.join(self.wt, "results")))
         self.assertFalse(os.path.exists(os.path.join(self.wt, "logs")))
         self.assertFalse(os.path.exists(self.sbatch_log))
+
+    def test_dry_run_reason_default(self):
+        # Dongwon 11/17 18:57: reason mode (letter first, then why) with 512 new tokens is the default
+        res = self._run(DRY_RUN="1", CONDS="tok-red4_blue2",
+                        unset=("ANSWER_MODE", "MAX_NEW_TOKENS", "SHORT_SHARDS"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cmds = self._cmds(res.stdout)
+        self.assertEqual(len(cmds), 10)
+        for c in cmds:
+            self.assertTrue(c.endswith("--answer_mode reason --max_new_tokens 512"), c)
+            self.assertIn("_6k_pool_reason_", c)
+            self.assertIn("-tok-red4_blue2-reason-", c)
+
+    def test_smoke(self):
+        res = self._run(DRY_RUN="1", SMOKE="1", unset=("ANSWER_MODE", "MAX_NEW_TOKENS"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cmds = self._cmds(res.stdout)
+        self.assertEqual(len(cmds), 6)  # 3 conditions x 2 splits, one shard each
+        for c in cmds:
+            self.assertIn("TOTAL_SHARDS=1 ", c)
+            self.assertIn("--array=0 ", c)
+            self.assertIn("_6k_pool_reason_smoke_", c)
+            self.assertRegex(c, r"-reason-smoke-(long|short)-0of1 ")
+            self.assertTrue(c.endswith("--answer_mode reason --max_new_tokens 512 --max_samples 2"), c)
+        self.assertNotEqual(self._run(DRY_RUN="1", SMOKE="2").returncode, 0)
 
     def test_options(self):
         res = self._run(DRY_RUN="1", SPARSITY="0", CONDS="tok-all4", SPLITS="short")

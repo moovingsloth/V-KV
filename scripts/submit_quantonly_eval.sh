@@ -19,16 +19,17 @@
 #   EXPECTED_SHA=<short sha> bash scripts/submit_quantonly_eval.sh               submits
 #
 # CONDS (default "tok-all4 tok-all2 tok-red4_blue2"), SPLITS (default "long short"), LONG_SHARDS (default 6) /
-# SHORT_SHARDS (default 2) video shards per split: 3 x (6 + 2) = 24 single-GPU jobs. SHARDS_SUBSET=0,2 submits only
+# SHORT_SHARDS (default 4) video shards per split: 3 x (6 + 4) = 30 single-GPU jobs. SHARDS_SUBSET=0,2 submits only
 # those shard indices (reruns). Repeatable: a shard is skipped if its results.json exists or a job with its name is
 # pending / running. MAX_JOBS (default 32, seraph's per-user cap incl. array tasks): stops before exceeding it and
-# lists the rest. NICE (default 100, so the queued layermix / headmix jobs go first) is passed as --nice.
-# TIME_LIMIT default 04:00:00.
+# lists the rest. NICE (default 0; the layermix jobs it must follow are all already RUNNING) is passed as --nice.
+# TIME_LIMIT default 06:00:00 (reason mode: about 1.7 h per shard expected, 3.5 h if every answer hits 512 tokens).
 # REF_DIR (default the 121800 run dir): its merged retained_tokens/ must hold a dump for every question of SPLITS
 # (scripts/check_ref_coverage.py, EXPECT_PER_SPLIT default 900 questions per split; checked before any submission,
 # in DRY_RUN only if REF_DIR exists). A question without a dump makes the replay raise and ends that shard's job.
-# ANSWER_MODE (default letter, not passed) / MAX_NEW_TOKENS (default 300, not passed): when set they are passed as
-# --answer_mode / --max_new_tokens; ANSWER_MODE=reason also adds "_reason" to the run tag and "-reason" to job names.
+# ANSWER_MODE (default reason) / MAX_NEW_TOKENS (default 512): passed as --answer_mode / --max_new_tokens (set either to
+# "" to leave the qwen_inference_ovu.py default: letter / 300); reason adds "_reason" to the run tag and "-reason" to
+# job names. SMOKE=1 (+ SMOKE_SAMPLES, default 2): one shard per (cond, split), --max_samples, "_smoke" / "-smoke".
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/quantonly_<cond>_vmme<split>_6k_pool_<sha>/
 # Job names: qo-<sha>-<cond>-<split>-<i>of<N>. Manifest of submitted jobs: $OUTPUT_DIR/submitted_<sha>.tsv.
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
@@ -47,13 +48,19 @@ REF_DIR="${REF_DIR:-/data/dlehddnjs245/projects/InfiniPot-V-wt/eqtok-shardmerge/
 CONDS="${CONDS:-tok-all4 tok-all2 tok-red4_blue2}"
 SPLITS="${SPLITS:-long short}"
 LONG_SHARDS="${LONG_SHARDS:-6}"
-SHORT_SHARDS="${SHORT_SHARDS:-2}"
-TIME_LIMIT="${TIME_LIMIT:-04:00:00}"
+SHORT_SHARDS="${SHORT_SHARDS:-4}"
+TIME_LIMIT="${TIME_LIMIT:-06:00:00}"
 # OSCAR rotations of the 2-bit layers: the ones of the INT2 OSCAR baseline 117433, headmix and layermix
 ROT_DIR="${ROT_DIR:-/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/2bit-quantization-submodule-7fe1cc/results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096}"
 MAX_JOBS="${MAX_JOBS:-32}"
-NICE="${NICE:-100}"
+NICE="${NICE:-0}"
 SPARSITY="${SPARSITY:-1}"
+# Dongwon 11/17 18:57 "이유 설명까지 길게 생성하는 설정으로 해.": letter first, then the explanation, 512 new tokens
+ANSWER_MODE="${ANSWER_MODE-reason}"
+MAX_NEW_TOKENS="${MAX_NEW_TOKENS-512}"
+# SMOKE=1: one shard per (condition, split) with --max_samples SMOKE_SAMPLES (default 2), tag / name suffix smoke
+SMOKE="${SMOKE:-0}"
+SMOKE_SAMPLES="${SMOKE_SAMPLES:-2}"
 EXPECT_PER_SPLIT="${EXPECT_PER_SPLIT:-900}"
 MODEL=Qwen/Qwen2-VL-7B-Instruct
 
@@ -69,6 +76,8 @@ for c in $CONDS; do
     [[ " tok-all4 tok-all2 tok-red4_blue2 tok-fp16 " == *" $c "* ]] || die "unknown condition $c"
 done
 [[ "$SPARSITY" == 0 || "$SPARSITY" == 1 ]] || die "SPARSITY must be 0 or 1"
+[[ "$SMOKE" == 0 || "$SMOKE" == 1 ]] || die "SMOKE must be 0 or 1"
+[[ "$SMOKE_SAMPLES" =~ ^[1-9][0-9]*$ ]] || die "SMOKE_SAMPLES must be a positive integer"
 [[ -z "${SHARDS_SUBSET:-}" || "$SHARDS_SUBSET" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "SHARDS_SUBSET must look like 0,2"
 [[ -z "${ANSWER_MODE:-}" || "$ANSWER_MODE" == letter || "$ANSWER_MODE" == reason ]] \
     || die "ANSWER_MODE must be letter or reason"
@@ -115,6 +124,8 @@ answer_args=()
 [[ -n "${MAX_NEW_TOKENS:-}" ]] && answer_args+=(--max_new_tokens "$MAX_NEW_TOKENS")
 mode_tag=""; mode_name=""
 [[ "${ANSWER_MODE:-letter}" == reason ]] && { mode_tag="_reason"; mode_name="-reason"; }
+smoke_args=()
+if ((SMOKE)); then mode_tag+="_smoke"; mode_name+="-smoke"; smoke_args=(--max_samples "$SMOKE_SAMPLES"); fi
 
 sq=0; queued=""; n_jobs=0
 if ! ((dry || test_only)) && command -v squeue > /dev/null; then
@@ -131,7 +142,7 @@ manifest="$OUTPUT_DIR/submitted_${EXPECTED_SHA}.tsv"
 for cond in $CONDS; do
     read -r -a cargs <<< "$(cond_args "$cond")"
     for split in $SPLITS; do
-        n=$(shards_of "$split")
+        n=$(shards_of "$split"); ((SMOKE)) && n=1
         tag="quantonly_${cond}_vmme${split}_6k_pool${mode_tag}_${EXPECTED_SHA}"
         run_dir="$OUTPUT_DIR/${MODEL##*/}/$tag"
         idx=$(seq 0 $((n - 1)))
@@ -155,7 +166,7 @@ for cond in $CONDS; do
                 sbatch --parsable --export=ALL --array="$i" --ntasks=1 --gpus-per-task=1 -t "$TIME_LIMIT"
                 -J "$name" --nice="$NICE" scripts/eval_ovu_slurm.sbatch
                 "${cargs[@]}" "${common[@]}" --durations "$split" ${sparsity_args[@]+"${sparsity_args[@]}"}
-                ${answer_args[@]+"${answer_args[@]}"})
+                ${answer_args[@]+"${answer_args[@]}"} ${smoke_args[@]+"${smoke_args[@]}"})
             echo "($name) ${cmd[*]}"
             if ((dry)); then
                 job="<dry>"

@@ -5,8 +5,8 @@ extract_reason_answer, docs/quantonly.md)
     python -m pytest tests/test_answer_mode.py -v
 
 - letter (default): the Video-MME prompt and the extraction are the ones before the option existed.
-- reason: the prompt asks for a brief explanation that ends with "Answer: X"; the LAST "Answer: X" is the prediction,
-  else the last standalone option letter, else None. Other datasets refuse reason.
+- reason (Dongwon 11/17 18:57): the prompt asks for the letter first, then why; the FIRST standalone option letter
+  is the prediction, else None. Other datasets refuse reason.
 - OfflineVideoEval / CLI: defaults unchanged (letter, 300 tokens, nothing new in the config); max_new_tokens bounds the
   generation of the block path; reason is recorded in the config.
 CPU only.
@@ -38,7 +38,8 @@ class TestFormatQuestion(unittest.TestCase):
         self.assertTrue(prompt.startswith("Question: What color is the car?\nOptions:\nA. Red\n"))
         self.assertTrue(prompt.endswith(VIDEOMME_REASON_INSTRUCTION))
         self.assertNotIn("Respond with only the letter", prompt)
-        self.assertIn('"Answer: X"', prompt)
+        self.assertTrue(prompt.endswith("Respond with the letter (A, B, C, or D) of the correct option first, then "
+                                        "explain why it is the correct answer."))
         with self.assertRaises(NotImplementedError):
             format_question({"prompt": "p"}, "mlvu", "reason")
         with self.assertRaises(ValueError):
@@ -56,25 +57,25 @@ class TestExtract(unittest.TestCase):
 
     def test_reason_mode(self):
         cases = {
-            "The car is blue in every shot.\nAnswer: B": "B",
-            "A first guess would be A.\nAnswer: A\nWait, the last frame shows green.\nAnswer: C": "C",
-            "answer: (D)": "D",
-            "**Answer:** C": "C",
-            "Answer: [B]": "B",
-            "Answer:A": "A",
-            # No "Answer: X": the last standalone option letter
-            "A man drives a car; it is option C": "C",
-            "Option B is right, because of the color.": "B",
-            # Nothing usable
+            "B. The car is blue in every shot.": "B",
+            "(C) Because the last frame shows green.": "C",
+            "**D**\nThe car is white.": "D",
+            "Answer: A. The car is red.": "A",
+            "B\n\nExplanation: option A is wrong because the car is not red.": "B",
+            "The answer is C, since the car is green.": "C",
+            # The first standalone letter, even if the text later names another one
+            "A. Red. On second thought D.": "A",
+            # Letters inside words do not count
+            "Blue car, Dark road": None,
             "The car is blue.": None,
-            "Answer: E": None,
+            "E": None,
             "": None,
         }
         for response, expected in cases.items():
             with self.subTest(response=response):
                 self.assertEqual(extract_reason_answer(response), expected)
                 self.assertEqual(extract_answer(response, "videomme", "reason"), expected)
-        self.assertEqual(extract_answer("Answer: E", "egoschema", "reason"), "E")
+        self.assertEqual(extract_answer("E. none", "egoschema", "reason"), "E")
         with self.assertRaises(ValueError):
             extract_answer("A", "videomme", "essay")
 
