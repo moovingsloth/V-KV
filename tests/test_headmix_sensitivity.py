@@ -429,6 +429,27 @@ class TestSensitivityRun(unittest.TestCase):
         first = next(r for r in rows[1:] if r["flat_head"] == 2)
         self.assertAlmostEqual(rows2[1]["kl_full"], first["kl_full"], places=9)
 
+    def test_stats_exclude_answer_prefix(self):
+        """Retained vision tokens and bytes are the prefill cache's: the answer-prefix tokens appended by the
+        forward (<|vision_end|> + 4 question tokens here) are not counted as vision"""
+        system_size, T, frames = sens.stream_dims(self.ev, self.inputs)
+        for flat in (None, 1):
+            bits = sens.variant_bits(2, 2, flat)
+            _, stats, _, _ = sens._run_config(self.ev, self.inputs, bits, [0])
+            self.ev.set_head_bits(bits)
+            cache, _ = self.ev._block_wise_prefill_quant(self.inputs, self.inputs["input_ids"], system_size, T, frames)
+            ref = cache.stats()
+            self.assertEqual(stats["retained_vision_tokens_per_kv_head"], ref["retained_vision_tokens_per_kv_head"])
+            self.assertEqual((stats["kv_bytes"], stats["retained_vision_tokens_per_head"]),
+                             (ref["kv_bytes"], ref["retained_vision_tokens_per_head"]))
+            # Every counted token is a video position
+            for l in range(2):
+                for _, heads, layer in cache.head_groups(l):
+                    pos = torch.cat([layer.fp_positions().view(1, -1).expand(len(heads), -1), layer.pos[0].long()], 1)
+                    video = ((pos >= system_size) & (pos < system_size + frames * T)).sum(1)
+                    for j, h in enumerate(heads.tolist()):
+                        self.assertEqual(stats["retained_vision_tokens_per_kv_head"][l][h], int(video[j]))
+
     def test_baseline_vs_itself_is_zero(self):
         base, _, _, _ = sens._run_config(self.ev, self.inputs, sens.variant_bits(2, 2, None), [0, 1])
         again, _, _, _ = sens._run_config(self.ev, self.inputs, sens.variant_bits(2, 2, None), [0, 1])

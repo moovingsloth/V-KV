@@ -22,7 +22,7 @@ compressed cache; no generation. Per (video, head):
   kl_full           KL(p_base || p_var) over the full vocabulary at the first answer position
   kl_options        the same over the option letters only (softmax of their logits)
   argmax_changed / answer_changed: the full-vocabulary argmax / the best option letter changed
-  kept_tokens_head, kv_bytes ...: the variant cache (cache.stats())
+  kept_tokens_head, kv_bytes ...: the variant cache after the prefill (cache.stats() before the answer-prefix forward)
 The layers before the head's layer see identical caches in both runs, so attn_out_mse isolates the head's cache.
 
 Baseline pass only, per video (row "video_attention"): the video attention share and normalized temporal entropy of
@@ -388,9 +388,11 @@ def _run_config(ev, inputs, head_bits, layers, dump: bool = False, video_attenti
         torch.cuda.synchronize()
     prefill_s = time.time() - start
     num_kv_heads = ev._kv_shape()[1]
+    # Storage of the prefill: the answer-prefix forward appends its tokens to the cache, which stats() would count
+    # as retained vision tokens (and bytes)
+    stats = cache.stats()
     vattn = VideoAttention(ev.model, system_size, T, frames) if video_attention else None
     logits, cap = answer_forward(ev, inputs, cache, pos_full, layers, vattn)
-    stats = cache.stats()
     stats.update(num_compressions=sum(e["compressed"] for e in ev.last_block_log),
                  max_kv_bytes_before_compress=max(e["bytes_after_insert"] for e in ev.last_block_log))
     text_config = getattr(ev.model.config, "text_config", ev.model.config)
