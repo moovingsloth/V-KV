@@ -102,9 +102,14 @@ class TestSubmitScripts(unittest.TestCase):
             open(os.path.join(assign, f"headmix_{cfg}.json"), "w").close()
         return repo, sha, assign
 
-    def _submit(self, **env):
+    def _submit(self, default_mode=False, **env):
+        """submit_headmix_eval.sh with env; SHARD_MODE=multi unless given or default_mode (the script's default)"""
+        base = {**os.environ, "PYTHON_BIN": sys.executable}
+        base.pop("SHARD_MODE", None)
+        if not default_mode:
+            base["SHARD_MODE"] = "multi"
         return subprocess.run(["bash", os.path.join(SCRIPTS, "submit_headmix_eval.sh")], capture_output=True,
-                              text=True, check=False, env={**os.environ, "PYTHON_BIN": sys.executable, **env})
+                              text=True, check=False, env={**base, **env})
 
     def _cmds(self, stdout):
         return [line for line in stdout.splitlines() if " sbatch " in line]
@@ -136,10 +141,11 @@ class TestSubmitScripts(unittest.TestCase):
             self.assertIn(f"EXP_TAG=headmix_top50_videomme_6k_pool_{sha}", cmds[0])
             self.assertIn(f"EXP_TAG=headmix_top50_mlvu2156_6k_pool_{sha}", cmds[1])
             self.assertNotIn("--kv_quantizer", res.stdout)
-            # The table: wave, config, dataset, GPUs, shards, EXP_TAG, job
+            # The table: wave, config, dataset, GPUs, shards, nice, dependency, EXP_TAG, job
             table = res.stdout[res.stdout.index("wave "):].splitlines()
-            self.assertEqual(table[0].split(), ["wave", "config", "dataset", "GPUs", "shards", "EXP_TAG", "job"])
-            self.assertEqual(table[1].split()[:6], ["top50", "top50", "videomme", "4", "4",
+            self.assertEqual(table[0].split(), ["wave", "config", "dataset", "GPUs", "shards", "nice", "dependency",
+                                                "EXP_TAG", "job"])
+            self.assertEqual(table[1].split()[:8], ["top50", "top50", "videomme", "4", "0-3/4", "-", "-",
                                                     f"headmix_top50_videomme_6k_pool_{sha}"])
             self.assertEqual(sum(int(r.split()[3]) for r in table[1:]), 16)
 
@@ -275,9 +281,12 @@ class TestSubmitScripts(unittest.TestCase):
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=os.path.join(d, "none"), DRY_RUN="1")
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("assignment missing", res.stderr)
+            # A missing rand file is not an error: it is written with --rule random (DRY_RUN: printed only)
             os.remove(os.path.join(assign, "headmix_rand75.json"))
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top75")
-            self.assertIn("headmix_rand75.json", res.stderr)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"scripts/headmix_assign.py --rule random --out_dir {assign} --seed 0", res.stdout)
+            self.assertFalse(os.path.exists(os.path.join(assign, "headmix_rand75.json")))
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top50")
             self.assertEqual(res.returncode, 0, res.stderr)  # only the wave's own files are needed
             with open(os.path.join(repo, "qwen_inference_ovu.py"), "a") as f:
@@ -304,6 +313,7 @@ class TestSubmitScripts(unittest.TestCase):
             # cwd is not the worktree: everything must run in WT
             res = subprocess.run(["bash", os.path.join(SCRIPTS, "submit_headmix_eval.sh")], capture_output=True,
                                  text=True, cwd=d, env={**os.environ, "PYTHON_BIN": sys.executable, "WT": repo,
+                                                        "SHARD_MODE": "multi",
                                                         "RESULTS": results, "EXPECTED_SHA": sha, "DRY_RUN": "1",
                                                         "WAVE": "entropy25", "DEP": "afterany:111:222:333"})
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -343,6 +353,261 @@ class TestSubmitScripts(unittest.TestCase):
                 self.assertTrue(all("--dependency=afterany:7:8" in line.split() for line in f))
             with open(os.path.join(results, "submitted_eval_jobs.tsv")) as f:
                 self.assertEqual(len(f.readlines()), 2)
+
+    def _fake_squeue(self, d):
+        """squeue stub: -r prints $SQ_COUNT lines (the job count incl. array tasks), -o prints $SQ_NAMES ("id name")"""
+        bindir = os.path.join(d, "sqbin")
+        os.makedirs(bindir, exist_ok=True)
+        path = os.path.join(bindir, "squeue")
+        with open(path, "w") as f:
+            f.write('#!/usr/bin/env bash\n'
+                    'echo "$*" >> "$SQ_LOG"\n'
+                    'if [[ " $* " == *" -r "* ]]; then for ((i = 0; i < SQ_COUNT; i++)); do echo "job $i"; done\n'
+                    'else cat "$SQ_NAMES" 2>/dev/null; fi\n')
+        os.chmod(path, 0o755)
+        return bindir
+
+    def test_single_dry_run(self):
+        """SHARD_MODE=single (default): 4 single-GPU array tasks per run, TOTAL_SHARDS=4, rand runs without
+        dependency, top / entropy25 afterok the assign job, nice by wave, entropy25 in WAVE=all, filters"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            repo, sha, assign = self._repo(d)
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1",
+                               ASSIGN_JOB="555")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cmds = self._cmds(res.stdout)
+            cfgs = [re.search(r"headmix_(\w+)\.json", c).group(1) for c in cmds]
+            self.assertEqual(cfgs[::2], ["rand50", "top50", "rand25", "top25", "rand75", "top75", "entropy25"])
+            self.assertEqual(cfgs[1::2], cfgs[::2])
+            nice = {"rand50": 0, "top50": 0, "rand25": 1000, "top25": 1000, "rand75": 2000, "top75": 2000,
+                    "entropy25": 3000}
+            for c, cfg in zip(cmds, cfgs):
+                self.assertIn("--array=0-3 --ntasks=1 --gpus-per-task=1 -t 30:00:00", c)
+                self.assertIn(" TOTAL_SHARDS=4 sbatch ", c)
+                self.assertIn(f"-J ipv-6k-headmix_{cfg}_", c)
+                self.assertIn(f" --nice={nice[cfg]} ", c)
+                self.assertNotIn("--ntasks=4", c)
+                if cfg.startswith("rand"):
+                    self.assertNotIn("--dependency", c)
+                else:
+                    self.assertIn("--dependency=afterok:555 scripts/eval_ovu_slurm.sbatch", c)
+                self.assertEqual("--exclude_calibration_videos 8" in c, "DATASET=mlvu" in c)
+            table = res.stdout[res.stdout.index("wave "):].splitlines()
+            self.assertEqual(table[1].split()[:8], ["top50", "rand50", "videomme", "4", "0-3/4", "0", "-",
+                                                    f"headmix_rand50_videomme_6k_pool_{sha}"])
+            self.assertEqual(table[3].split()[6], "afterok:555")
+            # No assign job: the top files must exist; with one, an empty assignment dir is fine (rand written first)
+            empty = os.path.join(d, "empty")
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=empty, DRY_RUN="1")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("assignment missing", res.stderr)
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=empty, DRY_RUN="1",
+                               ASSIGN_JOB="555")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(self._cmds(res.stdout)), 14)
+            self.assertIn("--rule random --out_dir", res.stdout)
+            # Only the rand runs: no assign job, no top file needed
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=empty, DRY_RUN="1",
+                               CONFIGS="rand50,rand25,rand75")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual([re.search(r"headmix_(\w+)\.json", c).group(1) for c in self._cmds(res.stdout)],
+                             ["rand50", "rand50", "rand25", "rand25", "rand75", "rand75"])
+            # Filters, NICE_STEP, CHAIN
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1",
+                               CONFIGS="top25,rand50", BENCHES="mlvu", NICE_STEP="10")
+            cmds = self._cmds(res.stdout)
+            self.assertEqual(len(cmds), 2)
+            self.assertTrue(all("DATASET=mlvu" in c for c in cmds))
+            self.assertIn("headmix_rand50.json", cmds[0])
+            self.assertIn("--nice=10 ", cmds[1])
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1",
+                               ASSIGN_JOB="555", CHAIN="1", WAVE="all")
+            cmds = self._cmds(res.stdout)
+            wave1 = ":".join(f"<headmix_{c}_{b}_6k_pool_{sha}>" for c in ("rand50", "top50")
+                             for b in ("videomme", "mlvu2156"))
+            self.assertIn(f"--dependency=afterany:{wave1} ", cmds[4])  # rand25
+            self.assertIn(f"--dependency=afterok:555,afterany:{wave1} ", cmds[6])  # top25
+            # Chained on stage 1: assign job first, entropy25 included and chained on it
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=empty, DRY_RUN="1",
+                               STAGE1_JOB="4242")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cmds = self._cmds(res.stdout)
+            self.assertIn("--dependency=afterok:4242 scripts/headmix_assign.sbatch", cmds[0])
+            self.assertEqual(len(cmds), 15)
+            self.assertNotIn("--dependency", cmds[1])
+            self.assertIn("--dependency=afterok:<assign> ", cmds[3])
+            self.assertIn("headmix_entropy25.json", cmds[-1])
+            self.assertIn("--dependency=afterok:<assign> ", cmds[-1])
+            # SHARDS_SUBSET: resubmit shards 0 and 2 of one run, still of 4 shards
+            res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1",
+                               SHARDS_SUBSET="0,2", CONFIGS="top50", BENCHES="mlvu")
+            cmds = self._cmds(res.stdout)
+            self.assertEqual(len(cmds), 1)
+            self.assertIn(" TOTAL_SHARDS=4 sbatch --parsable --export=ALL --array=0,2 --ntasks=1 ", cmds[0])
+            table = res.stdout[res.stdout.index("wave "):].splitlines()
+            self.assertEqual(table[1].split()[3:5], ["2", "0,2/4"])
+            for bad in ({"SHARDS_SUBSET": "4"}, {"SHARDS_SUBSET": "0-2"}, {"SHARDS_SUBSET": "0", "SHARD_MODE": "multi"},
+                        {"CONFIGS": "top33"}, {"BENCHES": "egoschema"}, {"SHARD_MODE": "both"},
+                        {"DEP": "afterok:1?afterok:2"}, {"ASSIGN_JOB": "5", "STAGE1_JOB": "6"}, {"NICE_STEP": "-1"}):
+                res = self._submit(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1",
+                                   **bad)
+                self.assertNotEqual(res.returncode, 0, bad)
+
+    def test_single_cap_guard(self):
+        """Real path with fake sbatch / squeue: runs submitted in priority order until MAX_JOBS (array tasks
+        counted), queued names skipped, the same command repeated fills the queue; the rand files are written"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            repo, sha, _ = self._repo(d)
+            assign = os.path.join(d, "assign-new")  # nothing yet: rand written here, the rest by the assign job
+            os.makedirs(os.path.join(d, "rot"))
+            log, sq_names = os.path.join(d, "sbatch.log"), os.path.join(d, "names")
+            path = self._fake_sbatch(d) + os.pathsep + self._fake_squeue(d) + os.pathsep + os.environ["PATH"]
+            env = dict(default_mode=True, WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, ROT_DIR=os.path.join(d, "rot"),
+                       RESULTS=os.path.join(d, "res"), SBATCH_LOG=log, SQ_LOG=os.path.join(d, "sq.log"),
+                       SQ_NAMES=sq_names, PATH=path)
+
+            def calls():
+                if not os.path.exists(log):
+                    return []
+                with open(log) as f:
+                    return [line.split() for line in f]
+
+            def tag(cfg, bench):
+                return f"headmix_{cfg}_{bench}_6k_pool_{sha}"
+
+            # First submit: 16 stage-1 tasks queued; assign (17) + rand50 x2 (25) + top50 videomme (29) fit
+            with open(sq_names, "w") as f:
+                f.write("900_[0-15] headmix-sens\n")
+            res = self._submit(STAGE1_JOB="900", SQ_COUNT="16", **env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            c = calls()
+            self.assertEqual(len(c), 4)
+            self.assertIn("--dependency=afterok:900", c[0])
+            names = [x[x.index("-J") + 1] for x in c[1:]]
+            self.assertEqual(names, ["ipv-6k-" + tag("rand50", "videomme"), "ipv-6k-" + tag("rand50", "mlvu2156"),
+                                     "ipv-6k-" + tag("top50", "videomme")])
+            self.assertNotIn("--dependency=afterok:1001", c[1])
+            self.assertIn("--dependency=afterok:1001", c[3])
+            self.assertIn("NOT submitted (MAX_JOBS=32 reached, 29 jobs queued): " + tag("top50", "mlvu2156"),
+                          res.stdout)
+            self.assertIn("ASSIGN_JOB=1001", res.stdout)
+            for p in (25, 50, 75):
+                self.assertTrue(os.path.exists(os.path.join(assign, f"headmix_rand{p}.json")))
+            # Re-run: the same queue, nothing fits; queued runs reported as such
+            with open(sq_names, "w") as f:
+                f.write("900_[0-15] headmix-sens\n1001 headmix-assign\n")
+                for i, x in enumerate(c[1:], 2):
+                    f.write(f"100{i}_[0-3] {x[x.index('-J') + 1]}\n")
+            res = self._submit(ASSIGN_JOB="1001", SQ_COUNT="29", **env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(calls()), 4)
+            self.assertIn(f"({tag('rand50', 'videomme')}) already queued as job 1002_[0-3], skipped", res.stdout)
+            # The same with STAGE1_JOB: the queued assign job is reused, not submitted again
+            res = self._submit(STAGE1_JOB="900", SQ_COUNT="29", **env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(calls()), 4)
+            self.assertIn("job 1001 (headmix-assign) is already queued, reused", res.stdout)
+            # Stage 1 done (16 tasks fewer): top50 mlvu, rand25 x2 fit (32), top25 videomme does not
+            res = self._submit(ASSIGN_JOB="1001", SQ_COUNT="20", **env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            new = calls()[4:]
+            self.assertEqual([x[x.index("-J") + 1] for x in new], ["ipv-6k-" + tag("top50", "mlvu2156"),
+                                                                   "ipv-6k-" + tag("rand25", "videomme"),
+                                                                   "ipv-6k-" + tag("rand25", "mlvu2156")])
+            self.assertIn("--dependency=afterok:1001", new[0])
+            self.assertIn("--nice=1000", new[1])
+            self.assertNotIn("--dependency=afterok:1001", new[1])
+            self.assertIn("NOT submitted", res.stdout)
+            # The assign job has ended without assign_summary.csv: refused; with it and the files, no dependency
+            with open(sq_names, "w") as f:
+                f.write("")
+            res = self._submit(ASSIGN_JOB="1001", SQ_COUNT="0", **env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("no longer queued", res.stderr)
+            open(os.path.join(assign, "assign_summary.csv"), "w").close()
+            res = self._submit(ASSIGN_JOB="1001", SQ_COUNT="0", **env)
+            self.assertIn("assignment missing", res.stderr)  # top files are not there
+            for cfg in ("top25", "top50", "top75"):
+                open(os.path.join(assign, f"headmix_{cfg}.json"), "w").close()
+            res = self._submit(ASSIGN_JOB="1001", SQ_COUNT="0", CONFIGS="top75", BENCHES="videomme", **env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            last = calls()[-1]
+            self.assertFalse(any(a.startswith("--dependency") for a in last))
+            self.assertIn("--nice=2000", last)
+            with open(os.path.join(d, "res", "submitted_eval_jobs.tsv")) as f:
+                rows = [line.rstrip("\n").split("\t") for line in f]
+            self.assertEqual(len(rows), 7)
+            self.assertEqual(rows[0][5], "single:0-3")
+
+    def test_eval_sbatch_total_shards(self):
+        """scripts/eval_ovu_slurm.sbatch honors a pre-set TOTAL_SHARDS (shard = array task id x workers + worker);
+        unset: the old array-count x workers split; the last shard merges"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            sub = os.path.join(d, "submit")
+            os.makedirs(os.path.join(sub, "scripts"))
+            for name in ("env.sh", "qwen_inference_ovu.py", os.path.join("scripts", "merge_shards.py")):
+                open(os.path.join(sub, name), "w").close()
+            with open(os.path.join(sub, "scripts", "resolve_model.sh"), "w") as f:
+                f.write("export MODEL_PATH=/stub/model\n")
+            with open(os.path.join(SCRIPTS, "eval_ovu_slurm.sbatch")) as f:
+                text = f.read()
+            self.assertIn("export TMPDIR=/data/dlehddnjs245/tmp/slurm-", text)
+            script = os.path.join(sub, "job.sbatch")
+            with open(script, "w") as f:
+                f.write(text.replace("/data/dlehddnjs245/tmp/slurm-", os.path.join(d, "tmp-slurm-")))
+            bindir = os.path.join(d, "bin")
+            os.makedirs(bindir)
+            stubs = {
+                # srun: run the worker command once per task with SLURM_PROCID
+                "srun": 'n=1; while (($#)) && [[ "$1" != bash ]]; do [[ "$1" == --ntasks=* ]] && n=${1#--ntasks=}; '
+                        'shift; done\nfor ((i = 0; i < n; i++)); do SLURM_PROCID=$i "$@" || exit 1; done\n',
+                # python: the eval writes its shard's results.json, merge_shards.py marks the run merged
+                "python": 'if [[ "$1" == qwen_inference_ovu.py ]]; then shift\n'
+                          '  while (($#)); do case "$1" in --num_shards) n=$2 ;; --shard_index) i=$2 ;; esac; shift; done\n'
+                          '  s=$(printf "shard_%02d_of_%02d" "$i" "$n"); mkdir -p "$RUN_DIR/shards/$s"\n'
+                          '  echo "$s" >> "$RUN_DIR/ran"; echo {} > "$RUN_DIR/shards/$s/results.json"\n'
+                          'elif [[ "$1" == scripts/merge_shards.py ]]; then echo merged > "$2/merged"; fi\n',
+            }
+            for name, body in stubs.items():
+                with open(os.path.join(bindir, name), "w") as f:
+                    f.write("#!/usr/bin/env bash\n" + body)
+                os.chmod(os.path.join(bindir, name), 0o755)
+
+            def job(tag, task, count, workers, total=None, task_min=0):
+                env = {k: v for k, v in os.environ.items() if k not in ("TOTAL_SHARDS", "SHARD_OFFSET")}
+                env.update(SLURM_SUBMIT_DIR=sub, SLURM_JOB_ID="5", SLURM_ARRAY_TASK_ID=str(task),
+                           SLURM_ARRAY_TASK_MIN=str(task_min), SLURM_ARRAY_TASK_COUNT=str(count),
+                           SLURM_NTASKS=str(workers), PYTHON_BIN=os.path.join(bindir, "python"), EXP_TAG=tag,
+                           MODEL="Qwen/Qwen2-VL-7B-Instruct", PATH=bindir + os.pathsep + os.environ["PATH"])
+                if total is not None:
+                    env["TOTAL_SHARDS"] = str(total)
+                res = subprocess.run(["bash", script], capture_output=True, text=True, cwd=sub, env=env)
+                run_dir = os.path.join(sub, "results", "ovu", "Qwen2-VL-7B-Instruct", tag)
+                ran = []
+                if os.path.exists(os.path.join(run_dir, "ran")):
+                    with open(os.path.join(run_dir, "ran")) as f:
+                        ran = f.read().split()
+                return res, ran, os.path.exists(os.path.join(run_dir, "merged"))
+
+            # --array=0,2 with TOTAL_SHARDS=4: task 2 runs shard 2 of 4 (not 2 of 2), no merge yet
+            res, ran, merged = job("subset", 2, 2, 1, total=4)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((ran, merged), (["shard_02_of_04"], False))
+            self.assertIn("shards 2..2 of 4", res.stdout)
+            for task in (0, 1, 3):
+                res, ran, merged = job("subset", task, 4, 1, total=4)
+            self.assertEqual((sorted(ran), merged), ([f"shard_{i:02d}_of_04" for i in range(4)], True))
+            # Unset: the old behaviour (array of 2 -> 2 shards; one task x 4 workers -> 4 shards, merged)
+            res, ran, _ = job("old", 2, 2, 1)
+            self.assertEqual(ran, ["shard_02_of_02"])  # the wrong shard a subset would get without TOTAL_SHARDS
+            res, ran, merged = job("multi", 0, 1, 4)
+            self.assertEqual((ran, merged), ([f"shard_{i:02d}_of_04" for i in range(4)], True))
+            # A task outside TOTAL_SHARDS, or a malformed value: refused before any shard runs
+            for total, task in ((4, 4), ("x", 0), (0, 0)):
+                res, ran, _ = job(f"bad{total}", task, 1, 1, total=total)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(ran, [])
+                self.assertIn("TOTAL_SHARDS=", res.stderr)
 
     def _assign_job(self, d, sens, assign, **env):
         """scripts/headmix_assign.sbatch run as SLURM would (no sbatch): a scratch submit dir with the real

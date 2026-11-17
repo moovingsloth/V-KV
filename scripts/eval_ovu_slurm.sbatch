@@ -52,8 +52,19 @@ array_task_id="${SLURM_ARRAY_TASK_ID:-0}"
 array_task_min="${SLURM_ARRAY_TASK_MIN:-0}"
 array_task_count="${SLURM_ARRAY_TASK_COUNT:-1}"
 num_workers="${SLURM_NTASKS:-1}"
-export TOTAL_SHARDS=$((array_task_count * num_workers))
-export SHARD_OFFSET=$(((array_task_id - array_task_min) * num_workers))
+if [[ -n "${TOTAL_SHARDS:-}" ]]; then
+    # Set by the submitter (e.g. scripts/submit_headmix_eval.sh, TOTAL_SHARDS=4 with --array=0-3 --ntasks=1): array
+    # task i runs shards i*workers.., so a subset of the array (--array=0,2) reruns exactly those shards of the run
+    if [[ ! "$TOTAL_SHARDS" =~ ^[1-9][0-9]*$ ]] \
+        || ((array_task_id * num_workers + num_workers > TOTAL_SHARDS)); then
+        echo "TOTAL_SHARDS=$TOTAL_SHARDS does not cover array task $array_task_id x $num_workers workers" >&2
+        exit 1
+    fi
+    export SHARD_OFFSET=$((array_task_id * num_workers))
+else
+    export TOTAL_SHARDS=$((array_task_count * num_workers))
+    export SHARD_OFFSET=$(((array_task_id - array_task_min) * num_workers))
+fi
 export RUN_DIR="$OUTPUT_DIR/${MODEL##*/}/$EXP_TAG"
 mkdir -p "$RUN_DIR/logs"
 export MODEL_PATH DATASET METHOD BLOCK_SIZE COMPRESS_FRAMES MAX_FRAMES OUTPUT_DIR EXP_TAG
