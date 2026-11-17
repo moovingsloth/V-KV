@@ -16,10 +16,12 @@ The experiment has three stages:
 1. **Sensitivity** (`scripts/headmix_sensitivity.py`, 16 GPU tasks): for each KV head `h`, how much the answer
    changes when only `h` is 2-bit OSCAR and the other 111 heads are 4-bit KIVI, on the 8 MLVU OSCAR calibration
    videos. The baseline pass also measures every head's video attention share and temporal entropy on those videos
-   and dumps the InfiniPot-V eviction score of every video token for all 28 layers.
+   and dumps the InfiniPot-V eviction score of every video token for all 28 layers. Every run records its wall
+   time and peak GPU memory.
 2. **Assignment** (`scripts/headmix_aggregate.py`, `scripts/headmix_assign.py`, CPU): one row per head, then
    six `--head_bits` files: the 25 / 50 / 75 % most sensitive heads 4-bit (`top25/50/75`) and the same counts
-   at random (`rand25/50/75`); for the next step also `entropy25` (video heads ranked by temporal entropy).
+   at random (`rand25/50/75`); for the next step also `entropy25` (all 112 heads ranked by temporal entropy, no
+   video share filter).
 3. **Evaluation** (`scripts/submit_headmix_eval.sh`) in three 16-GPU waves, top50 → top25 → top75, each the
    selected file and its random control on Video-MME (2,700 questions) and MLVU (2,156 = 2,174 without the 8
    calibration videos), with the baseline arguments plus `--kv_bits mixed --head_bits <file>`; then entropy25.
@@ -173,6 +175,17 @@ Metrics per (video, head), baseline vs variant:
 | `kept_tokens_head`, `kept_tokens_base`, `kept_tokens_layer_others_mean` | retained vision tokens of head `h` in the variant and in the baseline; mean of the other 3 heads of its layer in the variant. Taken from the cache right after the prefill, before the answer-prefix forward appends the question tokens (which `cache.stats()` would count as vision) |
 | `kv_bytes`, `kv_bytes_2bit`, `kv_bytes_base` | cache bytes after the prefill (also before the answer-prefix forward) |
 
+Measured cost, in the baseline row and in every variant row (each row's own run):
+
+| field | definition |
+| --- | --- |
+| `prefill_s` | wall time of the streaming prefill |
+| `total_s` | wall time of the whole run of that configuration: prefill + answer-prefix forward (the answer logits); for the baseline it includes the video attention pass of that forward |
+| `peak_mem_alloc_bytes`, `peak_mem_reserved_bytes` | `torch.cuda.max_memory_allocated()` / `max_memory_reserved()` after the run, with `torch.cuda.reset_peak_memory_stats()` at its start; `null` without CUDA |
+
+Wall times are read after `torch.cuda.synchronize()`. These are measurements, not settings: they are not in the
+experiment fingerprint, so they do not affect resume. A shard produced by older code has no such fields.
+
 Layers before `h // 4` see identical caches in both runs (same inputs, same compressions), so `attn_out_mse` is
 the effect of head `h`'s cache alone; later layers also see the changed hidden states.
 
@@ -286,11 +299,17 @@ size of each dump and stores them in the baseline row (`evict_dump_raw_bytes`, `
   `cal_vis_share_min` (over the videos), `cal_entropy_mean` (over the videos where it is defined),
   `cal_entropy_n_defined`, `cal_n_videos`, and per video `cal_vis_share_<video>`, `cal_entropy_<video>` (empty =
   undefined). `sensitivity_long.csv` has them per (video, head) as `cal_vis_share`, `cal_entropy`.
+  Last, the measured cost of the head's variant runs, mean over the videos: `variant_prefill_s_mean`,
+  `variant_total_s_mean`, `variant_peak_mem_alloc_mean`, `variant_peak_mem_reserved_mean` (bytes); empty for rows
+  without the fields (older code) and for the memory on CPU. `sensitivity_long.csv` has the per-run `prefill_s`,
+  `total_s`, `peak_mem_alloc_bytes`, `peak_mem_reserved_bytes`.
 - `sensitivity_table.json`: the rows plus meta: shards, videos, expected / found / missing pairs, the vis_share
   path and sha256, baseline answer per video with the largest difference between the shards' copies of its option
   and top-10 probabilities (`max_option_prob_diff`, `max_topk_prob_diff`), `baseline_tolerance`, git commits, and
   `calibration_video_attention` (definition, videos with / without it, frames, question tokens, the largest
-  difference between the shards' copies, which should be 0).
+  difference between the shards' copies, which should be 0), and `baseline_cost`: the baseline runs' `prefill_s`,
+  `total_s`, `peak_mem_alloc_bytes`, `peak_mem_reserved_bytes`, mean per video over the 16 shards' copies and
+  overall (`n_runs`).
 
 It exits 1 if any of the 112 x 8 pairs is missing (`--allow_missing` to inspect anyway); the tables are written.
 It exits **2 without writing a table** (and removes its earlier `sensitivity_table.csv/.json`,
@@ -327,37 +346,46 @@ aggregator does not modify the shard (the resuming task repairs it), so it is sa
 
 ### Entropy selection (next step): `--rule entropy --ratio 0.25`
 
-The 11/17 offline analysis found that, among heads that look at the video, the rank of the normalized temporal
-entropy is stable across videos (Spearman 0.55–0.84 after the 0.20 share filter, 0.838 between the MLVU and Video-MME
-means), while the share itself and the middle-80 % mass are not. So:
+The 11/17 offline analysis found that the rank of the normalized temporal entropy is stable across videos (Spearman
+0.55–0.84 among heads with share ≥ 0.20, 0.838 between the MLVU and Video-MME means), while the share itself and
+the middle-80 % mass are not. The design owner (11/17, round 4) dropped the share filter: every head is ranked.
 
 ```
 python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <OUT_DIR>/sensitivity_table.csv --out_dir <ASSIGN_DIR>
 ```
 
-- Candidates: KV heads whose calibration video share is ≥ 0.20 (`--vis_share_min`) on **all** 8 videos
-  (`cal_vis_share_min`) and whose entropy is defined on all 8. `--vis_share_rule mean` uses the mean share over
-  the videos instead (documented alternative, not the default). A table without the calibration columns for all
-  `--num_videos` (8) videos is an error (exit 1).
-- Ranked by `cal_entropy_mean`, descending (ties: flat index). The first round(0.25 x 112) = 28 are the selected
-  heads: **4-bit**, the other 84 2-bit (avg 2.5 bits, the same as top25 / rand25, so `rand25` is its random
-  control). `--selected_bits 2` instead gives the selected heads 2-bit (more tokens) and the rest 4-bit
-  (`headmix_entropy25_sel2bit.json`); which direction the entropy heads should go is open (see the report).
-- Output: `headmix_entropy25.json` (as the other files, plus `heads_selected`, `selected_bits`,
-  `random_control`) and `entropy25_report.json` (candidates with their entropy and share, exclusion counts; with
-  `--selected_bits 2` the names are `headmix_entropy25_sel2bit.json` / `entropy25_sel2bit_report.json`). On success
-  the report has `"status": "ok"`, the rule settings (`rule`, `ratio`, `vis_share_min`, `vis_share_rule`,
-  `selected_bits`), `source_table_sha256` and the assignment's path and `assignment_sha256`.
-- **No stale file.** A run first renames an earlier `headmix_entropy25.json` to `headmix_entropy25.json.stale`, so
-  only a successful run leaves an assignment. Any failure writes the report with `"status": "error"` and the message
-  and exits non-zero.
-- **No padding.** With fewer than 28 candidates only the report is written, with `"status": "shortfall"` and the
-  reason, and the exit code is 3. (The 11/16 dump had 18 heads with share ≥ 0.20 on all of its 4 videos, so a
-  shortfall on 8 videos is possible.) `scripts/headmix_assign.sbatch` runs this after the six files and treats exit 3
-  as success; `submit_headmix_eval.sh` then skips the entropy25 wave and says why.
+- Rule `entropy_nofilter`: **all 112 KV heads**, no video share filter, ranked by `cal_entropy_mean` (normalized
+  temporal entropy, mean over the 8 calibration videos where it is defined; the stage-1 baseline pass on the
+  calibration videos only), descending; ties by flat index ascending. A head whose entropy is undefined on every
+  video (video share 0 on all of them) ranks last, by flat index; such heads are selected only if fewer than 28
+  heads have an entropy (then `counts.selected_without_entropy` > 0 in the report and a warning is printed). A head
+  with an entropy on some videos only ranks by the mean over those (`cal_entropy_n_defined` says on how many).
+- The first round(0.25 x 112) = 28 are the selected heads: **4-bit**, the other 84 2-bit (avg 2.5 bits, the same as
+  top25 / rand25, so `rand25` is its random control). `--selected_bits 2` instead gives the selected heads 2-bit
+  (more tokens) and the rest 4-bit (`headmix_entropy25_sel2bit.json`, `entropy25_sel2bit_*`).
+- There is no shortfall any more: `--vis_share_min` / `--vis_share_rule` are removed (passing them is an error) and
+  exit 3 is gone. A table without the calibration columns, or with them for fewer than `--num_videos` (8) videos, is
+  an error (exit 1, report with `"status": "error"`).
+- Outputs in `<ASSIGN_DIR>`:
+  - `headmix_entropy25.json`: the same format as the other `--head_bits` files (`head_bits` [28][4], `avg_kv_bits`,
+    `n_heads_4bit`, `heads_4bit`, ...) plus `rule` `entropy_nofilter`, `heads_selected`, `selected_bits`,
+    `num_videos`, `random_control`, `source_table` and its sha256;
+  - `entropy25_report.json`: `"status": "ok"`, `rule`, `ratio`, `selected_bits`, `num_videos`,
+    `source_table_sha256`, `assignment` and `assignment_sha256`, `selected` (rank, layer, kv_head, flat_head,
+    `cal_entropy_mean`, `n_defined`) and `counts` (num_heads, selected, entropy_defined / undefined,
+    entropy_defined_on_all_videos, selected_without_entropy);
+  - `entropy25_heads.csv`: the 28 selected heads in rank order: `rank, flat_head, layer, kv_head, cal_entropy_mean,
+    cal_entropy_n_defined, cal_vis_share_mean`.
+- **No stale file.** A run first renames an earlier `headmix_entropy25.json` and `entropy25_heads.csv` to `.stale`,
+  so only a successful run leaves an assignment. Any failure writes the report with `"status": "error"` and the
+  message and exits non-zero.
 - `headmix_assign.py --check_report <ASSIGN_DIR>/entropy25_report.json --assignment <ASSIGN_DIR>/headmix_entropy25.json`
-  exits 0 only if the report says ok and matches the file (sha256, rule settings, source table sha256), else 1
-  with the reason.
+  exits 0 only if the report says ok and matches the file (sha256 and `rule`, `ratio`, `selected_bits`,
+  `num_videos`, `source_table_sha256`), else 1 with the reason. An assignment or report of the old filtered rule
+  (`rule` `entropy`) does not match a new one.
+- `scripts/headmix_assign.sbatch` runs the rule after the six files. With `ENTROPY_ONLY=1` it skips the
+  aggregation and the six files and runs only the entropy rule on `$SENS_DIR/sensitivity_table.csv` (CPU only; see
+  "Seraph procedure", case b).
 
 ## Stage 3: evaluation in waves
 
@@ -396,10 +424,19 @@ tasks count); a run is 4 GPUs and 1 job.
 The random control of a wave has the same number of 4-bit heads, drawn with numpy seed 0 (stage 2). With
 `WAVE=all` each wave waits (`afterany`) for every job of the previous one, so at most 16 GPUs are requested at once
 and a failed run does not hold back the next wave. All waves: 14 jobs + 1 assignment job (`STAGE1_JOB`) = 15; with
-the 16 stage-1 array tasks still queued 31 ≤ 32, so nothing else of the user may be queued then. entropy25 is
-skipped with the reason if `entropy25_report.json` reports a shortfall, and under `WAVE=all` also if its file does
-not exist yet (always the case when chained on stage 1: submit `WAVE=entropy25` after the assignment job).
-`WAVE=entropy25` alone fails if neither the file nor a shortfall report exists. An existing `headmix_entropy25.json`
+the 16 stage-1 array tasks still queued 31 ≤ 32, so nothing else of the user may be queued then. Under `WAVE=all`
+entropy25 is skipped with the reason if its file does not exist yet (always the case when chained on stage 1:
+submit `WAVE=entropy25` after the assignment job). `WAVE=entropy25` alone fails if the file does not exist. (A
+`"status": "shortfall"` report, only written by the old filtered rule, still makes the script skip the wave.)
+
+`DEP=<dependency>` (e.g. `DEP=afterany:111:222:333`; only without `STAGE1_JOB`, checked against
+`after|afterany|afterok|afternotok:<ids>`) is the `--dependency` of the first submitted wave, e.g. to queue
+`WAVE=entropy25` behind the jobs of the top75 wave; later waves still wait for the previous wave. `WT`, `RESULTS`
+(default `$WT/results/headmix_20261117`) and `ASSIGN_DIR` (default `$RESULTS/assign`) are overridable: the script
+`cd`s into `WT` and runs the SHA / clean-tree check, the `qwen_inference_ovu.py` checks, `--check_report` and
+`sbatch` there, so a second worktree can submit against the original worktree's assignment
+(`WT=<second worktree> RESULTS=<original results dir>`); eval results go to `$WT/results/ovu/...`, the job manifest
+to `$RESULTS/submitted_eval_jobs.tsv`. An existing `headmix_entropy25.json`
 is submitted only if `headmix_assign.py --check_report` accepts it against `entropy25_report.json` (status ok, same
 file sha256, rule settings and source table); otherwise the script refuses (`WAVE=entropy25` or `all`) before
 submitting anything.
@@ -453,8 +490,9 @@ EXPECTED_SHA=$SHA bash scripts/submit_headmix_sensitivity.sh          # -> STAGE
 # Stages 2 + 3 chained on stage 1 (assignment job afterok stage 1, wave 1 afterok assignment, waves afterany)
 EXPECTED_SHA=$SHA STAGE1_JOB=<id> DRY_RUN=1 bash scripts/submit_headmix_eval.sh
 EXPECTED_SHA=$SHA STAGE1_JOB=<id> bash scripts/submit_headmix_eval.sh
-# ... then, once the assignment job has written headmix_entropy25.json (or a shortfall report):
-EXPECTED_SHA=$SHA WAVE=entropy25 bash scripts/submit_headmix_eval.sh
+# ... then, once the assignment job has written headmix_entropy25.json (optionally behind the top75 wave):
+EXPECTED_SHA=$SHA WAVE=entropy25 DEP=afterany:$(awk -F'\t' '$5=="top75"{print $1}' \
+    results/headmix_20261117/submitted_eval_jobs.tsv | paste -sd:) bash scripts/submit_headmix_eval.sh
 
 # ... or by hand after stage 1 finished
 PY=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python
@@ -473,6 +511,72 @@ $PY scripts/headmix_check_bytes.py results/ovu/Qwen2-VL-7B-Instruct/headmix_top5
 ```
 
 (`results/` and `logs/` are git-ignored, so outputs do not dirty the tree.)
+
+## Seraph procedure
+
+Which case applies depends on whether stage 1 was already submitted from `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix`
+at a517597 (the commit before round 4: share-filtered entropy rule, no latency / memory fields).
+
+### (a) Stage 1 not submitted yet: everything at the new commit
+
+```
+cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix
+git fetch origin && git merge --ff-only origin/exp/headmix-kv-1117   # only while none of its jobs is queued/running
+SHA=$(git rev-parse --short HEAD); git status --porcelain -uno   # must print nothing
+EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA bash scripts/submit_headmix_sensitivity.sh                  # -> STAGE1_JOB=<id>
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> DRY_RUN=1 bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> bash scripts/submit_headmix_eval.sh         # assign + waves top50/top25/top75
+# once results/headmix_20261117/assign/headmix_entropy25.json exists (the assignment job has run):
+DEP=afterany:$(awk -F'\t' '$5=="top75"{print $1}' results/headmix_20261117/submitted_eval_jobs.tsv | paste -sd:)
+EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP DRY_RUN=1 bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/submit_headmix_eval.sh
+```
+
+Stage 1 then records `prefill_s`, `total_s` and peak memory per run, and the chained assignment job writes the
+new `entropy25` files.
+
+### (b) Stage 1 + chain already submitted at a517597: do not cancel
+
+The queued stage-1 array, its assignment job and the top50 / top25 / top75 waves stay as they are. Their
+assignment job still runs the old filtered entropy rule (it may write an old-rule `headmix_entropy25.json` or a
+shortfall report; the old chain submitted no entropy25 wave). A second worktree at the new commit adds the new
+entropy rule after it:
+
+```
+O=/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix                     # original worktree: never check out here
+E=/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix-ent                 # second worktree, new commit
+RES=$O/results/headmix_20261117
+git -C $O fetch origin                                                     # updates refs only, not $O's files
+git -C $O worktree add --detach $E <new sha>   # detached: the branch is checked out in $O
+cd $E && mkdir -p logs && SHA=$(git rev-parse --short HEAD) && git status --porcelain -uno   # must print nothing
+OLD_ASSIGN=$(squeue -u $USER -h -n headmix-assign -o %i)                  # or the "(assign) ... -> job" line of the old submit
+# Entropy rule only (CPU), on the old chain's table; SENS_DIR / ASSIGN_DIR default to $RES/sensitivity, $RES/assign
+ENTROPY_ONLY=1 sbatch --parsable --export=ALL --dependency=afterok:$OLD_ASSIGN scripts/headmix_assign.sbatch
+# once $RES/assign/headmix_entropy25.json exists and $RES/assign/entropy25_report.json says "entropy_nofilter", ok:
+DEP=afterany:$(awk -F'\t' '$5=="top75"{print $1}' $RES/submitted_eval_jobs.tsv | paste -sd:)
+WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP DRY_RUN=1 bash scripts/submit_headmix_eval.sh
+WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/submit_headmix_eval.sh
+```
+
+- The ENTROPY_ONLY job moves the old chain's `headmix_entropy25.json` (if any) to `.stale` and overwrites
+  `entropy25_report.json`; only its result passes `--check_report` of the new commit (rule `entropy_nofilter`).
+  Never submit `WAVE=entropy25` from `$O`.
+- If the old assignment job fails, the ENTROPY_ONLY job never starts (`DependencyNeverSatisfied`): `scancel` it
+  and fix stage 2 first.
+- The entropy25 runs are tagged `headmix_entropy25_<bench>_6k_pool_<new sha>` and write to `$E/results/ovu/...`;
+  their random control `rand25` ran at a517597. The evaluation code (`qwen_inference_ovu.py`, `quant_kv.py`,
+  `scripts/eval_ovu_slurm.sbatch`) is identical between a517597 and the new commit (round 4 changed only the
+  headmix scripts, tests and docs), so the two are comparable.
+- Stage-1 latency / memory (`total_s`, `peak_mem_*`) are **not recorded** in this case: the shards were produced by
+  the a517597 code (only `prefill_s`). Do not retrofit them (no rerun or edit of those shards to add them); the
+  `variant_*_mean` / `baseline_cost` fields of the table stay empty / null.
+- Jobs: 16 stage-1 tasks + 1 assign + 12 eval jobs + 1 ENTROPY_ONLY = 30 ≤ 32 while stage 1 is queued; the 2
+  entropy25 jobs come after stage 1 has finished.
+- **Never `git checkout` (or pull / reset) the original headmix worktree `$O` while its jobs are queued or
+  running**: SLURM jobs read the scripts and Python code from the worktree when they start, not when they were
+  submitted, so a checkout would silently run queued stage-1 / eval jobs at another commit. The same holds for `$E`
+  while its jobs are queued. Remove `$E` (`git -C $O worktree remove $E`) only after its jobs have finished.
 
 ## Baselines to compare
 
