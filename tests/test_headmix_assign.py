@@ -242,6 +242,14 @@ class TestAggregateAndAssign(unittest.TestCase):
                     with open(os.path.join(out, name)) as a, open(os.path.join(out2, name)) as b:
                         self.assertEqual(json.load(a)["head_bits"], json.load(b)["head_bits"])
 
+    def test_vis_share_file_format(self):
+        """LF line endings and no trailing whitespace (git diff --check clean)"""
+        with open(headmix_aggregate.DEFAULT_VIS_SHARE, "rb") as f:
+            data = f.read()
+        self.assertNotIn(b"\r", data)
+        self.assertTrue(data.endswith(b"\n"))
+        self.assertEqual([i for i, line in enumerate(data.split(b"\n")) if line != line.rstrip()], [])
+
     def test_rank_ties(self):
         rows = [{"flat_head": i, "m": "1.0", "t": str(t)} for i, t in enumerate([0.5, 0.9, 0.5, 0.1])]
         rows.append({"flat_head": 4, "m": "2.0", "t": "0.0"})
