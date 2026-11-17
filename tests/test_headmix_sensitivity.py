@@ -380,6 +380,14 @@ class TestSensitivityRun(unittest.TestCase):
         self.assertEqual((base["video"], base["ground_truth"], base["n_vision_tokens"]), ("vid.mp4", "B", 48 * 24))
         self.assertGreater(base["num_compressions"], 1)
         self.assertGreater(base["evict_dump_raw_bytes"], 0)
+        # The baseline distribution, for the aggregator's cross-shard check: option probabilities, full-vocab top-k
+        self.assertAlmostEqual(sum(base["option_probs"]), 1.0, places=9)
+        self.assertEqual(len(base["option_probs"]), 4)
+        self.assertEqual("ABCD"[int(np.argmax(base["option_probs"]))], base["answer"])
+        self.assertEqual(len(base["topk_ids"]), sens.BASELINE_TOPK)
+        self.assertEqual(base["topk_ids"][0], base["argmax"])
+        self.assertEqual(base["topk_probs"], sorted(base["topk_probs"], reverse=True))
+        self.assertTrue(0 < sum(base["topk_probs"]) <= 1 + 1e-9)
         # Video attention of the baseline: per KV head [layers][kv heads] and query head [layers][Hq]
         va = base["video_attention"]
         self.assertEqual((va["frames"], va["question_tokens"]), (48, 5))  # <|vision_end|> + 4 question tokens
@@ -425,6 +433,8 @@ class TestSensitivityRun(unittest.TestCase):
         self.assertEqual(os.path.getmtime(dump), mtime)
         # The baseline is deterministic: same answer logits, same variant metrics
         self.assertEqual(rows2[0]["option_logprobs"], base["option_logprobs"])
+        self.assertEqual((rows2[0]["option_probs"], rows2[0]["topk_ids"], rows2[0]["topk_probs"]),
+                         (base["option_probs"], base["topk_ids"], base["topk_probs"]))
         self.assertEqual(rows2[0]["video_attention"], base["video_attention"])
         first = next(r for r in rows[1:] if r["flat_head"] == 2)
         self.assertAlmostEqual(rows2[1]["kl_full"], first["kl_full"], places=9)

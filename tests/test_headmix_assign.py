@@ -55,10 +55,11 @@ def _fake_attention(vi, num_layers=28, num_kv_heads=4):
 
 
 def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16, skip=(), attention=True,
-                 experiment=None):
+                 experiment=None, baseline=None):
     """
     Stage-1 shard outputs with synthetic metrics: kl_full = flat / 100 + video index / 1000. experiment(s) -> the
-    experiment fingerprint of shard s (default: the same for all)
+    experiment fingerprint of shard s (default: the same for all); baseline(s, vi) -> fields replacing those of the
+    baseline row of shard s, video vi (default: the same distribution everywhere)
     """
     n = num_layers * num_kv_heads
     shards = os.path.join(sens_dir, "shards")
@@ -71,7 +72,10 @@ def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16,
         fp = headmix_aggregate.canonical_sha256(fingerprint)
         with open(os.path.join(shards, tag + ".jsonl"), "w") as f:
             for vi, v in enumerate(videos):
-                base = {"kind": "baseline", "video": v, "answer": "A", "ground_truth": "A"}
+                base = {"kind": "baseline", "video": v, "answer": "A", "ground_truth": "A",
+                        "option_probs": [0.7, 0.2, 0.1], "topk_ids": [5, 9, 2], "topk_probs": [0.5, 0.2, 0.1]}
+                if baseline:
+                    base.update(baseline(s, vi))
                 if attention:
                     base["video_attention"] = _fake_attention(vi, num_layers, num_kv_heads)
                 f.write(json.dumps({**base, "fingerprint": fp}) + "\n")
@@ -241,6 +245,41 @@ class TestAggregateAndAssign(unittest.TestCase):
             self._assert_rejected(d, ["--sens_dir", d], "shard_07_of_16.jsonl: meta without an intact")
             os.remove(meta)
             self._assert_rejected(d, ["--sens_dir", d], "shard_07_of_16.jsonl: no shard_07_of_16.json")
+
+    def test_baseline_consistency(self):
+        """Every shard recomputes each video's baseline: answers and distributions must agree within the
+        tolerance (max abs probability difference, 1e-3), otherwise no table"""
+        def shard9(fields):
+            return lambda s, vi: fields if (s, vi) == (9, 1) else {}
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            # The reviewer's case: same answer, option probabilities (0.9, 0.1) vs (0.6, 0.4)
+            _fake_shards(d, ["v0", "v1"], baseline=lambda s, vi: {"option_probs": [0.9, 0.1] if s < 8 else [0.6, 0.4]})
+            err = self._assert_rejected(d, ["--sens_dir", d], "v0: shard_08_of_16.jsonl option probabilities differ")
+            self.assertIn("0.3", err)
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d, "--baseline_tol", "0.5"]), 0)  # the knob
+            for fields, message in (({"answer": "B"}, "answer B != A"),
+                                    ({"option_probs": [0.7, 0.2, 0.1 + 2e-3]}, "option probabilities differ"),
+                                    ({"option_probs": [0.7, 0.3]}, "option probabilities differ"),
+                                    ({"topk_probs": [0.497, 0.2, 0.1]}, "top-3 probabilities differ"),
+                                    # 9 (0.2) out of the top-k, 7 in at 0.2: both differ by >= 0.2 - 0.1
+                                    ({"topk_ids": [5, 7, 2]},
+                                     "top-3 probabilities differ from shard_00_of_16.jsonl by 0.1 "),
+                                    ({"option_probs": None}, "no baseline distribution")):
+                with self.subTest(message):
+                    _fake_shards(d, ["v0", "v1"], baseline=shard9(fields))
+                    self._assert_rejected(d, ["--sens_dir", d], f"v1: shard_09_of_16.jsonl {message}")
+            # Numerical noise within the tolerance, and a near-tie swapping in the top-k: accepted
+            _fake_shards(d, ["v0", "v1"], baseline=shard9({"option_probs": [0.7005, 0.1995, 0.1],
+                                                           "topk_ids": [5, 9, 7], "topk_probs": [0.5, 0.2, 0.1005]}))
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d]), 0)
+            with open(os.path.join(d, "sensitivity_table.json")) as f:
+                meta = json.load(f)["meta"]
+            self.assertTrue(meta["baseline_consistent"])
+            self.assertEqual(meta["baseline_tolerance"], 1e-3)
+            self.assertAlmostEqual(meta["baseline"]["v1"]["max_option_prob_diff"], 5e-4)
+            self.assertAlmostEqual(meta["baseline"]["v1"]["max_topk_prob_diff"], 5e-4)
+            self.assertEqual((meta["baseline"]["v0"]["max_option_prob_diff"], meta["baseline"]["v0"]["shards"]),
+                             (0.0, 16))
 
     def test_truncated_shard(self):
         """An incomplete last record is dropped with a warning (that pair counts as missing); a corrupt record

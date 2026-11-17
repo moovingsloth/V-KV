@@ -15,14 +15,18 @@ Reads <sens_dir>/shards/*.jsonl (and the shards' .json meta for the video list a
                          the videos where it is defined), cal_entropy_n_defined, cal_n_videos, and per video
                          cal_vis_share_<video>, cal_entropy_<video> (empty = undefined)
   sensitivity_table.json the same rows plus meta: inputs, --vis_share path and sha256, missing pairs, baseline
-                         answers per video and whether every shard's baseline agreed, which videos have the
-                         calibration attention and how much the shards' copies differ
+                         answer per video with the largest difference between the shards' copies of its option and
+                         top-k probabilities, which videos have the calibration attention and how much the shards'
+                         copies differ
 All num_layers x num_kv_heads heads x all videos must be present: missing pairs are listed and the exit code is 1
 (the tables are still written; --allow_missing exits 0).
 Shards must be consistent, otherwise the exit code is 2 (EXIT_REJECTED), no table is written and this script's
 earlier outputs in --out_dir are removed: every shard has a meta with an intact experiment fingerprint
 (headmix_sensitivity.py), every row carries its shard's fingerprint, and all shards share one experiment (settings,
-code, OSCAR rotations, videos and questions; only the head range differs).
+code, OSCAR rotations, videos and questions; only the head range differs), and every shard's copy of a video's
+baseline (each task recomputes it; its variants are measured against it) has the same answer letter and option
+probabilities and full-vocabulary top-10 probabilities within --baseline_tol (1e-3, max absolute difference to the
+first shard's copy; for a token in only one top-10 list, the lower bound p - the other list's smallest p).
 A shard whose last record is incomplete (task killed during an append) is read without it, with a warning; the file
 is not modified here (the resuming task repairs it). An invalid record elsewhere is an error.
 """
@@ -174,6 +178,68 @@ def video_attention(baselines: list) -> tuple:
     return out, diff
 
 
+def topk_diff(a_ids: list, a_p: list, b_ids: list, b_p: list) -> float:
+    """
+    Largest |p_a - p_b| over the tokens of two top-k lists of the full-vocabulary distribution. A token in one list
+    only is below the other list's smallest probability there: its difference is at least p - that smallest one,
+    which is what is counted
+    """
+    a, b = dict(zip(a_ids, a_p)), dict(zip(b_ids, b_p))
+    out = 0.0
+    for t in set(a) | set(b):
+        if t in a and t in b:
+            out = max(out, abs(a[t] - b[t]))
+        elif t in a:
+            out = max(out, a[t] - min(b.values()))
+        else:
+            out = max(out, b[t] - min(a.values()))
+    return out
+
+
+def baseline_check(baselines: list, tol: float) -> tuple:
+    """
+    ({video: summary}, errors). Every shard recomputes each video's baseline (all 4-bit), and its variants are
+    measured against it, so all copies must agree: the same answer letter, option probabilities and full-vocab
+    top-k probabilities within tol (max absolute difference against the first shard's copy)
+    """
+    out, errors = {}, []
+    for row in baselines:
+        v = row["video"]
+        if row.get("option_probs") is None or row.get("topk_ids") is None or row.get("topk_probs") is None:
+            errors.append(f"{v}: {row['_shard']} no baseline distribution (option_probs / topk_*) recorded")
+            continue
+        if v not in out:
+            out[v] = {"answer": row.get("answer"), "ground_truth": row.get("ground_truth"),
+                      "task_type": row.get("task_type"), "shards": 1, "reference_shard": row["_shard"],
+                      "option_probs": row["option_probs"], "max_option_prob_diff": 0.0, "max_topk_prob_diff": 0.0,
+                      "_ref": row}
+            continue
+        e, ref = out[v], out[v]["_ref"]
+        e["shards"] += 1
+        where = f"{v}: {row['_shard']}"
+        if row.get("answer") != ref.get("answer"):
+            errors.append(f"{where} answer {row.get('answer')} != {ref.get('answer')} of {ref['_shard']}")
+        if len(row["option_probs"]) != len(ref["option_probs"]):
+            errors.append(f"{where} option probabilities differ: {len(row['option_probs'])} options, "
+                          f"{len(ref['option_probs'])} in {ref['_shard']}")
+        else:
+            d = max(abs(a - b) for a, b in zip(row["option_probs"], ref["option_probs"]))
+            e["max_option_prob_diff"] = max(e["max_option_prob_diff"], d)
+            if d > tol:
+                errors.append(f"{where} option probabilities differ from {ref['_shard']} by {d:.3g} > {tol:g}: "
+                              f"{[round(x, 4) for x in row['option_probs']]} vs "
+                              f"{[round(x, 4) for x in ref['option_probs']]}")
+        d = topk_diff(row["topk_ids"], row["topk_probs"], ref["topk_ids"], ref["topk_probs"])
+        e["max_topk_prob_diff"] = max(e["max_topk_prob_diff"], d)
+        if d > tol:
+            errors.append(f"{where} top-{len(ref['topk_ids'])} probabilities differ from {ref['_shard']} by "
+                          f"{d:.3g} > {tol:g}")
+    for e in out.values():
+        del e["_ref"]
+        e["consistent"] = True  # rejected otherwise
+    return out, errors
+
+
 def calibration_columns(attn: dict, videos: list, layer: int, kv_head: int) -> dict:
     """cal_* columns of one KV head from the videos' baseline video_attention"""
     shares, ents, out = [], [], {}
@@ -194,7 +260,7 @@ def calibration_columns(attn: dict, videos: list, layer: int, kv_head: int) -> d
 
 
 def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num_layers: int, num_kv_heads: int):
-    """(table rows, long rows, missing pairs, videos, baseline summary, video attention meta)"""
+    """(table rows, long rows, missing pairs, videos, video attention meta)"""
     videos = []
     for meta in metas:
         for v in meta.get("videos", []):
@@ -227,21 +293,12 @@ def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num
         out.update(vis_share.get((layer, kv_head), {}))
         out.update(calibration_columns(attn, videos, layer, kv_head))
         table.append(out)
-    base = {}
-    for row in baselines:
-        entry = base.setdefault(row["video"], {"answers": set(), "ground_truth": row.get("ground_truth"),
-                                               "task_type": row.get("task_type"), "shards": 0})
-        entry["answers"].add(row.get("answer"))
-        entry["shards"] += 1
-    baseline = {v: {"answer": next(iter(e["answers"])) if len(e["answers"]) == 1 else sorted(e["answers"]),
-                    "consistent": len(e["answers"]) == 1, "ground_truth": e["ground_truth"],
-                    "task_type": e["task_type"], "shards": e["shards"]} for v, e in base.items()}
     attn_meta = {"definition": ATTN_DEFINITION, "videos_with": [v for v in videos if v in attn],
                  "videos_missing": [v for v in videos if v not in attn], "max_shard_difference": attn_diff,
                  "frames": {v: attn[v]["frames"] for v in videos if v in attn},
                  "question_tokens": {v: attn[v].get("question_tokens") for v in videos if v in attn},
                  "n_undefined_kv": {v: attn[v]["n_undefined_kv"] for v in videos if v in attn}}
-    return table, long_rows, missing, videos, baseline, attn_meta
+    return table, long_rows, missing, videos, attn_meta
 
 
 def write_csv(path: str, rows: list, fields=None):
@@ -252,6 +309,9 @@ def write_csv(path: str, rows: list, fields=None):
         w.writerows(rows)
 
 
+# Shards' copies of a baseline are the same computation (bit-identical on the CPU, tested); 1e-3 leaves room for
+# GPU kernel nondeterminism and is far below a material difference such as (0.9, 0.1) vs (0.6, 0.4)
+BASELINE_TOL = 1e-3
 OUTPUTS = ("sensitivity_table.csv", "sensitivity_table.json", "sensitivity_long.csv")
 EXIT_REJECTED = 2  # inconsistent shards: no table written (exit 1 = pairs missing, tables written)
 
@@ -277,17 +337,21 @@ def main(argv=None):
     p.add_argument("--num_layers", type=int, default=None, help="default: from the shard meta (28)")
     p.add_argument("--num_kv_heads", type=int, default=None, help="default: from the shard meta (4)")
     p.add_argument("--allow_missing", action="store_true")
+    p.add_argument("--baseline_tol", type=float, default=BASELINE_TOL,
+                   help="largest absolute difference of a baseline probability between shards (option letters and "
+                        "full-vocab top-k), default %(default)g")
     args = p.parse_args(argv)
     out_dir = args.out_dir or args.sens_dir
     os.makedirs(out_dir, exist_ok=True)
 
     variants, baselines, metas, errors = read_shards(args.sens_dir)
-    if errors:
-        return reject(out_dir, errors)
+    baseline, baseline_errors = baseline_check(baselines, args.baseline_tol)
+    if errors or baseline_errors:
+        return reject(out_dir, errors + baseline_errors)
     num_layers = args.num_layers or next((m["num_layers"] for m in metas if "num_layers" in m), 28)
     num_kv_heads = args.num_kv_heads or next((m["num_kv_heads"] for m in metas if "num_kv_heads" in m), 4)
     vis_share = read_vis_share(args.vis_share)
-    table, long_rows, missing, videos, baseline, attn_meta = aggregate(variants, baselines, metas, vis_share,
+    table, long_rows, missing, videos, attn_meta = aggregate(variants, baselines, metas, vis_share,
                                                                        num_layers, num_kv_heads)
     write_csv(os.path.join(out_dir, "sensitivity_long.csv"), long_rows, LONG_FIELDS)
     write_csv(os.path.join(out_dir, "sensitivity_table.csv"), table)
@@ -301,7 +365,8 @@ def main(argv=None):
         "vis_share_note": "per-KV-head video attention share, 11/16 full-KV dump of Qwen2-VL-7B on 4 videos "
                           "(mean of the 7 query heads of each KV head of attn.npz query_mean)",
         "baseline": baseline,
-        "baseline_consistent": all(b["consistent"] for b in baseline.values()),
+        "baseline_consistent": True,  # checked above: shards within baseline_tolerance
+        "baseline_tolerance": args.baseline_tol,
         "calibration_video_attention": attn_meta,
         "video_sources": sorted({m.get("video_source", "") for m in metas}),
         "git_commits": sorted({m.get("git", {}).get("commit", "") for m in metas}),
@@ -310,9 +375,6 @@ def main(argv=None):
         json.dump({"meta": meta, "rows": table}, f, indent=2)
     print(f"{len(variants)}/{meta['expected_pairs']} (video, head) pairs, {len(videos)} videos -> "
           f"{os.path.join(out_dir, 'sensitivity_table.csv')}")
-    if not meta["baseline_consistent"]:
-        print("WARNING: shards disagree on a baseline answer: " + ", ".join(
-            v for v, b in baseline.items() if not b["consistent"]))
     if attn_meta["videos_missing"]:
         print("WARNING: no baseline video attention (cal_* columns empty) for: " +
               ", ".join(attn_meta["videos_missing"]))

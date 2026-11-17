@@ -72,6 +72,7 @@ from qwen_inference_ovu import OfflineVideoEval, git_repo_state, read_video_list
 from quant_kv import MixedKVLayer, QuantKVLayer  # noqa: E402
 
 DEFAULT_OUT_DIR = "/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/sensitivity"
+BASELINE_TOPK = 10  # full-vocabulary top-k of the baseline answer distribution, recorded for the cross-shard check
 METRICS = ("attn_out_mse", "attn_out_rel", "attn_head_mse", "last_hidden_mse", "kl_full", "kl_options",
            "argmax_changed", "answer_changed")
 
@@ -438,8 +439,11 @@ def run_video(ev, item: dict, inputs, heads: list, letter_ids: list, done: set, 
                                                 dump, video_attention=True)
     system_size, T, frames = stream_dims(ev, inputs)
     lo = torch.log_softmax(base["logits"][torch.tensor(letter_ids)].double(), -1)
+    # Every task recomputes this baseline: headmix_aggregate.py checks the shards agree on these distributions
+    top = torch.softmax(base["logits"].double(), -1).topk(BASELINE_TOPK)
     row = {"kind": "baseline", **key, "answer": chr(ord("A") + int(lo.argmax())), "argmax": int(base["logits"].argmax()),
-           "option_logprobs": [round(float(x), 6) for x in lo], "frames": frames, "token_per_frame": T,
+           "option_logprobs": [round(float(x), 6) for x in lo], "option_probs": lo.exp().tolist(),
+           "topk_ids": top.indices.tolist(), "topk_probs": top.values.tolist(), "frames": frames, "token_per_frame": T,
            "system_tokens": system_size, "n_vision_tokens": frames * T, "prefill_s": prefill_s,
            "kv_bytes": stats["kv_bytes"], "retained_vision_tokens_per_head": stats["retained_vision_tokens_per_head"],
            "num_compressions": stats["num_compressions"], "video_attention": base["video_attention"]}
