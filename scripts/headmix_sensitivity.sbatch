@@ -6,8 +6,8 @@
 #SBATCH --gpus-per-task=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem-per-cpu=6G
-#SBATCH -t 03:00:00
-#SBATCH -o /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/sensitivity/logs/slurm-%A_%a.out
+#SBATCH -t 02:00:00
+#SBATCH -o logs/headmix-sens-%A_%a.out
 #
 # Stage 1 of head-wise mixed precision (docs/headmix.md): scripts/headmix_sensitivity.py over the 112 KV heads of
 # Qwen2-VL-7B, 16 array tasks x 7 heads, one RTX 3090 each. Every task runs its own all-4-bit baseline per video
@@ -15,12 +15,16 @@
 # Only array task 0 writes the eviction-score dump of the baseline pass (<OUT_DIR>/evict_dump/<video>.npz);
 # DUMP_EVICT=0 turns that off.
 #
-# Submit from the headmix worktree root (the -o directory must exist before sbatch opens the log):
-#   mkdir -p /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/sensitivity/logs
-#   sbatch --test-only scripts/headmix_sensitivity.sbatch     (validates, submits nothing)
-#   sbatch scripts/headmix_sensitivity.sbatch
-# Environment (all optional): PYTHON_BIN, VIRTUAL_ENV, MODEL, ROT_DIR, OUT_DIR (keep it matching the -o path),
-# NUM_SHARDS (= array size), DUMP_EVICT. Extra arguments go to headmix_sensitivity.py.
+# Submit with scripts/submit_headmix_sensitivity.sh (checks the commit, creates logs/, prints the job id). The log is
+# logs/headmix-sens-<job>_<task>.out relative to the submit directory (the worktree root), like eval_ovu_slurm.sbatch;
+# SLURM opens it before the script runs, so logs/ (gitignored, not in a fresh checkout) must exist at submission:
+#   mkdir -p logs && sbatch --test-only scripts/headmix_sensitivity.sbatch     (validates, submits nothing)
+#   mkdir -p logs && sbatch scripts/headmix_sensitivity.sbatch
+# Time limit: 64 prefills per task (8 videos x (baseline + 7 variants)) x 26.33 s (mean per-question latency of the
+# MLVU INT4 KIVI 6K pooling-on run 117403) = 28 min, + ~10 min model / video loading and the task-0 eviction dumps
+# = ~38 min; 2 h is a 3.2x margin (docs/headmix.md).
+# Environment (all optional): PYTHON_BIN, VIRTUAL_ENV, MODEL, ROT_DIR, OUT_DIR, NUM_SHARDS (= array size),
+# DUMP_EVICT. Extra arguments go to headmix_sensitivity.py.
 set -euo pipefail
 
 cd "${SLURM_SUBMIT_DIR:?Submit this script with sbatch}"

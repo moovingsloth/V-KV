@@ -23,21 +23,59 @@ from test_headmix import TEST_TMP  # noqa: E402
 
 class TestSubmitScripts(unittest.TestCase):
     def test_sbatch_syntax(self):
-        for name in ("headmix_sensitivity.sbatch", "headmix_assign.sbatch", "submit_headmix_eval.sh"):
+        for name in ("headmix_sensitivity.sbatch", "headmix_assign.sbatch", "submit_headmix_eval.sh",
+                     "submit_headmix_sensitivity.sh"):
             subprocess.run(["bash", "-n", os.path.join(SCRIPTS, name)], check=True)
         with open(os.path.join(SCRIPTS, "headmix_sensitivity.sbatch")) as f:
             text = f.read()
         for line in ("#SBATCH --array=0-15", "#SBATCH --gpus-per-task=1", "#SBATCH -p batch_ugrad",
-                     "#SBATCH -t 03:00:00"):
+                     "#SBATCH -t 02:00:00", "#SBATCH -o logs/headmix-sens-%A_%a.out"):
             self.assertIn(line, text)
         self.assertIn('if [[ "$task" == 0 && "${DUMP_EVICT:-1}" != 0 ]]', text)
+
+    def _fake_sbatch(self, d):
+        """A bin dir with an sbatch that logs its arguments and prints a growing job id like --parsable"""
+        bindir = os.path.join(d, "bin")
+        os.makedirs(bindir)
+        path = os.path.join(bindir, "sbatch")
+        with open(path, "w") as f:
+            f.write('#!/usr/bin/env bash\n'
+                    'n=$(( $(wc -l < "$SBATCH_LOG" 2>/dev/null || echo 0) + 1001 ))\n'
+                    'echo "$n $*" >> "$SBATCH_LOG"\n'
+                    'echo "$n;seraph"\n')
+        os.chmod(path, 0o755)
+        return bindir
+
+    def test_stage1_submit(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            repo, sha, _ = self._repo(d)
+            script = os.path.join(SCRIPTS, "submit_headmix_sensitivity.sh")
+            out = os.path.join(d, "res", "sensitivity")
+            env = {**os.environ, "PYTHON_BIN": "/bin/true", "WT": repo, "OUT_DIR": out}
+            res = subprocess.run(["bash", script], capture_output=True, text=True, env={**env, "DRY_RUN": "1",
+                                                                                       "EXPECTED_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("(stage1) sbatch --parsable --export=ALL scripts/headmix_sensitivity.sbatch", res.stdout)
+            self.assertFalse(os.path.exists(os.path.join(repo, "logs")))  # DRY_RUN creates nothing
+            log = os.path.join(d, "sbatch.log")
+            env.update(PATH=self._fake_sbatch(d) + os.pathsep + os.environ["PATH"], SBATCH_LOG=log)
+            res = subprocess.run(["bash", script], capture_output=True, text=True, env={**env, "EXPECTED_SHA": sha})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("STAGE1_JOB=1001", res.stdout)
+            self.assertTrue(os.path.isdir(os.path.join(repo, "logs")))  # the -o directory, before sbatch
+            with open(os.path.join(d, "res", "submitted_stage1_jobs.tsv")) as f:
+                self.assertTrue(f.read().startswith(f"1001\tstage1\t{sha}"))
+            res = subprocess.run(["bash", script], capture_output=True, text=True,
+                                 env={**env, "EXPECTED_SHA": "0000000"})
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("refusing", res.stderr)
 
     def _repo(self, d):
         repo = os.path.join(d, "wt")
         os.makedirs(os.path.join(repo, "scripts"))
         with open(os.path.join(repo, "qwen_inference_ovu.py"), "w") as f:
             f.write('parser.add_argument("--head_bits")\n')
-        for name in ("eval_ovu_slurm.sbatch", "headmix_assign.sbatch"):
+        for name in ("eval_ovu_slurm.sbatch", "headmix_assign.sbatch", "headmix_sensitivity.sbatch"):
             open(os.path.join(repo, "scripts", name), "w").close()
         git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", repo], check=True)
