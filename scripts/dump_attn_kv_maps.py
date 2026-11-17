@@ -59,11 +59,16 @@ from attn_kv_math import (  # noqa: E402
     TOKEN_TEXT,
     TOKEN_VISION,
     accumulate_block_map,
+    attn_output_from_probs,
     chunked_attn_weights,
     compressed_token_metadata,
     finalize_block_map,
     kv_distribution,
+    parse_index_ranges,
+    qtfig2_check_rows,
+    qtfig2_query_positions,
     segment_bounds,
+    selected_attn_rows,
     segment_mass_and_entropy,
     token_metadata,
 )
@@ -213,6 +218,8 @@ class AttentionHooks:
         self.reset()
         self._orig_attn = {}
         self._rope_wrapped = []
+        self.qt = None  # Figure-2 style dump state (setup_qtfig2)
+        self.capture_pre_rope = True
 
     def reset(self):
         n = self.n_layers
@@ -262,9 +269,68 @@ class AttentionHooks:
             )
             del attn
 
+    def setup_qtfig2(self, layers, query_pos: torch.Tensor, total_len: int, n_heads: int, head_dim: int,
+                     row_chunk: int = 16, k_tile: int = 8192):
+        """Allocate CPU buffers for attention output [N, Hq, D] and selected probability rows [R, Hq, N]."""
+        pos = query_pos.to(torch.int64).cpu()
+        if pos.numel() == 0 or bool((pos[1:] <= pos[:-1]).any()) or int(pos[-1]) >= total_len or int(pos[0]) < 0:
+            raise ValueError("query_pos must be sorted, unique and inside [0, total_len)")
+        layers = sorted(set(int(x) for x in layers))
+        bad = [x for x in layers if x < 0 or x >= self.n_layers]
+        if bad:
+            raise ValueError(f"qtfig2 layers {bad} outside 0..{self.n_layers - 1}")
+        n_rows = int(pos.numel())
+        self.qt = {
+            "layers": layers,
+            "pos": pos,
+            "total_len": int(total_len),
+            "row_chunk": int(row_chunk),
+            "k_tile": int(k_tile),
+            "out": {x: torch.zeros(total_len, n_heads, head_dim, dtype=torch.float16) for x in layers},
+            "filled": {x: torch.zeros(total_len, dtype=torch.bool) for x in layers},
+            "prob": {x: torch.zeros(n_rows, n_heads, total_len, dtype=torch.float16) for x in layers},
+            "rows_done": {x: torch.zeros(n_rows, dtype=torch.bool) for x in layers},
+        }
+
+    def record_qtfig2(self, module, query, key, out, scaling):
+        qt = self.qt
+        if qt is None or self.mode is None:
+            return
+        layer = self.layer_of.get(id(module))
+        if layer is None or layer not in qt["out"]:
+            return
+        attn_output = out[0] if isinstance(out, (tuple, list)) else out
+        n_heads, n_new = query.shape[1], query.shape[2]
+        length = key.shape[2]
+        q_start = length - n_new
+        if length > qt["total_len"] or q_start < 0:
+            raise RuntimeError(f"qtfig2 layer {layer}: key length {length} / new {n_new} outside N={qt['total_len']}")
+        # FlashAttention-2 / SDPA interfaces return [B, S, Hq, D] (reshaped to Hq*D before o_proj)
+        if tuple(attn_output.shape[:3]) != (1, n_new, n_heads):
+            raise RuntimeError(f"qtfig2 layer {layer}: unexpected attention output shape {tuple(attn_output.shape)}")
+        qt["out"][layer][q_start:length] = attn_output[0].detach().to("cpu", dtype=torch.float16)
+        qt["filled"][layer][q_start:length] = True
+        pos = qt["pos"]
+        lo = int(torch.searchsorted(pos, q_start))
+        hi = int(torch.searchsorted(pos, length))
+        if hi <= lo:
+            return
+        scale = float(scaling) if scaling is not None else (1.0 / (query.shape[-1] ** 0.5))
+        q0, k0 = query[0], key[0]
+        step = qt["row_chunk"]
+        for rs in range(lo, hi, step):
+            re_ = min(hi, rs + step)
+            rows = pos[rs:re_]
+            local = (rows - q_start).to(q0.device)
+            probs = selected_attn_rows(q0.index_select(1, local), k0, rows, scale=scale,
+                                       row_chunk=step, k_tile=qt["k_tile"])
+            qt["prob"][layer][rs:re_, :, :length] = probs.to("cpu", dtype=torch.float16)
+            qt["rows_done"][layer][rs:re_] = True
+            del probs
+
     def record_pre_rope(self, k):
         # k: [B, Hkv, S, D] new tokens, pre-RoPE
-        if self.mode is None:
+        if self.mode is None or not self.capture_pre_rope:
             return
         layer = self._pre_i
         self._pre_i += 1
@@ -288,7 +354,9 @@ class AttentionHooks:
                     # some interfaces pass dropout, scaling as positional
                     pass
                 self.record_attn(module, query, key, scaling)
-                return _original(module, query, key, value, attention_mask, *args, **kwargs)
+                out = _original(module, query, key, value, attention_mask, *args, **kwargs)
+                self.record_qtfig2(module, query, key, out, scaling)
+                return out
 
             AttentionInterface.register(name, forward)
         self._wrap_rope("transformers.models.qwen2_vl.modeling_qwen2_vl")
@@ -589,6 +657,215 @@ def analyze_one_mode(
     return meta
 
 
+def _save_npz_atomic(path: str, payload: dict) -> int:
+    """np.savez_compressed to path via a temp name in the same folder; returns the file size."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        np.savez_compressed(f, **{k: (v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v))
+                                  for k, v in payload.items()})
+    os.replace(tmp, path)
+    return os.path.getsize(path)
+
+
+def analyze_qtfig2(
+    ev,
+    hooks: AttentionHooks,
+    inputs,
+    item: dict,
+    out_dir: str,
+    *,
+    layers: list[int],
+    extra_ranges: list[tuple[int, int]],
+    row_chunk: int,
+    k_tile: int,
+    formatted_question: str,
+    pv_rel_tol: float = 0.05,
+) -> dict:
+    """Quantizable Transformers Figure 2 style dump on the Full-KV cache.
+
+    For each layer in `layers` writes qtfig2_L{layer}.npz with
+      v          [N, Hkv, D] fp16   cache V (no RoPE on V)
+      attn_out   [N, Hq, D]  fp16   per-head attention output P·V before o_proj, every query token
+      prob       [R, Hq, N]  fp16   softmax rows of the selected queries (0 after the query position)
+      query_pos  [R] int64, query_kind [R] uint8 (1 system, 2 frame centre, 4 question, 8 extra; OR'd),
+      query_frame [R] int32 (-1 if not vision), token_type [N] int8, token_frame [N] int32
+    plus qtfig2_meta.json (layout, selected rows, P·V reconstruction check, sizes, timings).
+    Nothing is deleted; each file is written under a temp name and renamed.
+    """
+    model = ev.model
+    input_ids = inputs["input_ids"]
+    vid = model.config.video_token_id
+    frames = int(inputs["video_grid_thw"][0, 0].item())
+    merge = 2
+    grid_rows = int(inputs["video_grid_thw"][0, 1].item() // merge)
+    grid_cols = int(inputs["video_grid_thw"][0, 2].item() // merge)
+    mask_idx = (input_ids[0] == vid).nonzero(as_tuple=True)[0]
+    system_size = int(input_ids[0, :mask_idx[0] - 1].shape[-1] + 1)
+    inst_size = int(input_ids[0, mask_idx[-1] + 2:].shape[-1] + 1)
+    tokens_per_frame = int((input_ids == vid).sum() // frames)
+    if tokens_per_frame != grid_rows * grid_cols:
+        raise RuntimeError(f"tokens_per_frame {tokens_per_frame} != {grid_rows}*{grid_cols}")
+    vis_tokens = frames * tokens_per_frame
+    post = input_ids[:, mask_idx[-1] + 1:]
+    n_q = int(post.shape[1])
+    total_len = system_size + vis_tokens + n_q
+
+    cfg = getattr(model.config, "text_config", model.config)
+    n_q_heads = cfg.num_attention_heads
+    n_kv_heads = cfg.num_key_value_heads
+    head_dim = cfg.hidden_size // cfg.num_attention_heads
+
+    sel = qtfig2_query_positions(system_size, frames, grid_rows, grid_cols, n_q, extra_ranges)
+    if int(sel["total_len"]) != total_len:
+        raise RuntimeError(f"layout mismatch {int(sel['total_len'])} != {total_len}")
+    n_rows = int(sel["query_pos"].numel())
+    print(f"qtfig2: N={total_len} rows={n_rows} layers={layers} system={system_size} frames={frames} "
+          f"grid={grid_rows}x{grid_cols} question={n_q} extra={extra_ranges}", flush=True)
+
+    os.makedirs(out_dir, exist_ok=True)
+    restore_attn2d = hooks.collect_attn2d
+    hooks.collect_attn2d = False  # the O(N^2) running map is not needed here and dominated 1116 prefill time
+    hooks.total_len = total_len
+    hooks.reset()
+    restore_pre_rope = hooks.capture_pre_rope
+    hooks.capture_pre_rope = False  # pre-RoPE K is not used here (saves ~1.3 GB host RAM)
+    hooks.setup_qtfig2(layers, sel["query_pos"], total_len, n_q_heads, head_dim, row_chunk=row_chunk, k_tile=k_tile)
+
+    hooks.mode = "prefill"
+    hooks.begin_forward()
+    t0 = time.time()
+    try:
+        with torch.inference_mode():
+            from transformers import DynamicCache
+            pkv, pos_full = ev._block_wise_prefill(
+                inputs, input_ids, DynamicCache(), system_size, inst_size,
+                tokens_per_frame, input_ids.shape[1] - system_size - inst_size, frames,
+            )
+    finally:
+        hooks.mode = None
+    prefill_s = time.time() - t0
+    cache_after_prefill = pkv.get_seq_length()
+    if cache_after_prefill != system_size + vis_tokens:
+        raise RuntimeError(f"cache after prefill {cache_after_prefill} != {system_size + vis_tokens}: not a Full-KV cache")
+
+    pos = torch.arange(n_q, device=post.device).expand(1, -1)
+    pos = (pos + pos_full[0, 0, -1] + 1).unsqueeze(0).expand(3, -1, -1)
+    hooks.mode = "text"
+    hooks.begin_forward()
+    t1 = time.time()
+    try:
+        with torch.inference_mode():
+            _ = model(post, past_key_values=pkv, position_ids=pos)
+    finally:
+        hooks.mode = None
+    question_s = time.time() - t1
+    cache_len = pkv.get_seq_length()
+    if cache_len != total_len:
+        raise RuntimeError(f"cache_len {cache_len} != {total_len}")
+
+    tokens = token_metadata(input_ids, vid, system_size, grid_rows, grid_cols, None, cache_len)
+    qt = hooks.qt
+    # Rows for the P·V reconstruction check: first / middle / last row of each kind, plus the last row
+    check_idx = qtfig2_check_rows(sel["query_kind"])
+    files, checks = {}, {}
+    t2 = time.time()
+    for layer in qt["layers"]:
+        if not bool(qt["filled"][layer].all()):
+            raise RuntimeError(f"layer {layer}: attention output missing for {int((~qt['filled'][layer]).sum())} tokens")
+        if not bool(qt["rows_done"][layer].all()):
+            raise RuntimeError(f"layer {layer}: {int((~qt['rows_done'][layer]).sum())} probability rows not computed")
+        v_dev = pkv.layers[layer].values[0]  # [Hkv, N, D]
+        v16 = v_dev.detach().to(dtype=torch.float16)  # the stored dtype, so the check covers the saved arrays
+        prob_chk = qt["prob"][layer][check_idx].to(v_dev.device)
+        recon = attn_output_from_probs(prob_chk, v16)  # [r, Hq, D]
+        stored = qt["out"][layer][qt["pos"][check_idx]].to(v_dev.device).float()
+        diff = (recon - stored)
+        row_sums = qt["prob"][layer][check_idx].float().sum(-1)
+        rel = float(diff.norm() / stored.norm().clamp_min(1e-12))
+        checks[layer] = {
+            "rows": [int(qt["pos"][i]) for i in check_idx],
+            "max_abs_err": float(diff.abs().max()),
+            "rel_l2_err": rel,
+            "rel_tol": pv_rel_tol,
+            "prob_row_sum_min": float(row_sums.min()),
+            "prob_row_sum_max": float(row_sums.max()),
+        }
+        del prob_chk, recon, stored, diff
+        finite = all(bool(torch.isfinite(t).all()) for t in (qt["out"][layer], v16)) and \
+            bool(torch.isfinite(qt["prob"][layer][check_idx]).all())
+        if not finite or not rel <= pv_rel_tol or abs(checks[layer]["prob_row_sum_min"] - 1) > 0.02 \
+                or abs(checks[layer]["prob_row_sum_max"] - 1) > 0.02:
+            raise RuntimeError(f"qtfig2 layer {layer}: P·V check failed (finite={finite}) {checks[layer]}; nothing saved "
+                               "for this layer and no qtfig2_meta.json written")
+        payload = {
+            "v": v16.permute(1, 0, 2).to("cpu").contiguous(),
+            "attn_out": qt["out"][layer],
+            "prob": qt["prob"][layer],
+            "query_pos": qt["pos"],
+            "query_kind": sel["query_kind"],
+            "query_frame": sel["query_frame"],
+            "token_type": tokens["type"],
+            "token_frame": tokens["frame"],
+            "layer": torch.tensor(layer),
+            "gqa_group": torch.tensor(n_q_heads // n_kv_heads),
+        }
+        path = os.path.join(out_dir, f"qtfig2_L{layer}.npz")
+        files[f"qtfig2_L{layer}.npz"] = _save_npz_atomic(path, payload)
+        print(f"qtfig2: wrote {path} ({files[f'qtfig2_L{layer}.npz']} bytes) check={checks[layer]}", flush=True)
+        # free host memory before the next layer
+        qt["out"][layer] = None
+        qt["prob"][layer] = None
+        del payload, v16
+    save_s = time.time() - t2
+
+    meta = {
+        "kind": "qtfig2 (Quantizable Transformers Figure 2: attention probs / V / P·V)",
+        "video": item.get("video"),
+        "dataset": item.get("dataset"),
+        "question_id": item.get("question_id"),
+        "question": item.get("questions"),
+        "formatted_question": formatted_question,
+        "layers": qt["layers"],
+        "frames_sampled": frames,
+        "tokens_per_frame": tokens_per_frame,
+        "grid_rows": grid_rows,
+        "grid_cols": grid_cols,
+        "frame_centre_offset": (grid_rows // 2) * grid_cols + grid_cols // 2,
+        "system_tokens": system_size,
+        "vision_tokens": vis_tokens,
+        "question_tokens": n_q,
+        "cache_len": cache_len,
+        "segment_bounds": segment_bounds(system_size, vis_tokens, n_q),
+        "query_heads": n_q_heads,
+        "kv_heads": n_kv_heads,
+        "head_dim": head_dim,
+        "gqa": "query head h uses KV head h // (query_heads // kv_heads)",
+        "extra_ranges_inclusive": extra_ranges,
+        "n_rows": n_rows,
+        "n_rows_by_kind": {name: int(((sel["query_kind"] & bit) > 0).sum()) for name, bit in
+                           (("system", 1), ("frame_centre", 2), ("question", 4), ("extra", 8))},
+        "prob_layout": "prob[r, h, k] = softmax over keys 0..query_pos[r] (fp16, zeros after query_pos[r])",
+        "attn_out_layout": "attn_out[n, h, :] = sum_k P[n, h, k] V[k, h // gqa_group, :] (FlashAttention-2 output, bf16 -> fp16)",
+        "pv_check": {str(k): v for k, v in checks.items()},
+        "files_bytes": files,
+        "timings_s": {"prefill": prefill_s, "question_forward": question_s, "save": save_s},
+        "video_grid_thw": inputs["video_grid_thw"][0].tolist(),
+        "repo": git_state(ROOT),
+        "config": {"layers": qt["layers"], "extra_ranges_inclusive": [list(r) for r in extra_ranges]},
+    }
+    meta_tmp = os.path.join(out_dir, "qtfig2_meta.json.tmp")
+    with open(meta_tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    os.replace(meta_tmp, os.path.join(out_dir, "qtfig2_meta.json"))
+    hooks.qt = None
+    hooks.collect_attn2d = restore_attn2d
+    hooks.capture_pre_rope = restore_pre_rope
+    del pkv
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return meta
+
+
 def block_downsample_keys(attn: torch.Tensor, n_bins: int) -> torch.Tensor:
     """Mean-pool the key axis of [Hq, Q, L] into n_bins (last bin may be shorter)."""
     hq, n_q, length = attn.shape
@@ -649,13 +926,28 @@ def main():
     ap.add_argument("--no_attn2d", action="store_true", help="Skip the full-sequence 256x256 running map")
     ap.add_argument("--no_frames", action="store_true")
     ap.add_argument("--jpeg_quality", type=int, default=95)
+    ap.add_argument("--qtfig2_layers", default="",
+                    help="Comma-separated layers (e.g. 2,16,26). Runs only the Figure-2 style dump "
+                         "(qtfig2_L<layer>.npz) on Full KV and skips the other outputs")
+    ap.add_argument("--qtfig2_extra_ranges", default="",
+                    help="Extra query positions, inclusive ranges (e.g. 5274-5860)")
+    ap.add_argument("--qtfig2_row_chunk", type=int, default=16, help="Probability rows per GPU softmax tile")
     args = ap.parse_args()
-    if not args.out.startswith("/data/dlehddnjs245"):
-        ap.error("--out must be under /data/dlehddnjs245")
+    if not os.path.realpath(args.out).startswith("/data/dlehddnjs245/"):
+        ap.error("--out must resolve to a path under /data/dlehddnjs245/")
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     unknown = set(modes) - {"fullkv", "infinipot-v"}
     if unknown:
         ap.error(f"unknown modes {sorted(unknown)}")
+
+    qt_layers = [int(x) for x in args.qtfig2_layers.split(",") if x.strip()]
+    qt_extra = parse_index_ranges(args.qtfig2_extra_ranges)
+    if qt_extra and not qt_layers:
+        ap.error("--qtfig2_extra_ranges needs --qtfig2_layers")
+    if qt_layers and modes != ["fullkv"]:
+        ap.error("--qtfig2_layers runs on Full KV only; pass --modes fullkv")
+    if args.qtfig2_row_chunk < 1:
+        ap.error("--qtfig2_row_chunk must be >= 1")
 
     manifest = load_manifest(args.manifest)
     if args.slot < 0 or args.slot >= len(manifest):
@@ -723,6 +1015,35 @@ def main():
             else:
                 apply_mode_settings(ev, mode, args.ipv_block_size, args.ipv_compress_frames, args.tar_ratio, args.query_ratio)
                 mode_dir = os.path.join(slot_dir, "infinipot_v")
+            if qt_layers:
+                done_marker = os.path.join(mode_dir, "qtfig2_meta.json")
+                want_files = [f"qtfig2_L{x}.npz" for x in sorted(set(qt_layers))]
+                if os.path.isfile(done_marker):
+                    with open(done_marker) as f:
+                        cfg_done = json.load(f).get("config", {})
+                    same = (cfg_done.get("layers") == sorted(set(qt_layers))
+                            and cfg_done.get("extra_ranges_inclusive") == [list(r) for r in qt_extra]
+                            and all(os.path.isfile(os.path.join(mode_dir, n)) for n in want_files))
+                    if not same:
+                        raise RuntimeError(f"{done_marker} exists with another config {cfg_done} or missing files; "
+                                           "use a new --out instead of overwriting")
+                    print(f"slot {args.slot} qtfig2 already saved at {mode_dir}", flush=True)
+                    results.append({"mode": mode, "qtfig2": True, "skipped": True, "dir": mode_dir})
+                    continue
+                stale = [n for n in want_files if os.path.exists(os.path.join(mode_dir, n))]
+                if stale:
+                    raise RuntimeError(f"partial qtfig2 files {stale} in {mode_dir} without qtfig2_meta.json; "
+                                       "use a new --out instead of overwriting")
+                print(f"slot {args.slot} starting qtfig2 layers={qt_layers} video={item.get('video')}", flush=True)
+                meta = analyze_qtfig2(
+                    ev, hooks, inputs, item, mode_dir, layers=qt_layers, extra_ranges=qt_extra,
+                    row_chunk=args.qtfig2_row_chunk, k_tile=args.k_tile, formatted_question=formatted,
+                )
+                print(f"slot {args.slot} qtfig2 done files={meta['files_bytes']} timings={meta['timings_s']} "
+                      f"pv_check={meta['pv_check']}", flush=True)
+                results.append({"mode": mode, "qtfig2": True, "dir": mode_dir, "files_bytes": meta["files_bytes"],
+                                "timings_s": meta["timings_s"], "pv_check": meta["pv_check"]})
+                continue
             done_marker = os.path.join(mode_dir, "summary.json")
             if os.path.isfile(done_marker):
                 print(f"slot {args.slot} mode {mode} already saved at {mode_dir}", flush=True)

@@ -246,3 +246,142 @@ def segment_bounds(system_size: int, vision_tokens: int, question_tokens: int) -
         "question_start": system_size + vision_tokens,
         "question_end": system_size + vision_tokens + question_tokens,
     }
+
+
+# --- Quantizable Transformers Figure 2 style dump (attention probs / V / P·V) ---
+
+QT_KIND_SYSTEM, QT_KIND_FRAME_CENTER, QT_KIND_QUESTION, QT_KIND_EXTRA = 1, 2, 4, 8
+
+
+def parse_index_ranges(spec: str | None) -> list[tuple[int, int]]:
+    """'5274-5860,100-120' -> [(5274, 5860), (100, 120)] (inclusive ends). Empty or None -> []."""
+    out: list[tuple[int, int]] = []
+    if not spec:
+        return out
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            lo, hi = int(a), int(b)
+        else:
+            lo = hi = int(part)
+        if lo < 0 or hi < lo:
+            raise ValueError(f"bad index range {part!r}")
+        out.append((lo, hi))
+    return out
+
+
+def qtfig2_query_positions(
+    system_size: int,
+    n_frames: int,
+    grid_rows: int,
+    grid_cols: int,
+    n_question: int,
+    extra_ranges: Iterable[tuple[int, int]] = (),
+) -> dict[str, torch.Tensor]:
+    """Query rows for the Figure-2 style dump, in the uncompressed [system | vision | question] layout.
+
+    Rows: every system token, every question token, the spatial centre token
+    (row grid_rows//2, col grid_cols//2) of each frame group, and every position in
+    extra_ranges (inclusive). Returns sorted unique positions plus a kind bitmask
+    (QT_KIND_*; a row can carry several kinds) and the frame-group index (-1 if not vision).
+    """
+    if system_size < 1 or n_frames < 1 or grid_rows < 1 or grid_cols < 1 or n_question < 1:
+        raise ValueError(f"bad layout system={system_size} frames={n_frames} grid={grid_rows}x{grid_cols} q={n_question}")
+    tpf = grid_rows * grid_cols
+    vis_start = system_size
+    q_start = system_size + n_frames * tpf
+    total = q_start + n_question
+    kinds: dict[int, int] = {}
+
+    def add(pos: int, kind: int) -> None:
+        kinds[pos] = kinds.get(pos, 0) | kind
+
+    for p in range(system_size):
+        add(p, QT_KIND_SYSTEM)
+    centre = (grid_rows // 2) * grid_cols + grid_cols // 2
+    for g in range(n_frames):
+        add(vis_start + g * tpf + centre, QT_KIND_FRAME_CENTER)
+    for p in range(q_start, total):
+        add(p, QT_KIND_QUESTION)
+    for lo, hi in extra_ranges:
+        if hi >= total:
+            raise ValueError(f"extra range {lo}-{hi} outside sequence of length {total}")
+        for p in range(lo, hi + 1):
+            add(p, QT_KIND_EXTRA)
+    pos = torch.tensor(sorted(kinds), dtype=torch.int64)
+    kind = torch.tensor([kinds[int(p)] for p in pos], dtype=torch.uint8)
+    is_vis = (pos >= vis_start) & (pos < q_start)
+    frame = torch.where(is_vis, torch.div(pos - vis_start, tpf, rounding_mode="floor"), torch.full_like(pos, -1))
+    return {"query_pos": pos, "query_kind": kind, "query_frame": frame.to(torch.int32), "total_len": torch.tensor(total)}
+
+
+def selected_attn_rows(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_pos: torch.Tensor,
+    scale: float | None = None,
+    row_chunk: int = 16,
+    k_tile: int = 8192,
+) -> torch.Tensor:
+    """Causal softmax(q K^T * scale) for queries at arbitrary absolute positions.
+
+    q: [Hq, R, D] queries whose absolute positions are q_pos [R]; k: [Hkv, L, D] keys at
+    positions 0..L-1 (GQA: query head h uses KV head h // (Hq // Hkv), as repeat_kv does).
+    Keys after each query's position are masked. Returns float32 [R, Hq, L].
+    """
+    if q.ndim != 3 or k.ndim != 3 or q_pos.ndim != 1 or q_pos.shape[0] != q.shape[1]:
+        raise ValueError(f"shape mismatch q {tuple(q.shape)} k {tuple(k.shape)} q_pos {tuple(q_pos.shape)}")
+    hq, n_rows, head_dim = q.shape
+    hkv, length = k.shape[0], k.shape[1]
+    if hq % hkv != 0:
+        raise ValueError(f"query heads {hq} must be a multiple of KV heads {hkv}")
+    group = hq // hkv
+    if n_rows and int(q_pos.max()) >= length:
+        raise ValueError(f"query position {int(q_pos.max())} has no key (L={length})")
+    if scale is None:
+        scale = 1.0 / math.sqrt(head_dim)
+    out = torch.empty(n_rows, hq, length, dtype=torch.float32, device=q.device)
+    k_idx = torch.arange(length, device=q.device)
+    qp = q_pos.to(q.device)
+    for rs in range(0, n_rows, row_chunk):
+        re = min(n_rows, rs + row_chunk)
+        r = re - rs
+        # Group query heads by their KV head instead of repeating K: head h = kv * group + j
+        qg = q[:, rs:re].float().reshape(hkv, group * r, head_dim)
+        logits = torch.empty(hkv, group * r, length, dtype=torch.float32, device=q.device)
+        for ks in range(0, length, k_tile):
+            ke = min(length, ks + k_tile)
+            logits[:, :, ks:ke] = torch.matmul(qg, k[:, ks:ke].float().transpose(-1, -2)) * scale
+        logits = logits.view(hq, r, length)
+        logits.masked_fill_(k_idx[None, None, :] > qp[None, rs:re, None], float("-inf"))
+        out[rs:re] = F.softmax(logits, dim=-1).transpose(0, 1)
+        del logits, qg
+    return out
+
+
+def attn_output_from_probs(prob: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """P·V per query head. prob: [R, Hq, L], v: [Hkv, L, D] -> [R, Hq, D] (float32)."""
+    n_rows, hq, length = prob.shape
+    hkv = v.shape[0]
+    if hq % hkv != 0:
+        raise ValueError(f"query heads {hq} must be a multiple of KV heads {hkv}")
+    pg = prob.float().reshape(n_rows, hkv, hq // hkv, length)
+    return torch.einsum("rkgl,kld->rkgd", pg, v.float()).reshape(n_rows, hq, v.shape[-1])
+
+
+def qtfig2_check_rows(query_kind: torch.Tensor, per_kind: int = 3) -> list[int]:
+    """Row indices for the P·V check: first / middle / last row of every kind present, plus the last row."""
+    idx = set()
+    n = int(query_kind.numel())
+    for bit in (QT_KIND_SYSTEM, QT_KIND_FRAME_CENTER, QT_KIND_QUESTION, QT_KIND_EXTRA):
+        rows = ((query_kind & bit) > 0).nonzero(as_tuple=True)[0]
+        if rows.numel() == 0:
+            continue
+        picks = torch.linspace(0, rows.numel() - 1, min(per_kind, rows.numel())).round().long()
+        idx.update(int(rows[i]) for i in picks)
+    if n:
+        idx.add(n - 1)
+    return sorted(idx)

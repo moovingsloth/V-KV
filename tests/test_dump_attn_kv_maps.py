@@ -250,5 +250,140 @@ class TestSegmentBounds(unittest.TestCase):
         })
 
 
+def _hf_repeat_kv(x, n_rep):
+    """transformers repeat_kv on [Hkv, L, D] (query head h -> KV head h // n_rep)."""
+    hkv, length, dim = x.shape
+    return x[:, None].expand(hkv, n_rep, length, dim).reshape(hkv * n_rep, length, dim)
+
+
+class TestQtfig2Positions(unittest.TestCase):
+    def test_rows_and_kinds(self):
+        # system 3, 4 frame groups of 2x3 tokens, question 2 -> N = 3 + 24 + 2 = 29
+        sel = math_mod.qtfig2_query_positions(3, 4, 2, 3, 2, [(10, 12)])
+        centre = (2 // 2) * 3 + 3 // 2  # row 1, col 1 -> offset 4
+        frame_rows = [3 + g * 6 + centre for g in range(4)]  # 7, 13, 19, 25
+        expected = sorted(set([0, 1, 2] + frame_rows + [27, 28] + [10, 11, 12]))
+        self.assertEqual(sel["query_pos"].tolist(), expected)
+        self.assertEqual(int(sel["total_len"]), 29)
+        kinds = dict(zip(sel["query_pos"].tolist(), sel["query_kind"].tolist()))
+        self.assertEqual(kinds[0], math_mod.QT_KIND_SYSTEM)
+        self.assertEqual(kinds[7], math_mod.QT_KIND_FRAME_CENTER)
+        self.assertEqual(kinds[28], math_mod.QT_KIND_QUESTION)
+        self.assertEqual(kinds[11], math_mod.QT_KIND_EXTRA)
+        frames = dict(zip(sel["query_pos"].tolist(), sel["query_frame"].tolist()))
+        self.assertEqual(frames[0], -1)
+        self.assertEqual(frames[13], 1)
+        self.assertEqual(frames[11], 1)
+        self.assertEqual(frames[27], -1)
+
+    def test_overlap_is_ored_and_unique(self):
+        sel = math_mod.qtfig2_query_positions(3, 4, 2, 3, 2, [(6, 8)])  # 7 is a frame centre
+        pos = sel["query_pos"].tolist()
+        self.assertEqual(len(pos), len(set(pos)))
+        kinds = dict(zip(pos, sel["query_kind"].tolist()))
+        self.assertEqual(kinds[7], math_mod.QT_KIND_FRAME_CENTER | math_mod.QT_KIND_EXTRA)
+
+    def test_extra_out_of_range(self):
+        with self.assertRaises(ValueError):
+            math_mod.qtfig2_query_positions(3, 4, 2, 3, 2, [(20, 29)])
+
+    def test_parse_ranges(self):
+        self.assertEqual(math_mod.parse_index_ranges("5274-5860, 7"), [(5274, 5860), (7, 7)])
+        self.assertEqual(math_mod.parse_index_ranges(""), [])
+        with self.assertRaises(ValueError):
+            math_mod.parse_index_ranges("9-3")
+
+
+class TestSelectedRows(unittest.TestCase):
+    def test_matches_full_causal_gqa(self):
+        g = torch.Generator().manual_seed(5)
+        q_all = torch.randn(8, 17, 16, generator=g)  # 8 query heads, 17 positions
+        k = torch.randn(2, 17, 16, generator=g)      # 2 KV heads (4:1)
+        ref = _full_attn(q_all, k, causal=True, q_offset=0)  # [Hq, 17, 17]
+        pos = torch.tensor([0, 3, 4, 11, 16])
+        got = math_mod.selected_attn_rows(q_all[:, pos], k, pos, row_chunk=2, k_tile=5)
+        self.assertEqual(got.shape, (5, 8, 17))
+        self.assertTrue(torch.allclose(got, ref[:, pos].transpose(0, 1), atol=1e-5, rtol=1e-5))
+        self.assertTrue(torch.all(got[0, :, 1:] == 0))  # causal zeros after the query
+        self.assertTrue(torch.allclose(got.sum(-1), torch.ones(5, 8), atol=1e-5))
+
+    def test_gqa_matches_hf_repeat_kv(self):
+        g = torch.Generator().manual_seed(6)
+        prob = torch.softmax(torch.randn(3, 8, 9, generator=g), dim=-1)
+        v = torch.randn(2, 9, 4, generator=g)
+        got = math_mod.attn_output_from_probs(prob, v)
+        ref = torch.einsum("rhl,hld->rhd", prob, _hf_repeat_kv(v, 4))
+        self.assertTrue(torch.allclose(got, ref, atol=1e-6))
+        # head 5 must use KV head 1 (5 // 4), not KV head 5 % 2
+        self.assertTrue(torch.allclose(got[:, 5], prob[:, 5] @ v[1], atol=1e-6))
+
+
+class TestQtfig2Qwen2Shapes(unittest.TestCase):
+    def test_28_to_4_heads_d128(self):
+        g = torch.Generator().manual_seed(8)
+        q_all = torch.randn(28, 40, 128, generator=g)
+        k = torch.randn(4, 40, 128, generator=g)
+        v = torch.randn(4, 40, 128, generator=g)
+        ref = _full_attn(q_all, k, causal=True)  # repeat_interleave reference
+        pos = torch.tensor([0, 9, 21, 39])
+        got = math_mod.selected_attn_rows(q_all[:, pos].to(torch.bfloat16), k.to(torch.bfloat16), pos,
+                                          row_chunk=3, k_tile=16)
+        ref_bf = _full_attn(q_all.to(torch.bfloat16).float(), k.to(torch.bfloat16).float(), causal=True)
+        self.assertTrue(torch.allclose(got, ref_bf[:, pos].transpose(0, 1), atol=1e-4))
+        out = math_mod.attn_output_from_probs(got, v)
+        want = torch.einsum("rhl,hld->rhd", got, _hf_repeat_kv(v, 7))
+        self.assertTrue(torch.allclose(out, want, atol=1e-4))
+
+    def test_check_rows_cover_every_kind(self):
+        sel = math_mod.qtfig2_query_positions(3, 4, 2, 3, 2, [(10, 12)])
+        idx = math_mod.qtfig2_check_rows(sel["query_kind"])
+        kinds = sel["query_kind"][idx]
+        for bit in (1, 2, 4, 8):
+            self.assertTrue(bool(((kinds & bit) > 0).any()), bit)
+        self.assertIn(int(sel["query_pos"].numel()) - 1, idx)
+
+
+class TestQtfig2Hook(unittest.TestCase):
+    def _hooks(self, n_layers=3):
+        from types import SimpleNamespace
+        mods = [SimpleNamespace(name=f"attn{i}") for i in range(n_layers)]
+        layers = [SimpleNamespace(self_attn=m) for m in mods]
+        model = SimpleNamespace(model=SimpleNamespace(language_model=SimpleNamespace(layers=layers)))
+        return dump.AttentionHooks(model, collect_attn2d=False), mods
+
+    def test_chunked_prefill_and_question(self):
+        g = torch.Generator().manual_seed(7)
+        hq, hkv, dim, n = 4, 2, 8, 20
+        q = torch.randn(hq, n, dim, generator=g)
+        k = torch.randn(hkv, n, dim, generator=g)
+        v = torch.randn(hkv, n, dim, generator=g)
+        prob_ref = _full_attn(q, k, causal=True)                       # [Hq, N, N]
+        out_ref = torch.matmul(prob_ref, _hf_repeat_kv(v, hq // hkv))  # [Hq, N, D]
+        hooks, mods = self._hooks()
+        pos = torch.tensor([0, 2, 6, 7, 12, 18, 19])
+        hooks.setup_qtfig2([1], pos, n, hq, dim, row_chunk=2, k_tile=3)
+        for mode, (s, e) in (("prefill", (0, 7)), ("prefill", (7, 15)), ("text", (15, 20))):
+            hooks.mode = mode
+            out = (out_ref[:, s:e].transpose(0, 1).unsqueeze(0), None)  # [1, S, Hq, D]
+            for li, m in enumerate(mods):
+                hooks.record_qtfig2(m, q[None, :, s:e], k[None, :, :e], out, None)
+        hooks.mode = None
+        qt = hooks.qt
+        self.assertTrue(bool(qt["filled"][1].all()) and bool(qt["rows_done"][1].all()))
+        self.assertEqual(set(qt["out"]), {1})
+        self.assertTrue(torch.allclose(qt["out"][1].float(), out_ref.transpose(0, 1), atol=2e-3))
+        want = prob_ref[:, pos].transpose(0, 1)
+        self.assertTrue(torch.allclose(qt["prob"][1].float(), want, atol=1e-3))
+        recon = math_mod.attn_output_from_probs(qt["prob"][1], v)
+        self.assertTrue(torch.allclose(recon, out_ref[:, pos].transpose(0, 1), atol=5e-3))
+
+    def test_rejects_unsorted_rows(self):
+        hooks, _ = self._hooks()
+        with self.assertRaises(ValueError):
+            hooks.setup_qtfig2([1], torch.tensor([3, 1]), 10, 4, 8)
+        with self.assertRaises(ValueError):
+            hooks.setup_qtfig2([5], torch.tensor([1, 3]), 10, 4, 8)
+
+
 if __name__ == "__main__":
     unittest.main()
