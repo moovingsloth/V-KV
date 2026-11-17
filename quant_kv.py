@@ -52,8 +52,14 @@ scores is method "uniform".
 
 FakeQuantEviction applies either quantizer to the FP16 eviction path without changing what it keeps (equal-token
 control: the same tokens as FP16 InfiniPot-V, but the older ones go through quantize -> dequantize once).
+
+HeadMixKVCache (--kv_bits mixed --head_bits, docs/headmix.md) gives every KV head its own bit width: 4-bit heads in
+KIVI format, 2-bit heads in OSCAR format, both real packed storage. A layer with both widths keeps one QuantKVLayer
+per width (MixedKVLayer) with the width's share of the layer's bytes and its own selection; attention runs per
+group with the group's query heads. EvictionRecorder records the InfiniPot-V score and fate of every vision token.
 """
 
+import json
 import math
 import weakref
 from typing import Optional
@@ -323,6 +329,10 @@ class QuantKVLayer:
         # the same bytes) at the last compression
         self.core_mask = None
         self.last_core = None  # set by _select for the methods built on that core
+        # Global KV head of each stored head (HeadMixKVCache groups); None = all heads of the layer in order
+        self.head_ids = None
+        # With cache.evict_recorder: (pooled VaN, TaR score, TaR picks) of the last InfiniPot-V ranking
+        self.last_score_parts = None
 
     # -- sizes --------------------------------------------------------------
     def num_fp(self) -> int:
@@ -330,6 +340,12 @@ class QuantKVLayer:
 
     def num_quant(self) -> int:
         return 0 if self.pos is None else self.pos.shape[2]
+
+    def global_heads(self) -> torch.Tensor:
+        """KV head index in the model of each head stored here"""
+        if self.head_ids is not None:
+            return self.head_ids
+        return torch.arange(self.cache.num_kv_heads)
 
     def _tensors(self):
         return [self.fp_k, self.fp_v, self.k_codes, self.k_scale, self.k_zero,
@@ -501,6 +517,7 @@ class QuantKVLayer:
         n_cand = n_prev + n_old
         all_pos = old_pos if n_prev == 0 else torch.cat([self.pos, old_pos], dim=2)
         core = None
+        self.last_score_parts = None
         if n_cand <= keep:
             sel = torch.arange(n_cand, device=device).view(1, 1, -1).expand(1, H, -1)
         else:
@@ -509,6 +526,8 @@ class QuantKVLayer:
             # Restore temporal order within each head
             order = all_pos.gather(2, sel).argsort(dim=2)
             sel = sel.gather(2, order)
+        if cache.evict_recorder is not None:
+            cache.evict_recorder.record(self.layer_idx, self.global_heads(), all_pos, sel, self.last_score_parts)
         if cache.track_core:
             self._mark_core(sel, core, n_cand, lambda: self._select(
                 min(self.core_keep, keep), "infinipot-v", tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T))
@@ -638,6 +657,7 @@ class QuantKVLayer:
             return self._select(keep, m, tar_share, old_k, old_v, all_pos, recent_k, R, T, n_context=carry + R * T)
 
         core = None
+        self.last_score_parts = None
         if n_cand * token_bytes + all_groups.numel() * group_bytes <= budget:
             sel = torch.arange(n_cand, device=device).view(1, 1, -1).expand(1, H, -1)
         else:
@@ -654,6 +674,8 @@ class QuantKVLayer:
                     sel = sel[:, :, :fit]
             core = self.last_core
             sel = sel.gather(2, all_pos.gather(2, sel).argsort(dim=2))
+        if cache.evict_recorder is not None:
+            cache.evict_recorder.record(self.layer_idx, self.global_heads(), all_pos, sel, self.last_score_parts)
         if cache.track_core:
             self._mark_core(sel, core, n_cand, lambda: select(min(self.core_keep, sel.shape[2]), "infinipot-v"))
 
@@ -718,6 +740,7 @@ class QuantKVLayer:
         tokens after the candidates used as pooling context (default: the recent frames)
         """
         self.last_core = None
+        self.last_score_parts = None
         if method in CORE_METHODS:
             n_core = min(self.core_keep, keep)
             score = self._infinipot_score(n_core, tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T,
@@ -785,8 +808,12 @@ class QuantKVLayer:
             # TaR only: no VaN, so nothing for adaptive pooling to pool
             van = torch.zeros(all_pos.shape, dtype=torch.float32, device=all_pos.device)
             n_tar = keep
+        record = cache.evict_recorder is not None
+        tar = torch.cat(tar, dim=2) if tar and (n_tar > 0 or record) else None
+        tar_idx = tar.topk(n_tar, dim=2).indices if n_tar > 0 else None
+        if record:
+            self.last_score_parts = (van.clone(), tar, tar_idx)
         if n_tar > 0:
-            tar_idx = torch.cat(tar, dim=2).topk(n_tar, dim=2).indices
             van.scatter_(2, tar_idx, float("inf"))
         return van
 
@@ -936,7 +963,11 @@ class QuantizedKVCache:
         self.track_core = track_core  # record QuantKVLayer.core_mask (for positions())
         self.adaptive_pooling = adaptive_pooling
         self.tar, self.van = tar, van
+        self.evict_recorder = None  # EvictionRecorder (scripts/headmix_sensitivity.py --dump_evict_scores)
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
+
+    def set_evict_recorder(self, recorder: Optional["EvictionRecorder"]):
+        self.evict_recorder = recorder
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
     @property
@@ -971,6 +1002,8 @@ class QuantizedKVCache:
     def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str = "infinipot-v",
                  tar_share: float = 0.25) -> bool:
         per_layer = target_bytes // len(self.layers)
+        if self.evict_recorder is not None:
+            self.evict_recorder.begin_step()
         if self.quantizer == "kivi":
             # Every layer's FP16 part must fit before any layer compresses: an infeasible target raises ValueError
             # with the cache unchanged
@@ -1201,12 +1234,406 @@ def tar_share_of_past(tar_ratio: float, compress_frames: float, recent_frames: i
 
 
 # ---------------------------------------------------------------------------
+# Head-wise mixed precision (--kv_bits mixed --head_bits): KIVI INT4 and OSCAR INT2 KV heads in one cache
+# ---------------------------------------------------------------------------
+
+HEAD_BITS_QUANTIZER = {4: "kivi", 2: "oscar"}  # bit width of a KV head -> its INT format
+HEADMIX_QUANTIZER = "kivi+oscar"  # kv_quantizer label of a head-wise mixed cache
+
+
+def validate_head_bits(raw, num_layers: int, num_kv_heads: int, source: str = "head_bits") -> torch.Tensor:
+    """[num_layers][num_kv_heads] bits in {4, 2} (nested list, array or tensor) -> int64 tensor; ValueError otherwise"""
+    expect = f"a [{num_layers}][{num_kv_heads}] matrix of 4 / 2 bits per KV head"
+    try:
+        bits = torch.as_tensor(raw)
+    except (TypeError, ValueError, RuntimeError) as e:
+        raise ValueError(f"{source}: head_bits must be {expect} ({e})") from None
+    if bits.dtype == torch.bool or bits.is_complex():
+        raise ValueError(f"{source}: head_bits must be {expect}, got dtype {bits.dtype}")
+    if tuple(bits.shape) != (num_layers, num_kv_heads):
+        raise ValueError(f"{source}: head_bits must be {expect}, got shape {list(bits.shape)}")
+    if bits.is_floating_point() and not bool((bits == bits.round()).all()):
+        raise ValueError(f"{source}: head_bits must be integers, got {bits.unique().tolist()}")
+    bits = bits.to(torch.int64)
+    bad = sorted(set(bits.unique().tolist()) - set(HEAD_BITS_QUANTIZER))
+    if bad:
+        raise ValueError(f"{source}: head_bits values must be 4 (KIVI) or 2 (OSCAR), got {bad}")
+    return bits
+
+
+def load_head_bits(path: str, num_layers: int, num_kv_heads: int) -> torch.Tensor:
+    """
+    head_bits from a .json file (a nested list, or an object with a "head_bits" nested list and any metadata, as
+    written by scripts/headmix_assign.py) or a .npy file -> validated [num_layers, num_kv_heads] int64 tensor
+    """
+    if path.endswith(".npy"):
+        import numpy as np
+        raw = np.load(path, allow_pickle=False)
+    elif path.endswith(".json"):
+        with open(path) as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            if "head_bits" not in raw:
+                raise ValueError(f"{path}: a JSON object needs a 'head_bits' key")
+            raw = raw["head_bits"]
+    else:
+        raise ValueError(f"head_bits file must be .json or .npy, got {path}")
+    return validate_head_bits(raw, num_layers, num_kv_heads, source=path)
+
+
+def head_bits_summary(bits: torch.Tensor) -> dict:
+    """avg_kv_bits (mean over all KV heads) and the number of 4-bit / 2-bit heads"""
+    return {"avg_kv_bits": float(bits.double().mean()), "n_heads_4bit": int((bits == 4).sum()),
+            "n_heads_2bit": int((bits == 2).sum())}
+
+
+class MixedKVLayer:
+    """
+    A decoder layer of HeadMixKVCache whose KV heads have different bit widths. Each bit width is a group: a
+    QuantKVLayer holding the group's heads (in head order) in its own INT format, with its own share of the layer's
+    byte budget (target x heads in the group / KV heads) and its own token selection, exactly as a uniform cache of
+    that format with fewer heads. Attention runs per group with the query heads of the group's KV heads (GQA) and
+    the outputs are put back in head order.
+    """
+
+    def __init__(self, layer_idx: int, num_kv_heads: int, groups):
+        """groups: [(bits, head ids [h] long, QuantKVLayer)], disjoint head ids covering 0 .. num_kv_heads - 1"""
+        self.layer_idx = layer_idx
+        self.num_kv_heads = num_kv_heads
+        self.groups = groups
+        for _, heads, layer in groups:
+            layer.head_ids = heads
+
+    @property
+    def seen(self) -> int:
+        return self.groups[0][2].seen
+
+    def seq_length(self) -> int:
+        return max(layer.num_fp() + layer.num_quant() for _, _, layer in self.groups)
+
+    def nbytes(self) -> int:
+        return sum(layer.nbytes() for _, _, layer in self.groups)
+
+    def append(self, key_states, value_states):
+        for _, heads, layer in self.groups:
+            idx = heads.to(key_states.device)
+            layer.append(key_states.index_select(1, idx), value_states.index_select(1, idx))
+
+    def attend(self, query, scaling: float):
+        """query [1, Hq, Sq, D] -> [1, Sq, Hq, D]; query head i belongs to KV head i // (Hq / num_kv_heads)"""
+        n_rep = query.shape[1] // self.num_kv_heads
+        out = query.new_empty(query.shape[0], query.shape[2], query.shape[1], query.shape[3])
+        for _, heads, layer in self.groups:
+            q_idx = (heads.view(-1, 1) * n_rep + torch.arange(n_rep)).flatten().to(query.device)
+            out[:, :, q_idx] = layer.attend(query.index_select(1, q_idx), scaling)
+        return out
+
+    def group_targets(self, target_bytes: int):
+        """Byte target of each group: its heads' share of the layer's target"""
+        return [target_bytes * len(heads) // self.num_kv_heads for _, heads, _ in self.groups]
+
+    def kivi_plan(self, target_bytes: int, token_per_frame: int, recent_frames: int):
+        """Raises ValueError (like QuantKVLayer.kivi_plan) if a KIVI group's FP16 part exceeds its share"""
+        for (_, _, layer), target in zip(self.groups, self.group_targets(target_bytes)):
+            if layer.cache.quantizer == "kivi":
+                layer.kivi_plan(target, token_per_frame, recent_frames)
+
+    def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str, tar_share) -> bool:
+        """QuantKVLayer.compress per group with its byte share; tar_share: float or f(recent FP16 frames)"""
+        done = []
+        for (_, _, layer), target in zip(self.groups, self.group_targets(target_bytes)):
+            share = tar_share(layer.cache.fp16_recent_frames(token_per_frame, recent_frames)) if callable(
+                tar_share) else tar_share
+            done.append(layer.compress(target, token_per_frame, recent_frames, method, share))
+        return any(done)
+
+
+class HeadMixKVCache:
+    """
+    INT KV cache with a bit width per KV head (--kv_bits mixed --head_bits): 4-bit heads in KIVI format (keys per
+    channel over groups of kivi_group_size tokens, values per token), 2-bit heads in OSCAR format (rotation + clip,
+    keys centered). Everything else (recent FP16 frames, byte budgets, InfiniPot-V TaR + VaN selection, adaptive
+    pooling, tiled attention) is QuantizedKVCache's.
+
+    Storage is real: one QuantizedKVCache per (bit width, heads per group) holds the packed codes. A layer whose heads
+    all have one bit width is that format's QuantKVLayer, unchanged (all-4 / all-2 head_bits give exactly the
+    uniform caches); a layer with both is a MixedKVLayer of two groups. The cache's byte target is split evenly
+    over the layers as in QuantizedKVCache, and within a mixed layer over the groups by head count, so a 2-bit
+    head keeps about as many tokens as in a uniform 2-bit cache.
+    """
+
+    is_compileable = False
+
+    def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, head_bits, sys_len: int,
+                 oscar_rot_k: Optional[torch.Tensor] = None, oscar_rot_v: Optional[torch.Tensor] = None, **kwargs):
+        """
+        head_bits: [num_layers, num_kv_heads] in {4, 2}. oscar_rot_k / oscar_rot_v: OSCAR rotations, needed if any
+        head is 2-bit. kwargs: the other QuantizedKVCache options (kivi_group_size, kivi_residual for the KIVI heads;
+        oscar_clip_k / _v, oscar_center_keys for the OSCAR heads; the rest for both). quantizer / bits are fixed by
+        head_bits.
+        """
+        for name in ("quantizer", "bits"):
+            if name in kwargs:
+                raise ValueError(f"HeadMixKVCache: {name} is fixed per head by head_bits")
+        bits = validate_head_bits(head_bits, num_layers, num_kv_heads)
+        if bool((bits == 2).any()) and (oscar_rot_k is None or oscar_rot_v is None):
+            raise ValueError("2-bit heads use OSCAR: HeadMixKVCache needs oscar_rot_k and oscar_rot_v")
+        self.head_bits = bits
+        self.num_kv_heads, self.head_dim, self.sys_len = num_kv_heads, head_dim, sys_len
+        self.evict_recorder = None
+        self.group_caches = {}  # (bits, heads per group) -> QuantizedKVCache; holds the layers' storage
+
+        def group_cache(b: int, n_heads: int) -> QuantizedKVCache:
+            if (b, n_heads) not in self.group_caches:
+                quantizer = HEAD_BITS_QUANTIZER[b]
+                rot = {"oscar_rot_k": oscar_rot_k, "oscar_rot_v": oscar_rot_v} if quantizer == "oscar" else {}
+                self.group_caches[(b, n_heads)] = QuantizedKVCache(num_layers, n_heads, head_dim, b, sys_len,
+                                                                   quantizer=quantizer, **rot, **kwargs)
+            return self.group_caches[(b, n_heads)]
+
+        self.layers = []
+        for l in range(num_layers):
+            row = bits[l]
+            present = sorted(set(row.tolist()), reverse=True)  # 4-bit group first
+            if len(present) == 1:
+                self.layers.append(group_cache(present[0], num_kv_heads).layers[l])
+                continue
+            groups = []
+            for b in present:
+                heads = (row == b).nonzero().flatten()
+                groups.append((b, heads, group_cache(b, heads.numel()).layers[l]))
+            self.layers.append(MixedKVLayer(l, num_kv_heads, groups))
+
+    # -- QuantizedKVCache interface ------------------------------------------------------------------------------
+    @property
+    def frame_grid(self):
+        return next(iter(self.group_caches.values())).frame_grid
+
+    @frame_grid.setter
+    def frame_grid(self, grid):
+        for cache in self.group_caches.values():
+            cache.frame_grid = grid
+
+    @property
+    def fp16_token_bytes(self) -> int:
+        fp_elem_bytes = next(iter(self.group_caches.values())).fp_elem_bytes
+        return len(self.layers) * 2 * self.num_kv_heads * self.head_dim * fp_elem_bytes
+
+    def fp16_recent_frames(self, token_per_frame: int, recent_frames: int) -> int:
+        """Most recent frames any head keeps FP16 (KIVI heads: at least their residual)"""
+        return max(c.fp16_recent_frames(token_per_frame, recent_frames) for c in self.group_caches.values())
+
+    def set_evict_recorder(self, recorder: Optional["EvictionRecorder"]):
+        self.evict_recorder = recorder
+        for cache in self.group_caches.values():
+            cache.set_evict_recorder(recorder)
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        layer = self.layers[layer_idx]
+        layer.append(key_states, value_states)
+        return layer, layer
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        layer = self.layers[layer_idx]
+        if isinstance(layer, MixedKVLayer):
+            return layer.seq_length()
+        return layer.num_fp() + layer.num_quant()
+
+    def get_mask_sizes(self, cache_position, layer_idx: int = 0):
+        return self.get_seq_length(layer_idx) + cache_position.shape[0], 0
+
+    def nbytes(self) -> int:
+        return sum(layer.nbytes() for layer in self.layers)
+
+    def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str = "infinipot-v",
+                 tar_share=0.25) -> bool:
+        """
+        QuantizedKVCache.compress with a bit width per head. tar_share: a float, or f(recent FP16 frames) -> float
+        so that KIVI and OSCAR groups get the share of their own recent FP16 frames (they differ only if KIVI's
+        residual raises KIVI's)
+        """
+        per_layer = target_bytes // len(self.layers)
+        if self.evict_recorder is not None:
+            self.evict_recorder.begin_step()
+        # Every KIVI part's FP16 tokens must fit before any layer compresses (ValueError, cache unchanged)
+        for layer in self.layers:
+            if isinstance(layer, MixedKVLayer) or layer.cache.quantizer == "kivi":
+                layer.kivi_plan(per_layer, token_per_frame, recent_frames)
+        done = []
+        for layer in self.layers:
+            if isinstance(layer, MixedKVLayer):
+                done.append(layer.compress(per_layer, token_per_frame, recent_frames, method, tar_share))
+                continue
+            share = tar_share(layer.cache.fp16_recent_frames(token_per_frame, recent_frames)) if callable(
+                tar_share) else tar_share
+            done.append(layer.compress(per_layer, token_per_frame, recent_frames, method, share))
+        return any(done)
+
+    def fill_recent_frames(self, *args, **kwargs):
+        raise NotImplementedError("equal_bytes is not supported with head-wise mixed precision")
+
+    def positions(self):
+        raise NotImplementedError("dump_positions is not supported with head-wise mixed precision")
+
+    def head_groups(self, layer_idx: int):
+        """[(bits, head ids, QuantKVLayer)] of a layer; one entry if all its heads have one bit width"""
+        layer = self.layers[layer_idx]
+        if isinstance(layer, MixedKVLayer):
+            return layer.groups
+        return [(layer.cache.bits, torch.arange(self.num_kv_heads), layer)]
+
+    def stats(self) -> dict:
+        """
+        QuantizedKVCache.stats fields as means over all KV heads of all layers (heads keep different token counts),
+        the same per bit width, and the retained vision tokens of every KV head [layers][kv heads]
+        """
+        L, H = len(self.layers), self.num_kv_heads
+        n_fp, n_quant = torch.zeros(L, H, dtype=torch.long), torch.zeros(L, H, dtype=torch.long)
+        group_bytes = {b: 0 for b in HEAD_BITS_QUANTIZER}
+        key_groups = 0
+        for l in range(L):
+            for b, heads, layer in self.head_groups(l):
+                n_fp[l, heads], n_quant[l, heads] = layer.num_fp(), layer.num_quant()
+                group_bytes[b] += layer.nbytes()
+                if layer.k_groups is not None:
+                    key_groups += layer.k_groups.numel()
+        n_sys = n_fp.clamp(max=self.sys_len)
+        vis = n_fp - n_sys + n_quant
+        stats = {
+            "kv_bits": "mixed",
+            "kv_quantizer": HEADMIX_QUANTIZER,
+            **head_bits_summary(self.head_bits),
+            "system_tokens": int(n_sys[0, 0]),
+            "fp16_tokens": float(n_fp.double().mean()),
+            "quant_tokens_per_head": float(n_quant.double().mean()),
+            "retained_tokens_per_head": float((n_fp + n_quant).double().mean()),
+            "retained_vision_tokens_per_head": float(vis.double().mean()),
+            "kv_bytes": self.nbytes(),
+            "kivi_key_groups_total": key_groups,
+            "retained_vision_tokens_per_kv_head": vis.tolist(),
+        }
+        for b in sorted(HEAD_BITS_QUANTIZER, reverse=True):
+            mask = self.head_bits == b
+            stats[f"retained_vision_tokens_per_head_{b}bit"] = float(vis[mask].double().mean()) if mask.any() else None
+            stats[f"quant_tokens_per_head_{b}bit"] = float(n_quant[mask].double().mean()) if mask.any() else None
+            stats[f"kv_bytes_{b}bit"] = group_bytes[b]
+        return stats
+
+
+class EvictionRecorder:
+    """
+    Per-token record of the InfiniPot-V eviction decisions of an INT KV cache (QuantizedKVCache or HeadMixKVCache)
+    over one video's prefill, for every layer and KV head (scripts/headmix_sensitivity.py --dump_evict_scores):
+
+    - score / van / tar / tar_pick / score_step: at the last compression step that ranked the token (the one that
+      evicted it, or the last one before the end if it is kept): its ranking score (pooled VaN, +inf if TaR picked
+      it), the pooled VaN, the TaR score (-cos to the recent frames' mean key at its patch), whether TaR picked it,
+      and that step. NaN / -1 if no step ranked it (every candidate fit, or it was never a candidate).
+    - evict_step: the step that evicted it, -1 if it is in the cache at the end (kept).
+    - cand_count / kept_count [steps, layers, kv heads]: candidates and kept candidates of each step.
+    Steps count the cache's compress() calls from 0. Vision token i is global position sys_len + i.
+    """
+
+    def __init__(self, num_layers: int, num_kv_heads: int, n_vision: int, sys_len: int, token_per_frame: int,
+                 frame_grid):
+        L, H, N = num_layers, num_kv_heads, n_vision
+        self.L, self.H, self.N = L, H, N
+        self.sys_len, self.T, self.frame_grid = sys_len, token_per_frame, tuple(frame_grid)
+        nan = float("nan")
+        self.score = torch.full((L, H, N), nan, dtype=torch.float16)
+        self.van = torch.full((L, H, N), nan, dtype=torch.float16)
+        self.tar = torch.full((L, H, N), nan, dtype=torch.float16)
+        self.tar_pick = torch.zeros(L, H, N, dtype=torch.bool)
+        self.score_step = torch.full((L, H, N), -1, dtype=torch.int16)
+        self.evict_step = torch.full((L, H, N), -1, dtype=torch.int16)
+        self.step = -1
+        self.cand_count, self.kept_count = [], []
+
+    def begin_step(self):
+        self.step += 1
+        self.cand_count.append(torch.zeros(self.L, self.H, dtype=torch.int32))
+        self.kept_count.append(torch.zeros(self.L, self.H, dtype=torch.int32))
+
+    def record(self, layer_idx: int, heads: torch.Tensor, all_pos: torch.Tensor, sel: torch.Tensor, parts=None):
+        """
+        One layer (group) of a compression: all_pos [1, h, n] global positions of the candidates, sel [1, h, keep]
+        the kept ones (indices into all_pos), parts: QuantKVLayer.last_score_parts if this step ranked them
+        """
+        step = self.step
+        heads = heads.cpu().long()
+        idx = all_pos[0].cpu().long() - self.sys_len  # [h, n]
+        rows = heads.view(-1, 1).expand_as(idx)
+        n = idx.shape[1]
+        self.cand_count[step][layer_idx, heads] = n
+        self.kept_count[step][layer_idx, heads] = sel.shape[2]
+        kept = torch.zeros(idx.shape, dtype=torch.bool).scatter_(1, sel[0].cpu(), True)
+        self.evict_step[layer_idx][rows[~kept], idx[~kept]] = step
+        if parts is None:
+            return
+        van, tar, tar_idx = parts
+        van = van[0].float().cpu()
+        pick = torch.zeros(idx.shape, dtype=torch.bool)
+        if tar_idx is not None:
+            pick.scatter_(1, tar_idx[0].cpu(), True)
+        self.van[layer_idx][rows, idx] = van.to(torch.float16)
+        self.score[layer_idx][rows, idx] = van.masked_fill(pick, float("inf")).to(torch.float16)
+        if tar is not None:
+            self.tar[layer_idx][rows, idx] = tar[0].float().cpu().to(torch.float16)
+        self.tar_pick[layer_idx][rows, idx] = pick
+        self.score_step[layer_idx][rows, idx] = step
+
+    def finalize(self, cache) -> dict:
+        """numpy arrays for np.savez_compressed, checked against the tokens the cache holds at the end"""
+        import numpy as np
+        kept = self.evict_step < 0
+        in_cache = cache_vision_mask(cache, self.N)
+        i = torch.arange(self.N)
+        rows, cols = self.frame_grid
+        out = {
+            "score": self.score, "van": self.van, "tar": self.tar, "tar_pick": self.tar_pick,
+            "score_step": self.score_step, "evict_step": self.evict_step, "kept": kept,
+            "frame": (i // self.T).to(torch.int16), "row": (i % self.T // cols).to(torch.int16),
+            "col": (i % cols).to(torch.int16), "global_pos": (i + self.sys_len).to(torch.int32),
+            "cand_count": torch.stack(self.cand_count) if self.cand_count else torch.zeros(0, self.L, self.H,
+                                                                                            dtype=torch.int32),
+            "kept_count": torch.stack(self.kept_count) if self.kept_count else torch.zeros(0, self.L, self.H,
+                                                                                            dtype=torch.int32),
+        }
+        out = {k: v.numpy() for k, v in out.items()}
+        out["kept_matches_cache"] = np.array(bool(torch.equal(kept, in_cache)))
+        out["meta"] = np.array(json.dumps({"sys_len": self.sys_len, "token_per_frame": self.T,
+                                           "frame_grid": [rows, cols], "n_vision": self.N, "num_steps": self.step + 1,
+                                           "num_layers": self.L, "num_kv_heads": self.H}))
+        return out
+
+
+def cache_vision_mask(cache, n_vision: int) -> torch.Tensor:
+    """[layers, kv heads, n_vision] bool: vision token i (global position sys_len + i) is in the cache (stored INT
+    or FP16), for QuantizedKVCache or HeadMixKVCache"""
+    L = len(cache.layers)
+    H = cache.num_kv_heads
+    mask = torch.zeros(L, H, n_vision, dtype=torch.bool)
+    for l in range(L):
+        groups = cache.head_groups(l) if isinstance(cache, HeadMixKVCache) else [
+            (cache.bits, torch.arange(H), cache.layers[l])]
+        for _, heads, layer in groups:
+            fp = layer.fp_positions().cpu().long() - cache.sys_len
+            fp = fp[(fp >= 0) & (fp < n_vision)]
+            for j, h in enumerate(heads.tolist()):
+                mask[l, h, fp] = True
+                if layer.pos is not None:
+                    q = layer.pos[0, j].cpu().long() - cache.sys_len
+                    mask[l, h, q[(q >= 0) & (q < n_vision)]] = True
+    return mask
+
+
+# ---------------------------------------------------------------------------
 # Hook into transformers' attention dispatch
 # ---------------------------------------------------------------------------
 
 def _wrap(original):
     def forward(module, query, key, value, attention_mask, scaling=None, **kwargs):
-        if isinstance(key, QuantKVLayer):
+        if isinstance(key, (QuantKVLayer, MixedKVLayer)):
             return key.attend(query, module.scaling if scaling is None else scaling), None
         return original(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
     forward._quant_kv_original = original
