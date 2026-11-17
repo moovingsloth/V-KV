@@ -74,7 +74,7 @@ class TestSubmitScripts(unittest.TestCase):
         repo = os.path.join(d, "wt")
         os.makedirs(os.path.join(repo, "scripts"))
         with open(os.path.join(repo, "qwen_inference_ovu.py"), "w") as f:
-            f.write('parser.add_argument("--head_bits")\n')
+            f.write('parser.add_argument("--head_bits")\nparser.add_argument("--exclude_calibration_videos")\n')
         for name in ("eval_ovu_slurm.sbatch", "headmix_assign.sbatch", "headmix_sensitivity.sbatch"):
             open(os.path.join(repo, "scripts", name), "w").close()
         git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -93,17 +93,20 @@ class TestSubmitScripts(unittest.TestCase):
         return subprocess.run(["bash", os.path.join(SCRIPTS, "submit_headmix_eval.sh")], capture_output=True,
                               text=True, check=False, env={**os.environ, "PYTHON_BIN": "/bin/true", **env})
 
-    def test_dry_run(self):
+    def _cmds(self, stdout):
+        return [line for line in stdout.splitlines() if " sbatch " in line]
+
+    def test_dry_run_waves(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             repo, sha, assign = self._repo(d)
-            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1")
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top50")
             self.assertEqual(res.returncode, 0, res.stderr)
-            cmds = [line for line in res.stdout.splitlines() if " sbatch " in line]
-            self.assertEqual(len(cmds), 12)
-            order = [(re.search(r"DATASET=(\S+)", c).group(1), re.search(r"--head_bits \S+/headmix_(\w+)\.json", c).group(1))
+            cmds = self._cmds(res.stdout)
+            self.assertEqual(len(cmds), 4)
+            order = [(re.search(r"--head_bits \S+/headmix_(\w+)\.json", c).group(1), re.search(r"DATASET=(\S+)", c).group(1))
                      for c in cmds]
-            self.assertEqual(order, [(b, c) for c in ("top50", "rand50", "top25", "rand25", "top75", "rand75")
-                                     for b in ("videomme", "mlvu")])
+            self.assertEqual(order, [("top50", "videomme"), ("top50", "mlvu"), ("rand50", "videomme"),
+                                     ("rand50", "mlvu")])
             for c in cmds:
                 for part in ("MODEL=Qwen/Qwen2-VL-7B-Instruct", "METHOD=infinipot-v", "BLOCK_SIZE=46",
                              "COMPRESS_FRAMES=34", "MAX_FRAMES=768", "--array=0 --ntasks=4 --gpus-per-task=1",
@@ -114,14 +117,98 @@ class TestSubmitScripts(unittest.TestCase):
                              ("--adaptive_pooling --video_max_pixels 0 --video_total_pixels 19267584 "
                               "--query_ratio 0.125 --tar_ratio 0.5"), f"_6k_pool_{sha}"):
                     self.assertIn(part, c)
+                self.assertNotIn("--dependency", c)  # a single wave is not chained
+                # MLVU: the 2,156 questions without the calibration videos; Video-MME: all 2,700
+                self.assertEqual("--exclude_calibration_videos 8" in c, "DATASET=mlvu" in c)
             self.assertIn(f"EXP_TAG=headmix_top50_videomme_6k_pool_{sha}", cmds[0])
+            self.assertIn(f"EXP_TAG=headmix_top50_mlvu2156_6k_pool_{sha}", cmds[1])
             self.assertNotIn("--kv_quantizer", res.stdout)
-            # Chained on stage 1: the assignment job first, files not required
+            # The table: wave, config, dataset, GPUs, shards, EXP_TAG, job
+            table = res.stdout[res.stdout.index("wave "):].splitlines()
+            self.assertEqual(table[0].split(), ["wave", "config", "dataset", "GPUs", "shards", "EXP_TAG", "job"])
+            self.assertEqual(table[1].split()[:6], ["top50", "top50", "videomme", "4", "4",
+                                                    f"headmix_top50_videomme_6k_pool_{sha}"])
+            self.assertEqual(sum(int(r.split()[3]) for r in table[1:]), 16)
+
+            # WAVE=all: top50 -> top25 -> top75, each after every job of the previous wave; entropy25 has no file
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cmds = self._cmds(res.stdout)
+            self.assertEqual([re.search(r"headmix_(\w+)\.json", c).group(1) for c in cmds][::2],
+                             ["top50", "rand50", "top25", "rand25", "top75", "rand75"])
+            self.assertIn("(entropy25) wave skipped: no ", res.stdout)
+            for c in cmds[:4]:
+                self.assertNotIn("--dependency", c)
+            wave1 = ":".join(f"<headmix_{c}_{b}_6k_pool_{sha}>" for c in ("top50", "rand50")
+                             for b in ("videomme", "mlvu2156"))
+            for c in cmds[4:8]:
+                self.assertIn(f"--dependency=afterany:{wave1} ", c)
+            self.assertIn("--dependency=afterany:<headmix_top25_videomme", cmds[8])
+
+            # Chained on stage 1: the assignment job first, the first wave afterok on it, files not required
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=os.path.join(d, "none"), DRY_RUN="1",
                                STAGE1_JOB="4242")
             self.assertEqual(res.returncode, 0, res.stderr)
-            first = next(line for line in res.stdout.splitlines() if " sbatch " in line)
-            self.assertIn("--dependency=afterok:4242 scripts/headmix_assign.sbatch", first)
+            cmds = self._cmds(res.stdout)
+            self.assertIn("--dependency=afterok:4242 scripts/headmix_assign.sbatch", cmds[0])
+            self.assertIn("--dependency=afterok:<assign> scripts/eval_ovu_slurm.sbatch", cmds[1])
+            self.assertEqual(len(cmds), 13)
+            self.assertIn("(entropy25) wave skipped: assignment is written by the chained job", res.stdout)
+
+    def test_entropy_wave(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            repo, sha, assign = self._repo(d)
+            # Shortfall: WAVE=entropy25 skips (exit 0), WAVE=all runs the three waves
+            with open(os.path.join(assign, "entropy25_report.json"), "w") as f:
+                f.write('{\n "status": "shortfall",\n "n_candidates": 18\n}\n')
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(self._cmds(res.stdout), [])
+            self.assertIn("fewer candidate heads than needed", res.stdout)
+            os.remove(os.path.join(assign, "entropy25_report.json"))
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
+            self.assertNotEqual(res.returncode, 0)  # neither file nor report: an error when asked for
+            # With the assignment: 2 runs (its random control is the top25 wave's rand25)
+            open(os.path.join(assign, "headmix_entropy25.json"), "w").close()
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
+            cmds = self._cmds(res.stdout)
+            self.assertEqual(len(cmds), 2)
+            self.assertIn(f"EXP_TAG=headmix_entropy25_mlvu2156_6k_pool_{sha}", cmds[1])
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1")
+            cmds = self._cmds(res.stdout)
+            self.assertEqual(len(cmds), 14)
+            self.assertIn("--dependency=afterany:<headmix_top75_videomme", cmds[12])
+
+    def test_chain_with_job_ids(self):
+        """Real submission path with a fake sbatch: job ids parsed, each wave waits for all jobs of the previous
+        one, finished runs skipped, manifest written, at most 16 GPUs per wave"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            repo, sha, assign = self._repo(d)
+            os.makedirs(os.path.join(d, "rot"))
+            done = os.path.join(repo, "results", "ovu", "Qwen2-VL-7B-Instruct",
+                                f"headmix_rand25_mlvu2156_6k_pool_{sha}")
+            os.makedirs(done)
+            open(os.path.join(done, "results.json"), "w").close()
+            log = os.path.join(d, "sbatch.log")
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, ROT_DIR=os.path.join(d, "rot"),
+                               RESULTS=os.path.join(d, "res"), SBATCH_LOG=log,
+                               PATH=self._fake_sbatch(d) + os.pathsep + os.environ["PATH"])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            with open(log) as f:
+                calls = [line.split() for line in f]
+            self.assertEqual([c[0] for c in calls], [str(1001 + i) for i in range(11)])  # 12 runs - 1 finished
+            deps = [next((a for a in c if a.startswith("--dependency=")), None) for c in calls]
+            self.assertEqual(deps[:4], [None] * 4)
+            self.assertEqual(deps[4:7], ["--dependency=afterany:1001:1002:1003:1004"] * 3)
+            self.assertEqual(deps[7:], ["--dependency=afterany:1005:1006:1007"] * 4)
+            for c in calls:
+                self.assertIn("--ntasks=4", c)
+            self.assertIn("already finished, skipped", res.stdout)
+            with open(os.path.join(d, "res", "submitted_eval_jobs.tsv")) as f:
+                rows = [line.rstrip("\n").split("\t") for line in f]
+            self.assertEqual(len(rows), 11)
+            self.assertEqual((rows[0][0], rows[0][1], rows[0][4]), ("1001", f"headmix_top50_videomme_6k_pool_{sha}",
+                                                                    "top50"))
 
     def test_refusals(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
@@ -132,6 +219,11 @@ class TestSubmitScripts(unittest.TestCase):
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=os.path.join(d, "none"), DRY_RUN="1")
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("assignment missing", res.stderr)
+            os.remove(os.path.join(assign, "headmix_rand75.json"))
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top75")
+            self.assertIn("headmix_rand75.json", res.stderr)
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top50")
+            self.assertEqual(res.returncode, 0, res.stderr)  # only the wave's own files are needed
             with open(os.path.join(repo, "qwen_inference_ovu.py"), "a") as f:
                 f.write("# dirty\n")
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1")
@@ -140,6 +232,9 @@ class TestSubmitScripts(unittest.TestCase):
             res = self._submit(WT=repo, ASSIGN_DIR=assign, DRY_RUN="1")
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("EXPECTED_SHA", res.stderr)
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top33")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("WAVE must be", res.stderr)
 
 
 if __name__ == "__main__":
