@@ -397,6 +397,10 @@ class TestSensitivityRun(unittest.TestCase):
                 self.assertTrue(0 < share < 1)
                 self.assertTrue(ent is None or 0 <= ent <= 1)
         self.assertNotIn("video_attention", rows[1])
+        # Measured cost of every run (CPU: no peak GPU memory)
+        for r in rows:
+            self.assertTrue(0 < r["prefill_s"] <= r["total_s"], r["kind"])
+            self.assertEqual((r["peak_mem_alloc_bytes"], r["peak_mem_reserved_bytes"]), (None, None))
         for r in rows[1:]:
             self.assertEqual(r["layer"] * 2 + r["kv_head"], r["flat_head"])
             for m in sens.METRICS:

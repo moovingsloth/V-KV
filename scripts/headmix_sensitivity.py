@@ -23,6 +23,10 @@ compressed cache; no generation. Per (video, head):
   kl_options        the same over the option letters only (softmax of their logits)
   argmax_changed / answer_changed: the full-vocabulary argmax / the best option letter changed
   kept_tokens_head, kv_bytes ...: the variant cache after the prefill (cache.stats() before the answer-prefix forward)
+Measured cost, in the baseline row and every variant row (measurements, not part of the fingerprint): prefill_s
+(streaming prefill), total_s (prefill + answer-prefix forward; the baseline's includes the video attention pass),
+peak_mem_alloc_bytes / peak_mem_reserved_bytes (torch.cuda.max_memory_allocated / _reserved, peak stats reset at the
+start of each run; None without CUDA). Wall times are read after torch.cuda.synchronize().
 The layers before the head's layer see identical caches in both runs, so attn_out_mse isolates the head's cache.
 
 Baseline pass only, per video (row "video_attention"): the video attention share and normalized temporal entropy of
@@ -371,23 +375,33 @@ def compare(base: dict, var: dict, layer: int, kv_head: int, n_rep: int, letter_
 # One video
 # ---------------------------------------------------------------------------
 
+def _sync() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+
+
 def _run_config(ev, inputs, head_bits, layers, dump: bool = False, video_attention: bool = False):
     """
-    Prefill with head_bits and the answer-prefix forward -> (captures dict, cache stats, prefill seconds, dump);
-    video_attention: also the captures' "video_attention" (VideoAttention.summary)
+    Prefill with head_bits and the answer-prefix forward -> (captures dict, cache stats, cost, dump);
+    video_attention: also the captures' "video_attention" (VideoAttention.summary).
+    cost (measurements of this run, not settings): prefill_s (streaming prefill), total_s (prefill + answer-prefix
+    forward, incl. the video attention pass if requested), peak_mem_alloc_bytes / peak_mem_reserved_bytes
+    (torch.cuda.max_memory_allocated / _reserved since a reset at the start of the run; None without CUDA). Wall
+    times are read after torch.cuda.synchronize()
     """
     system_size, T, frames = stream_dims(ev, inputs)
     ev.set_head_bits(head_bits)
     ev.dump_evict = dump
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    cuda = torch.cuda.is_available()
+    _sync()
+    if cuda:
+        torch.cuda.reset_peak_memory_stats()
     start = time.time()
     try:
         cache, pos_full = ev._block_wise_prefill_quant(inputs, inputs["input_ids"], system_size, T, frames)
     finally:
         ev.dump_evict = False
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    _sync()
     prefill_s = time.time() - start
     num_kv_heads = ev._kv_shape()[1]
     # Storage of the prefill: the answer-prefix forward appends its tokens to the cache, which stats() would count
@@ -395,6 +409,10 @@ def _run_config(ev, inputs, head_bits, layers, dump: bool = False, video_attenti
     stats = cache.stats()
     vattn = VideoAttention(ev.model, system_size, T, frames) if video_attention else None
     logits, cap = answer_forward(ev, inputs, cache, pos_full, layers, vattn)
+    _sync()
+    cost = {"prefill_s": prefill_s, "total_s": time.time() - start,
+            "peak_mem_alloc_bytes": int(torch.cuda.max_memory_allocated()) if cuda else None,
+            "peak_mem_reserved_bytes": int(torch.cuda.max_memory_reserved()) if cuda else None}
     stats.update(num_compressions=sum(e["compressed"] for e in ev.last_block_log),
                  max_kv_bytes_before_compress=max(e["bytes_after_insert"] for e in ev.last_block_log))
     text_config = getattr(ev.model.config, "text_config", ev.model.config)
@@ -408,7 +426,7 @@ def _run_config(ev, inputs, head_bits, layers, dump: bool = False, video_attenti
     del cache
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return out, stats, prefill_s, evict
+    return out, stats, cost, evict
 
 
 def save_evict_dump(path: str, dump: dict, meta: dict) -> dict:
@@ -436,8 +454,8 @@ def run_video(ev, item: dict, inputs, heads: list, letter_ids: list, done: set, 
     key = {"video": str(item["video_name"]), "task_type": item.get("task_type"), "question_id": item.get("question_id"),
            "ground_truth": item.get("answer")}
     layers = [h // num_kv_heads for h in todo]
-    base, stats, prefill_s, evict = _run_config(ev, inputs, variant_bits(num_layers, num_kv_heads, None), layers,
-                                                dump, video_attention=True)
+    base, stats, cost, evict = _run_config(ev, inputs, variant_bits(num_layers, num_kv_heads, None), layers,
+                                           dump, video_attention=True)
     system_size, T, frames = stream_dims(ev, inputs)
     lo = torch.log_softmax(base["logits"][torch.tensor(letter_ids)].double(), -1)
     # Every task recomputes this baseline: headmix_aggregate.py checks the shards agree on these distributions
@@ -445,7 +463,7 @@ def run_video(ev, item: dict, inputs, heads: list, letter_ids: list, done: set, 
     row = {"kind": "baseline", **key, "answer": chr(ord("A") + int(lo.argmax())), "argmax": int(base["logits"].argmax()),
            "option_logprobs": [round(float(x), 6) for x in lo], "option_probs": lo.exp().tolist(),
            "topk_ids": top.indices.tolist(), "topk_probs": top.values.tolist(), "frames": frames, "token_per_frame": T,
-           "system_tokens": system_size, "n_vision_tokens": frames * T, "prefill_s": prefill_s,
+           "system_tokens": system_size, "n_vision_tokens": frames * T, **cost,
            "kv_bytes": stats["kv_bytes"], "retained_vision_tokens_per_head": stats["retained_vision_tokens_per_head"],
            "num_compressions": stats["num_compressions"], "video_attention": base["video_attention"]}
     row["correct"] = row["answer"] == item.get("answer")
@@ -457,7 +475,7 @@ def run_video(ev, item: dict, inputs, heads: list, letter_ids: list, done: set, 
     emit(row)
     for flat in todo:
         layer, kv_head = divmod(flat, num_kv_heads)
-        var, vstats, vprefill, _ = _run_config(ev, inputs, variant_bits(num_layers, num_kv_heads, flat), [layer])
+        var, vstats, vcost, _ = _run_config(ev, inputs, variant_bits(num_layers, num_kv_heads, flat), [layer])
         kept = vstats["retained_vision_tokens_per_kv_head"]
         others = [kept[layer][h] for h in range(num_kv_heads) if h != kv_head]
         metrics = compare(base, var, layer, kv_head, n_rep, letter_ids)
@@ -466,7 +484,7 @@ def run_video(ev, item: dict, inputs, heads: list, letter_ids: list, done: set, 
               "kept_tokens_layer_others_mean": sum(others) / len(others) if others else None,
               "kept_tokens_base": stats["retained_vision_tokens_per_kv_head"][layer][kv_head],
               "kv_bytes": vstats["kv_bytes"], "kv_bytes_2bit": vstats["kv_bytes_2bit"],
-              "kv_bytes_base": stats["kv_bytes"], "prefill_s": vprefill})
+              "kv_bytes_base": stats["kv_bytes"], **vcost})
         print(f"  head {flat} (layer {layer}, kv {kv_head}): KL {metrics['kl_full']:.3e}, attn MSE "
               f"{metrics['attn_out_mse']:.3e}, kept {kept[layer][kv_head]} vs "
               f"{stats['retained_vision_tokens_per_kv_head'][layer][kv_head]} at 4-bit", flush=True)

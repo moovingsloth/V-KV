@@ -56,11 +56,12 @@ def _fake_attention(vi, num_layers=28, num_kv_heads=4, undefined_all=()):
 
 
 def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16, skip=(), attention=True,
-                 experiment=None, baseline=None, undefined_all=()):
+                 experiment=None, baseline=None, undefined_all=(), cost=None):
     """
     Stage-1 shard outputs with synthetic metrics: kl_full = flat / 100 + video index / 1000. experiment(s) -> the
     experiment fingerprint of shard s (default: the same for all); baseline(s, vi) -> fields replacing those of the
-    baseline row of shard s, video vi (default: the same distribution everywhere)
+    baseline row of shard s, video vi (default: the same distribution everywhere); cost(kind, vi, h) -> measured
+    cost fields of a row (default: none, as rows of older code)
     """
     n = num_layers * num_kv_heads
     shards = os.path.join(sens_dir, "shards")
@@ -79,6 +80,8 @@ def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16,
                     base.update(baseline(s, vi))
                 if attention:
                     base["video_attention"] = _fake_attention(vi, num_layers, num_kv_heads, undefined_all)
+                if cost:
+                    base.update(cost("baseline", vi, None))
                 f.write(json.dumps({**base, "fingerprint": fp}) + "\n")
                 for h in heads:
                     if (v, h) in skip:
@@ -90,7 +93,8 @@ def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16,
                         "attn_out_mse": float(h % 3), "attn_out_rel": 0.1, "attn_head_mse": 0.2,
                         "last_hidden_mse": 0.3, "argmax_changed": vi == 0, "answer_changed": False,
                         "kept_tokens_head": 200, "kept_tokens_base": 100, "kv_bytes": 10, "kv_bytes_base": 10,
-                        "answer_base": "A", "answer_var": "A", "fingerprint": fp}) + "\n")
+                        "answer_base": "A", "answer_var": "A", "fingerprint": fp,
+                        **(cost("variant", vi, h) if cost else {})}) + "\n")
         with open(os.path.join(shards, tag + ".json"), "w") as f:
             json.dump({"videos": videos, "num_layers": num_layers, "num_kv_heads": num_kv_heads,
                        "video_source": "test", "git": {"commit": "abc"}, "fingerprint": fingerprint,
@@ -157,6 +161,43 @@ class TestAggregateAndAssign(unittest.TestCase):
             with open(os.path.join(d, "sensitivity_table.json")) as f:
                 meta = json.load(f)["meta"]["calibration_video_attention"]
             self.assertEqual(meta["videos_missing"], ["v0"])
+
+    def test_aggregate_cost(self):
+        """Measured latency / peak memory: per-head means of the variant runs, baseline means in the meta; rows of
+        older code without the fields still aggregate (empty columns)"""
+        def cost(kind, vi, h):
+            if kind == "baseline":
+                return {"prefill_s": 10.0 + vi, "total_s": 12.0 + vi, "peak_mem_alloc_bytes": 1000 + vi,
+                        "peak_mem_reserved_bytes": None}
+            return {"prefill_s": 1.0, "total_s": h + vi, "peak_mem_alloc_bytes": 100 * (vi + 1),
+                    "peak_mem_reserved_bytes": None}
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1"], cost=cost)
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d]), 0)
+            with open(os.path.join(d, "sensitivity_table.csv")) as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(list(rows[0])[-4:], ["variant_prefill_s_mean", "variant_total_s_mean",
+                                                  "variant_peak_mem_alloc_mean", "variant_peak_mem_reserved_mean"])
+            self.assertAlmostEqual(float(rows[5]["variant_total_s_mean"]), 5.5)
+            self.assertAlmostEqual(float(rows[5]["variant_peak_mem_alloc_mean"]), 150.0)
+            self.assertEqual(rows[5]["variant_peak_mem_reserved_mean"], "")
+            with open(os.path.join(d, "sensitivity_long.csv")) as f:
+                long_row = next(csv.DictReader(f))
+            self.assertEqual((float(long_row["total_s"]), long_row["peak_mem_alloc_bytes"]), (0.0, "100"))
+            with open(os.path.join(d, "sensitivity_table.json")) as f:
+                bc = json.load(f)["meta"]["baseline_cost"]
+            self.assertEqual(bc["n_runs"], 32)  # 16 shards x 2 videos
+            self.assertEqual(bc["per_video"]["v1"], {"prefill_s": 11.0, "total_s": 13.0, "peak_mem_alloc_bytes": 1001.0,
+                                                     "peak_mem_reserved_bytes": None})
+            self.assertAlmostEqual(bc["mean"]["total_s"], 12.5)
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0"])  # no cost fields (older code)
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d]), 0)
+            with open(os.path.join(d, "sensitivity_table.csv")) as f:
+                row = next(csv.DictReader(f))
+            self.assertEqual((row["variant_total_s_mean"], row["variant_peak_mem_alloc_mean"]), ("", ""))
+            with open(os.path.join(d, "sensitivity_table.json")) as f:
+                self.assertIsNone(json.load(f)["meta"]["baseline_cost"]["mean"]["total_s"])
 
     def test_entropy_rule(self):
         """No video share filter: all 112 heads ranked by cal_entropy_mean, top 28 4-bit; heads with no entropy last"""

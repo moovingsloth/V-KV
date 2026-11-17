@@ -13,11 +13,15 @@ Reads <sens_dir>/shards/*.jsonl (and the shards' .json meta for the video list a
                          compressed cache; the baseline rows' video_attention, definitions in
                          headmix_sensitivity.py): cal_vis_share_mean / _min over the videos, cal_entropy_mean (over
                          the videos where it is defined), cal_entropy_n_defined, cal_n_videos, and per video
-                         cal_vis_share_<video>, cal_entropy_<video> (empty = undefined)
+                         cal_vis_share_<video>, cal_entropy_<video> (empty = undefined); last the head's
+                         variant runs' measured cost, mean over the videos: variant_prefill_s_mean,
+                         variant_total_s_mean, variant_peak_mem_alloc_mean, variant_peak_mem_reserved_mean (bytes;
+                         empty for rows of older code or CPU runs)
   sensitivity_table.json the same rows plus meta: inputs, --vis_share path and sha256, missing pairs, baseline
                          answer per video with the largest difference between the shards' copies of its option and
                          top-k probabilities, which videos have the calibration attention and how much the shards'
-                         copies differ
+                         copies differ, and baseline_cost (prefill_s, total_s, peak memory of the baseline runs,
+                         per video and overall)
 All num_layers x num_kv_heads heads x all videos must be present: missing pairs are listed and the exit code is 1
 (the tables are still written; --allow_missing exits 0).
 Shards must be consistent, otherwise the exit code is 2 (EXIT_REJECTED), no table is written and this script's
@@ -46,7 +50,12 @@ METRICS = ("attn_out_mse", "attn_out_rel", "attn_head_mse", "last_hidden_mse", "
            "argmax_changed", "answer_changed", "kept_tokens_head", "kept_tokens_base", "kv_bytes", "kv_bytes_base")
 LONG_FIELDS = ("video", "task_type", "question_id", "flat_head", "layer", "kv_head") + METRICS + (
     "kept_tokens_layer_others_mean", "answer_base", "answer_var", "argmax_base", "argmax_var", "prefill_s",
-    "cal_vis_share", "cal_entropy")
+    "total_s", "peak_mem_alloc_bytes", "peak_mem_reserved_bytes", "cal_vis_share", "cal_entropy")
+# Measured cost of a stage-1 run (headmix_sensitivity._run_config); absent in rows of older code -> None
+COST_FIELDS = ("prefill_s", "total_s", "peak_mem_alloc_bytes", "peak_mem_reserved_bytes")
+COST_COLUMNS = {"prefill_s": "variant_prefill_s_mean", "total_s": "variant_total_s_mean",
+                "peak_mem_alloc_bytes": "variant_peak_mem_alloc_mean",
+                "peak_mem_reserved_bytes": "variant_peak_mem_reserved_mean"}
 ATTN_DEFINITION = ("stage-1 baseline (all 4-bit KIVI g64, compressed cache), question tokens = every token after the "
                    "video; non-causal softmax over the whole cache, mean over the question tokens, float16 per key "
                    "(as attn.npz query_mean of the 11/16 dump); video share = sum over video tokens; entropy = "
@@ -259,6 +268,19 @@ def calibration_columns(attn: dict, videos: list, layer: int, kv_head: int) -> d
     return {**head, **out}
 
 
+def _mean(vals: list):
+    vals = [x for x in (_num(v) for v in vals) if x is not None]
+    return sum(vals) / len(vals) if vals else None
+
+
+def baseline_cost(baselines: list, videos: list) -> dict:
+    """Means of the baseline runs' COST_FIELDS: per video over the shards' copies, and over all copies"""
+    return {"per_video": {v: {f: _mean([r.get(f) for r in baselines if r["video"] == v]) for f in COST_FIELDS}
+                          for v in videos},
+            "mean": {f: _mean([r.get(f) for r in baselines]) for f in COST_FIELDS},
+            "n_runs": len(baselines)}
+
+
 def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num_layers: int, num_kv_heads: int):
     """(table rows, long rows, missing pairs, videos, video attention meta)"""
     videos = []
@@ -292,6 +314,7 @@ def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num
             out[f"{m}_median"] = statistics.median(vals) if vals else None
         out.update(vis_share.get((layer, kv_head), {}))
         out.update(calibration_columns(attn, videos, layer, kv_head))
+        out.update({col: _mean([r.get(f) for r in rows]) for f, col in COST_COLUMNS.items()})
         table.append(out)
     attn_meta = {"definition": ATTN_DEFINITION, "videos_with": [v for v in videos if v in attn],
                  "videos_missing": [v for v in videos if v not in attn], "max_shard_difference": attn_diff,
@@ -368,6 +391,7 @@ def main(argv=None):
         "baseline_consistent": True,  # checked above: shards within baseline_tolerance
         "baseline_tolerance": args.baseline_tol,
         "calibration_video_attention": attn_meta,
+        "baseline_cost": baseline_cost(baselines, videos),
         "video_sources": sorted({m.get("video_source", "") for m in metas}),
         "git_commits": sorted({m.get("git", {}).get("commit", "") for m in metas}),
     }
