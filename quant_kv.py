@@ -1281,6 +1281,15 @@ def load_head_bits(path: str, num_layers: int, num_kv_heads: int) -> torch.Tenso
     return validate_head_bits(raw, num_layers, num_kv_heads, source=path)
 
 
+def effective_kv_bits(kv_bytes: int, stored_tokens: int, head_dim: int) -> Optional[float]:
+    """
+    Byte-weighted bits per stored K or V element: every stored byte (codes, scales, zeros, key means / stds, KIVI key
+    group ids, positions, the FP16 system and recent tokens) over the K and V elements of the stored tokens
+    (stored_tokens = tokens summed over layers and KV heads). FP16 storage gives 16
+    """
+    return 8 * kv_bytes / (2 * head_dim * stored_tokens) if stored_tokens else None
+
+
 def head_bits_summary(bits: torch.Tensor) -> dict:
     """avg_kv_bits (mean over all KV heads) and the number of 4-bit / 2-bit heads"""
     return {"avg_kv_bits": float(bits.double().mean()), "n_heads_4bit": int((bits == 4).sum()),
@@ -1506,6 +1515,7 @@ class HeadMixKVCache:
                     key_groups += layer.k_groups.numel()
         n_sys = n_fp.clamp(max=self.sys_len)
         vis = n_fp - n_sys + n_quant
+        stored = n_fp + n_quant
         stats = {
             "kv_bits": "mixed",
             "kv_quantizer": HEADMIX_QUANTIZER,
@@ -1516,6 +1526,7 @@ class HeadMixKVCache:
             "retained_tokens_per_head": float((n_fp + n_quant).double().mean()),
             "retained_vision_tokens_per_head": float(vis.double().mean()),
             "kv_bytes": self.nbytes(),
+            "effective_kv_bits": effective_kv_bits(self.nbytes(), int(stored.sum()), self.head_dim),
             "kivi_key_groups_total": key_groups,
             "retained_vision_tokens_per_kv_head": vis.tolist(),
         }
@@ -1524,6 +1535,8 @@ class HeadMixKVCache:
             stats[f"retained_vision_tokens_per_head_{b}bit"] = float(vis[mask].double().mean()) if mask.any() else None
             stats[f"quant_tokens_per_head_{b}bit"] = float(n_quant[mask].double().mean()) if mask.any() else None
             stats[f"kv_bytes_{b}bit"] = group_bytes[b]
+            stats[f"effective_kv_bits_{b}bit"] = effective_kv_bits(group_bytes[b], int(stored[mask].sum()),
+                                                                    self.head_dim)
         return stats
 
 

@@ -46,6 +46,11 @@ GIB = 2 ** 30
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
+# kv_bits mixed only (HeadMixKVCache.stats): means over the samples, next to EFFICIENCY_KEYS
+HEADMIX_EFFICIENCY_KEYS = ["effective_kv_bits", "kv_bytes_4bit", "kv_bytes_2bit", "effective_kv_bits_4bit",
+                           "effective_kv_bits_2bit", "retained_vision_tokens_per_head_4bit",
+                           "retained_vision_tokens_per_head_2bit", "max_kv_bytes_before_compress",
+                           "kv_budget_before_compress"]
 
 
 def _id_set(token_id):
@@ -143,6 +148,21 @@ def _efficiency_summary(results):
         if not values:
             continue
         summary[key] = max(values) if key.startswith("peak_mem") else sum(values) / len(values)
+    mixed = [r for r in results if r.get("kv_bits") == "mixed"]
+    if mixed:
+        # Same memory = same stored bytes: the byte cap (the FP16 cap of the uniform runs) and how close each run got
+        for key in HEADMIX_EFFICIENCY_KEYS:
+            values = [r[key] for r in mixed if r.get(key) is not None]
+            if values:
+                summary[key] = sum(values) / len(values)
+        capped = [r for r in mixed if r.get("kv_budget_before_compress")]
+        if capped:
+            summary["max_kv_bytes_over_budget"] = max(r["max_kv_bytes_before_compress"] / r["kv_budget_before_compress"]
+                                                      for r in capped)
+        summary["kv_budget_ok_all"] = all(r.get("kv_budget_ok", False) for r in mixed)
+        per_head = [r["retained_vision_tokens_per_kv_head"] for r in mixed if r.get("retained_vision_tokens_per_kv_head")]
+        if per_head:
+            summary["retained_vision_tokens_per_kv_head"] = torch.tensor(per_head, dtype=torch.float64).mean(0).tolist()
     summary.update(decode_summary(results))
     return summary
 
