@@ -118,6 +118,25 @@ slightly pessimistic after subtracting; for pure latency use a run with `SPARSIT
   (dataset_utils.extract_reason_answer: A-D not inside a word, so "B.", "(B)", "**B**" count, the "A" of "Answer" does
   not); no letter = wrong. Recorded in experiment_config (`answer_mode`, `max_new_tokens`) and the provenance args;
   run tags get `_reason`, job names `-reason`.
+- Smoke 123685 (9f490d7, tok-red4_blue2 long, 2 questions): Qwen2-VL-7B ignored "then explain why" and answered "C" /
+  "D" followed by `<|im_end|>` (gen_tokens 2, decode 0.37 s, attn_sparsity_steps 2). Cause: the block path decodes
+  greedily (`_generation_stage`: argmax of the last logits, stop at the tokenizer EOS `<|im_end|>` = 151645) and the
+  model's argmax right after the letter is the end of turn. max_new_tokens only bounds the loop, so 512 changed nothing.
+  The 9f490d7 runs are therefore letter-only answers (capstone research 11/17: keep them, report them as the letter-only
+  condition, same family as 121812 / 121813).
+- Fix (`--min_new_tokens N`, default 0 = unchanged): the stop tokens (tokenizer EOS, generation config EOS / pad,
+  `<|im_end|>`, `<|endoftext|>`, `<|im_start|>`) are set to -inf in the argmax of the first N decode steps (the block
+  path; model.generate gets the same mask through StopTokenMask). The submit script passes `--min_new_tokens 128` with
+  reason (MIN_NEW_TOKENS), and tags the runs `_reasonmin128` / jobs `-reasonmin128`, so they never share a folder or a
+  job name with the letter-only `_reason` 9f490d7 runs.
+- Why this and not "explain first, end with 'Answer: X'": the scored letter stays the FIRST generated token, decided
+  before any forced token, from the same prompt and the same position as the letter-only runs; the forced tokens only
+  add the explanation and the decode steps (one sparsity step per generated token). Explain-first would make the
+  prediction depend on up to 512 self-generated tokens (chain-of-thought changes accuracy by itself, the decode-time
+  KV error accumulates into the answer, and an answer cut at 512 tokens without "Answer: X" falls back to a letter
+  mentioned in the reasoning), so the accuracy would no longer compare with 121812 / 121813 / the letter-only runs.
+  Cost of the choice: the explanation after the letter is written because the end of turn is masked, i.e. a
+  continuation the model would not have chosen; read it as text to measure attention on, not as a self-chosen answer.
 - Cost: decode grows about linearly with the generated tokens; S (sparsity steps) = gen_tokens. See Runtime estimate.
 
 ## Commands (seraph login node)
@@ -126,7 +145,7 @@ slightly pessimistic after subtracting; for pure latency use a run with `SPARSIT
 cd /data/dlehddnjs245/projects/InfiniPot-V-wt/quantonly        # this branch, clean tree
 EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/submit_quantonly_eval.sh   # 30 commands, checks REF_DIR
 EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/submit_quantonly_eval.sh
-EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_eval.sh             # submits (reason, 512 tokens, NICE 0)
+EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_eval.sh             # submits (reason, 128-512 tokens, NICE 0)
 SMOKE=1 CONDS=tok-red4_blue2 SPLITS=long EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh  # 1 job, 2 questions
 # optional FP16 sparsity baseline / long answers:
 CONDS=tok-fp16 EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh
@@ -150,11 +169,13 @@ video_name, question_id, decode_step, layer, sparsity_head_mean).
 ## Runtime estimate
 
 Measured with letter answers (gen_tokens = 2), same replay path, 1 GPU: 121812 INT4 KIVI g64 short 9.60 s / long 20.36
-s per question, 121813 INT2 OSCAR 9.57 / 20.02 s; decode 12.8 tok/s (121812 decode_tok_per_s). Reason answers add
-gen_tokens / decode speed: about 150 tokens at 8-12.8 tok/s (sparsity side computation dequantizes the INT keys again
-each step) = +12-19 s per question, so long ~32-39 s, short ~22-29 s. Layout: long 900 over 6 shards (150 per shard,
-~1.3-1.7 h), short 900 over 4 shards (225 per shard, ~1.4-1.8 h); 30 one-GPU jobs, ~46 GPU-hours, ~3-3.5 h on 16 GPUs.
-Worst case every answer 512 tokens at 8 tok/s (+64 s): long shard 3.5 h, short shard 4.6 h; TIME_LIMIT 06:00:00.
+s per question, 121813 INT2 OSCAR 9.57 / 20.02 s; decode 12.8 tok/s (121812 decode_tok_per_s). Smoke 123685 (mixed,
+with sparsity): 2 tokens in 0.367 s (5.45 tok/s, includes the question forward), attn_sparsity_time_s 0.135 (0.068 s
+per step). So 5.5-8 tok/s with sparsity. With `--min_new_tokens 128` every answer is >= 128 tokens: +16-23 s per
+question, long ~36-44 s, short ~26-33 s; long shard (150 questions) 1.5-1.8 h, short shard (225) 1.6-2.1 h; 30 one-GPU
+jobs, 2,700 + 2,700 questions, ~46-58 GPU-hours, ~3-3.6 h on 16 GPUs plus queueing. If the explanation runs on to
+~250 tokens: +31-45 s, ~2.2-3.4 h per shard, ~70-90 GPU-hours. Worst case every answer 512 tokens: +64-93 s, long shard
+3.5-4.7 h, short shard 4.6-6.4 h (~120-160 GPU-hours); TIME_LIMIT 08:00:00 (batch_grad has no limit).
 Partial results resume from partial.jsonl if a shard is resubmitted.
 
 ## Open points to review

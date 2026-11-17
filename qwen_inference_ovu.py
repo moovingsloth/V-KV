@@ -84,6 +84,29 @@ def count_generated_tokens(token_ids, eos_token_id=None, pad_token_id=None):
     return count
 
 
+def mask_tokens(logits, token_ids):
+    """logits [batch, vocab] with token_ids (ids outside the vocabulary are ignored) set to -inf (a copy)"""
+    ids = [i for i in token_ids if 0 <= i < logits.shape[-1]]
+    if not ids:
+        return logits
+    logits = logits.clone()
+    logits[:, ids] = float("-inf")
+    return logits
+
+
+class StopTokenMask:
+    """model.generate logits processor of min_new_tokens: masks stop_ids while fewer than min_new_tokens tokens
+    follow the prompt_len prompt tokens"""
+
+    def __init__(self, prompt_len, min_new_tokens, stop_ids):
+        self.prompt_len, self.min_new_tokens, self.stop_ids = prompt_len, min_new_tokens, list(stop_ids)
+
+    def __call__(self, input_ids, scores):
+        if input_ids.shape[-1] - self.prompt_len < self.min_new_tokens:
+            return mask_tokens(scores, self.stop_ids)
+        return scores
+
+
 def tokens_per_second(tokens, decode_time_s):
     """tokens / decode_time_s; None if either is missing, no token was timed or the time is not positive"""
     if tokens is None or decode_time_s is None or tokens <= 0 or decode_time_s <= 0:
@@ -428,7 +451,7 @@ class OfflineVideoEval:
                  compress_timer=True, equal_bytes=False, head_bits=None, layer_bits=None,
                  mixed_2bit_quantizer="oscar", dump_retained_tokens=False, dump_keep_steps=False,
                  force_keep_indices_from=None, attn_sparsity_dir=None, attn_sparsity_mass=0.95,
-                 answer_mode="letter", max_new_tokens=None):
+                 answer_mode="letter", max_new_tokens=None, min_new_tokens=0):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -519,9 +542,13 @@ class OfflineVideoEval:
             attn_sparsity_mass: Probability mass of attn_sparsity_dir: sparsity = 1 - k / N with k the fewest keys
                 holding this much of the attention
             answer_mode: "letter" (default: the dataset's prompt, first option letter of the response) or "reason"
-                (Video-MME: explain briefly, end with "Answer: X"; the last "Answer: X" is the prediction).
+                (Video-MME: the letter first, then why; the first standalone option letter is the prediction).
                 dataset_utils.format_question / extract_answer
             max_new_tokens: Generated tokens at most (None: MAX_GEN_TOKENS, 300)
+            min_new_tokens: Generated tokens at least (default 0: unchanged). The stop tokens (stop_token_ids: EOS,
+                <|im_end|>, <|endoftext|>, <|im_start|>) are masked out of the argmax of the first min_new_tokens
+                steps. Reason mode needs it: Qwen2-VL-7B answers the letter and ends the turn (smoke job 123685: 2
+                tokens, "C" + <|im_end|>), so without it there is no explanation and one decode step
         """
         if kv_bits not in (16, 4, 2, "mixed"):
             raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
@@ -622,10 +649,16 @@ class OfflineVideoEval:
         if answer_mode not in ANSWER_MODES:
             raise ValueError(f"answer_mode must be one of {', '.join(ANSWER_MODES)}, got {answer_mode}")
         self.answer_mode = answer_mode
+        # Recorded in the config only when passed (tests set MAX_GEN_TOKENS directly to shorten the decode)
+        self.max_new_tokens_arg = max_new_tokens
         if max_new_tokens is not None:
             if max_new_tokens < 1:
                 raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
             self.MAX_GEN_TOKENS = max_new_tokens
+        if not 0 <= min_new_tokens <= self.MAX_GEN_TOKENS:
+            raise ValueError(f"min_new_tokens must be in [0, max_new_tokens={self.MAX_GEN_TOKENS}], "
+                             f"got {min_new_tokens}")
+        self.min_new_tokens = min_new_tokens
         self.attn_sparsity_mass = attn_sparsity_mass
         self.sparsity = None  # AttnSparsityRecorder (attn_sparsity_dir), created with the model
         self.force_replay = None  # ForceKeepReplay of the current question
@@ -939,7 +972,13 @@ class OfflineVideoEval:
             # forwards: decode_tok_per_s divides those (decode_timed_tokens) and is null for a one-token answer (the
             # block path's window also holds the forward emitting the first token: see block_process)
             timer = FirstTokenTimer(self._sync)
-            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS, streamer=timer)
+            extra = {}
+            if self.min_new_tokens:
+                # Same masking as the block path (_generation_stage): no stop token before min_new_tokens
+                extra["logits_processor"] = [StopTokenMask(inputs["input_ids"].shape[-1], self.min_new_tokens,
+                                                           sorted(self.stop_token_ids()))]
+            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS, streamer=timer,
+                                                **extra)
             self._sync()
             decode_end = time.perf_counter()
 
@@ -1460,14 +1499,19 @@ class OfflineVideoEval:
         if recorder is not None:
             recorder.start()
         try:
-            for _ in range(self.MAX_GEN_TOKENS):
+            # min_new_tokens: the stop tokens are masked out of the argmax of the first min_new_tokens steps
+            stop_ids = sorted(self.stop_token_ids()) if self.min_new_tokens else []
+            for step in range(self.MAX_GEN_TOKENS):
                 if recorder is not None:
                     recorder.begin_step()
                 with torch.no_grad():
                     outputs = self.model(input_ids_current, past_key_values=past_key_values, position_ids=position_ids)
 
                 past_key_values = outputs[1]
-                next_token = outputs[0][:, -1, :].argmax(dim=-1).unsqueeze(1)
+                logits = outputs[0][:, -1, :]
+                if step < self.min_new_tokens:
+                    logits = mask_tokens(logits, stop_ids)
+                next_token = logits.argmax(dim=-1).unsqueeze(1)
 
                 input_ids_save = torch.cat([input_ids_save, next_token], dim=-1)
                 input_ids_current = next_token
@@ -1775,6 +1819,25 @@ class OfflineVideoEval:
     def _eos_token_id(self):
         return getattr(self.processor.tokenizer, 'eos_token_id', self.DEFAULT_EOS_TOKEN_ID)
 
+    STOP_TOKENS = ("<|im_end|>", "<|endoftext|>", "<|im_start|>")
+
+    def stop_token_ids(self):
+        """Token ids that end (or would restart) the assistant turn, masked by min_new_tokens: the tokenizer's EOS,
+        the generation config's EOS / pad and STOP_TOKENS that the vocabulary has (Qwen2-VL: 151643-151645)"""
+        tok = self.processor.tokenizer
+        ids = set(_id_set(self._eos_token_id()))
+        gen_config = getattr(getattr(self, "model", None), "generation_config", None)
+        if gen_config is not None:
+            ids |= _id_set(getattr(gen_config, "eos_token_id", None))
+            ids |= _id_set(getattr(gen_config, "pad_token_id", None))
+        convert, unk = getattr(tok, "convert_tokens_to_ids", None), getattr(tok, "unk_token_id", None)
+        if convert is not None:
+            for t in self.STOP_TOKENS:
+                i = convert(t)
+                if isinstance(i, int) and i != unk:
+                    ids.add(i)
+        return {i for i in ids if isinstance(i, int) and i >= 0}
+
     @staticmethod
     def _decode_stats(gen_tokens, decode_time_s, timed_tokens=None):
         """Per-question decode speed fields of partial.jsonl. timed_tokens (default gen_tokens): the generated tokens
@@ -1905,8 +1968,10 @@ class OfflineVideoEval:
             **({"dump_keep_steps": True} if self.dump_keep_steps else {}),
             # Only when not the defaults (letter, 300), so that the configs without them stay as before
             **({"answer_mode": self.answer_mode} if self.answer_mode != "letter" else {}),
-            **({"max_new_tokens": self.MAX_GEN_TOKENS} if self.MAX_GEN_TOKENS != OfflineVideoEval.MAX_GEN_TOKENS
+            **({"max_new_tokens": self.MAX_GEN_TOKENS}
+               if self.max_new_tokens_arg is not None and self.MAX_GEN_TOKENS != OfflineVideoEval.MAX_GEN_TOKENS
                else {}),
+            **({"min_new_tokens": self.min_new_tokens} if self.min_new_tokens else {}),
             **({"attn_sparsity_dir": os.path.abspath(self.attn_sparsity_dir),
                 "attn_sparsity_mass": self.attn_sparsity_mass} if self.attn_sparsity_dir else {}),
             **({"force_keep_indices_from": os.path.abspath(reference_dir(self.force_keep_dir))}
@@ -2257,11 +2322,16 @@ def build_parser():
                         help="Attention mass of --attn_sparsity_dir")
     parser.add_argument("--answer_mode", choices=ANSWER_MODES, default="letter",
                         help="letter (default): the dataset's prompt, answer = first option letter of the response. "
-                             "reason (Video-MME only): ask for a brief explanation ending with a line 'Answer: X'; "
-                             "answer = the last 'Answer: X' (else the last standalone option letter)")
+                             "reason (Video-MME only): ask for the letter first, then why; answer = the first "
+                             "standalone option letter (use with --min_new_tokens, else Qwen2-VL stops after the "
+                             "letter)")
     parser.add_argument("--max_new_tokens", type=int, default=OfflineVideoEval.MAX_GEN_TOKENS,
                         help="Generated tokens at most (default 300; reason answers need more than the 2 tokens of "
                              "a letter answer)")
+    parser.add_argument("--min_new_tokens", type=int, default=0,
+                        help="Generated tokens at least (default 0: unchanged): the stop tokens (EOS, <|im_end|>, "
+                             "<|endoftext|>, <|im_start|>) are masked for the first N steps. The letter is still "
+                             "the first token, so the scored answer is decided before any forced token")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
                              "their torch.cuda.synchronize() calls")
@@ -2314,6 +2384,8 @@ def main():
         parser.error("--answer_mode reason is implemented for --dataset videomme only")
     if args.max_new_tokens < 1:
         parser.error("--max_new_tokens must be >= 1")
+    if not 0 <= args.min_new_tokens <= args.max_new_tokens:
+        parser.error("--min_new_tokens must be in [0, --max_new_tokens]")
     if args.exclude_calibration_videos < 0:
         parser.error("--exclude_calibration_videos must be >= 0")
     # At start: the code that runs, not the tree when results are saved
@@ -2370,6 +2442,7 @@ def main():
         attn_sparsity_mass=args.attn_sparsity_mass,
         answer_mode=args.answer_mode,
         max_new_tokens=args.max_new_tokens,
+        min_new_tokens=args.min_new_tokens,
     )
 
     # Load dataset

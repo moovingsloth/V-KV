@@ -85,7 +85,8 @@ class TestSubmitQuantonly(unittest.TestCase):
         os.makedirs(os.path.join(self.wt, "configs", "layermix"))
         with open(os.path.join(self.wt, "qwen_inference_ovu.py"), "w") as f:
             f.write("".join(f'parser.add_argument("{flag}")\n' for flag in (
-                "--layer_bits", "--durations", "--force_keep_indices_from", "--attn_sparsity_dir", "--answer_mode")))
+                "--layer_bits", "--durations", "--force_keep_indices_from", "--attn_sparsity_dir", "--answer_mode",
+                "--min_new_tokens")))
         open(os.path.join(self.wt, "scripts", "eval_ovu_slurm.sbatch"), "w").close()
         open(os.path.join(self.wt, "configs", "layermix", "red4_blue2.json"), "w").close()
         shutil.copy(os.path.join(SCRIPTS, "check_ref_coverage.py"), os.path.join(self.wt, "scripts"))
@@ -130,8 +131,8 @@ class TestSubmitQuantonly(unittest.TestCase):
     def _run(self, fake_slurm=False, **env):
         base = {k: v for k, v in os.environ.items() if k not in (
             "VIRTUAL_ENV", "PYTHON_BIN", "CONDS", "SPLITS", "SPARSITY", "ANSWER_MODE", "MAX_NEW_TOKENS", "NICE",
-            "OUTPUT_DIR", "REF_DIR", "WT", "DRY_RUN", "TEST_ONLY", "SHARDS_SUBSET", "MAX_JOBS", "SMOKE",
-            "SMOKE_SAMPLES", "LONG_SHARDS", "SHORT_SHARDS", "TIME_LIMIT")}
+            "MIN_NEW_TOKENS", "OUTPUT_DIR", "REF_DIR", "WT", "DRY_RUN", "TEST_ONLY", "SHARDS_SUBSET", "MAX_JOBS",
+            "SMOKE", "SMOKE_SAMPLES", "LONG_SHARDS", "SHORT_SHARDS", "TIME_LIMIT")}
         base.update(EXPECTED_SHA=self.sha, EXPECT_PER_SPLIT="3", SBATCH_LOG=self.sbatch_log,
                     SQUEUE_OUT=self.squeue_out)
         # Most tests check the letter-mode commands: "" leaves --answer_mode / --max_new_tokens out
@@ -181,7 +182,7 @@ class TestSubmitQuantonly(unittest.TestCase):
                          f"EXP_TAG={tag} OUTPUT_DIR={out_dir} TOTAL_SHARDS={n}",
                          f"PYTHON_BIN={self.data}/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python",
                          f"VIRTUAL_ENV={self.data}/projects/InfiniPot-V-wt/dev-queue/.venv",
-                         f"sbatch --parsable --export=ALL --array={i} --ntasks=1 --gpus-per-task=1 -t 06:00:00",
+                         f"sbatch --parsable --export=ALL --array={i} --ntasks=1 --gpus-per-task=1 -t 08:00:00",
                          f"-J qo-{self.sha}-{cond}-{split}-{i}of{n} --nice=0 scripts/eval_ovu_slurm.sbatch",
                          "scripts/eval_ovu_slurm.sbatch " + expected[cond],
                          "--adaptive_pooling --video_max_pixels 0 --video_total_pixels 19267584 --query_ratio 0.125 "
@@ -201,16 +202,40 @@ class TestSubmitQuantonly(unittest.TestCase):
         self.assertFalse(os.path.exists(self.sbatch_log))
 
     def test_dry_run_reason_default(self):
-        # Dongwon 11/17 18:57: reason mode (letter first, then why) with 512 new tokens is the default
+        # Dongwon 11/17 18:57: reason mode (letter first, then why) with 512 new tokens is the default, and at least
+        # 128 (smoke 123685: Qwen2-VL-7B stopped after the letter); tagged reasonmin128, apart from the letter-only runs
         res = self._run(DRY_RUN="1", CONDS="tok-red4_blue2",
                         unset=("ANSWER_MODE", "MAX_NEW_TOKENS", "SHORT_SHARDS"))
         self.assertEqual(res.returncode, 0, res.stderr)
         cmds = self._cmds(res.stdout)
         self.assertEqual(len(cmds), 10)
         for c in cmds:
-            self.assertTrue(c.endswith("--answer_mode reason --max_new_tokens 512"), c)
-            self.assertIn("_6k_pool_reason_", c)
-            self.assertIn("-tok-red4_blue2-reason-", c)
+            self.assertTrue(c.endswith("--answer_mode reason --max_new_tokens 512 --min_new_tokens 128"), c)
+            self.assertIn("_6k_pool_reasonmin128_", c)
+            self.assertNotIn("_6k_pool_reason_", c)
+            self.assertIn("-tok-red4_blue2-reasonmin128-", c)
+
+    def test_min_new_tokens(self):
+        res = self._run(DRY_RUN="1", ANSWER_MODE="reason", MAX_NEW_TOKENS="512", MIN_NEW_TOKENS="512",
+                        CONDS="tok-all4", SPLITS="short")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for c in self._cmds(res.stdout):
+            self.assertTrue(c.endswith("--max_new_tokens 512 --min_new_tokens 512"), c)
+            self.assertIn("_6k_pool_reasonmin512_", c)
+        # MIN_NEW_TOKENS="" or 0: the 9f490d7 commands (no --min_new_tokens, tag _reason)
+        for m in ("", "0"):
+            res = self._run(DRY_RUN="1", ANSWER_MODE="reason", MAX_NEW_TOKENS="512", MIN_NEW_TOKENS=m,
+                            CONDS="tok-all4", SPLITS="short")
+            for c in self._cmds(res.stdout):
+                self.assertNotIn("--min_new_tokens", c)
+                self.assertIn("_6k_pool_reason_", c)
+        # letter mode leaves it out by default
+        res = self._run(DRY_RUN="1", ANSWER_MODE="letter", CONDS="tok-all4", SPLITS="short", unset=("MIN_NEW_TOKENS",))
+        self.assertFalse(any("--min_new_tokens" in c for c in self._cmds(res.stdout)))
+        for env in ({"MIN_NEW_TOKENS": "x"}, {"MIN_NEW_TOKENS": "600", "MAX_NEW_TOKENS": "512"}):
+            res = self._run(DRY_RUN="1", SPLITS="long", **env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("MIN_NEW_TOKENS", res.stderr)
 
     def test_smoke(self):
         res = self._run(DRY_RUN="1", SMOKE="1", unset=("ANSWER_MODE", "MAX_NEW_TOKENS"))
@@ -220,9 +245,10 @@ class TestSubmitQuantonly(unittest.TestCase):
         for c in cmds:
             self.assertIn("TOTAL_SHARDS=1 ", c)
             self.assertIn("--array=0 ", c)
-            self.assertIn("_6k_pool_reason_smoke_", c)
-            self.assertRegex(c, r"-reason-smoke-(long|short)-0of1 ")
-            self.assertTrue(c.endswith("--answer_mode reason --max_new_tokens 512 --max_samples 2"), c)
+            self.assertIn("_6k_pool_reasonmin128_smoke_", c)
+            self.assertRegex(c, r"-reasonmin128-smoke-(long|short)-0of1 ")
+            self.assertTrue(c.endswith("--answer_mode reason --max_new_tokens 512 --min_new_tokens 128 "
+                                       "--max_samples 2"), c)
         self.assertNotEqual(self._run(DRY_RUN="1", SMOKE="2").returncode, 0)
 
     def test_options(self):
@@ -235,9 +261,10 @@ class TestSubmitQuantonly(unittest.TestCase):
         cmds = self._cmds(res.stdout)
         self.assertEqual(len(cmds), 3, res.stderr)
         for i, c in enumerate(cmds):
-            self.assertTrue(c.endswith(f"/attn_sparsity/shard_{i:02d} --answer_mode reason --max_new_tokens 512"), c)
-            self.assertIn(f"EXP_TAG=quantonly_tok-red4_blue2_vmmelong_6k_pool_reason_{self.sha} ", c)
-            self.assertIn(f"-J qo-{self.sha}-tok-red4_blue2-reason-long-{i}of3 --nice=5 ", c)
+            self.assertTrue(c.endswith(f"/attn_sparsity/shard_{i:02d} --answer_mode reason --max_new_tokens 512 "
+                                       "--min_new_tokens 128"), c)
+            self.assertIn(f"EXP_TAG=quantonly_tok-red4_blue2_vmmelong_6k_pool_reasonmin128_{self.sha} ", c)
+            self.assertIn(f"-J qo-{self.sha}-tok-red4_blue2-reasonmin128-long-{i}of3 --nice=5 ", c)
         res = self._run(DRY_RUN="1", ANSWER_MODE="letter", CONDS="tok-all2", SPLITS="short")
         self.assertTrue(all(c.endswith("--answer_mode letter") for c in self._cmds(res.stdout)))
         self.assertIn(f"_vmmeshort_6k_pool_{self.sha} ", self._cmds(res.stdout)[0])

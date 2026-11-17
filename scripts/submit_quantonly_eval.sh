@@ -23,13 +23,17 @@
 # those shard indices (reruns). Repeatable: a shard is skipped if its results.json exists or a job with its name is
 # pending / running. MAX_JOBS (default 32, seraph's per-user cap incl. array tasks): stops before exceeding it and
 # lists the rest. NICE (default 0; the layermix jobs it must follow are all already RUNNING) is passed as --nice.
-# TIME_LIMIT default 06:00:00 (reason mode: about 1.7 h per shard expected, 3.5 h if every answer hits 512 tokens).
+# TIME_LIMIT default 08:00:00 (docs/quantonly.md "Runtime estimate": about 1.5-2.1 h per shard at 128 new tokens per
+# answer, up to 4.7 h long / 6.4 h short if every answer reaches 512; batch_grad has no time limit).
 # REF_DIR (default the 121800 run dir): its merged retained_tokens/ must hold a dump for every question of SPLITS
 # (scripts/check_ref_coverage.py, EXPECT_PER_SPLIT default 900 questions per split; checked before any submission,
 # in DRY_RUN only if REF_DIR exists). A question without a dump makes the replay raise and ends that shard's job.
 # ANSWER_MODE (default reason) / MAX_NEW_TOKENS (default 512): passed as --answer_mode / --max_new_tokens (set either to
 # "" to leave the qwen_inference_ovu.py default: letter / 300); reason adds "_reason" to the run tag and "-reason" to
-# job names. SMOKE=1 (+ SMOKE_SAMPLES, default 2): one shard per (cond, split), --max_samples, "_smoke" / "-smoke".
+# job names. MIN_NEW_TOKENS (default 128 with reason, else ""): --min_new_tokens, the stop tokens are masked for that many
+# steps (Qwen2-VL-7B otherwise stops right after the letter: smoke 123685, 2 tokens); reason with it tags the run
+# "_reasonmin<N>" and the jobs "-reasonmin<N>", so these runs never share a folder with the letter-only 9f490d7 ones.
+# SMOKE=1 (+ SMOKE_SAMPLES, default 2): one shard per (cond, split), --max_samples, "_smoke" / "-smoke".
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/quantonly_<cond>_vmme<split>_6k_pool_<sha>/
 # Job names: qo-<sha>-<cond>-<split>-<i>of<N>. Manifest of submitted jobs: $OUTPUT_DIR/submitted_<sha>.tsv.
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
@@ -49,7 +53,7 @@ CONDS="${CONDS:-tok-all4 tok-all2 tok-red4_blue2}"
 SPLITS="${SPLITS:-long short}"
 LONG_SHARDS="${LONG_SHARDS:-6}"
 SHORT_SHARDS="${SHORT_SHARDS:-4}"
-TIME_LIMIT="${TIME_LIMIT:-06:00:00}"
+TIME_LIMIT="${TIME_LIMIT:-08:00:00}"
 # OSCAR rotations of the 2-bit layers: the ones of the INT2 OSCAR baseline 117433, headmix and layermix
 ROT_DIR="${ROT_DIR:-/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/2bit-quantization-submodule-7fe1cc/results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096}"
 MAX_JOBS="${MAX_JOBS:-32}"
@@ -58,6 +62,10 @@ SPARSITY="${SPARSITY:-1}"
 # Dongwon 11/17 18:57 "이유 설명까지 길게 생성하는 설정으로 해.": letter first, then the explanation, 512 new tokens
 ANSWER_MODE="${ANSWER_MODE-reason}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS-512}"
+# Qwen2-VL-7B answers "C" + <|im_end|> to the reason prompt (smoke 123685): mask the stop tokens for 128 steps
+if [[ -z "${MIN_NEW_TOKENS+x}" ]]; then
+    if [[ "$ANSWER_MODE" == reason ]]; then MIN_NEW_TOKENS=128; else MIN_NEW_TOKENS=""; fi
+fi
 # SMOKE=1: one shard per (condition, split) with --max_samples SMOKE_SAMPLES (default 2), tag / name suffix smoke
 SMOKE="${SMOKE:-0}"
 SMOKE_SAMPLES="${SMOKE_SAMPLES:-2}"
@@ -82,11 +90,15 @@ done
 [[ -z "${ANSWER_MODE:-}" || "$ANSWER_MODE" == letter || "$ANSWER_MODE" == reason ]] \
     || die "ANSWER_MODE must be letter or reason"
 [[ -z "${MAX_NEW_TOKENS:-}" || "$MAX_NEW_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_NEW_TOKENS must be a positive integer"
+[[ -z "${MIN_NEW_TOKENS:-}" || "$MIN_NEW_TOKENS" =~ ^[0-9]+$ ]] || die "MIN_NEW_TOKENS must be a non-negative integer"
+[[ -z "${MIN_NEW_TOKENS:-}" ]] || ((MIN_NEW_TOKENS <= ${MAX_NEW_TOKENS:-300})) \
+    || die "MIN_NEW_TOKENS ($MIN_NEW_TOKENS) must be <= MAX_NEW_TOKENS (${MAX_NEW_TOKENS:-300})"
 
 cd "$WT" && [ "$(git rev-parse --short HEAD)" = "$EXPECTED_SHA" ] && [ "$(git status --porcelain -uno | wc -l)" = 0 ] \
     && [ -x "$PYTHON_BIN" ] \
     || die "refusing: need $WT at $EXPECTED_SHA (HEAD $(git -C "$WT" rev-parse --short HEAD 2>/dev/null || echo ?)), no modified tracked files and an executable PYTHON_BIN ($PYTHON_BIN)"
-for flag in --layer_bits --durations --force_keep_indices_from --attn_sparsity_dir --answer_mode; do
+for flag in --layer_bits --durations --force_keep_indices_from --attn_sparsity_dir --answer_mode \
+        $([[ -n "${MIN_NEW_TOKENS:-}" && "$MIN_NEW_TOKENS" != 0 ]] && echo --min_new_tokens); do
     grep -q -- "\"$flag\"" qwen_inference_ovu.py || die "this checkout has no $flag"
 done
 [[ -d "$ROT_DIR" ]] || die "OSCAR rotations not found: $ROT_DIR"
@@ -122,8 +134,13 @@ shards_of() { if [[ "$1" == long ]]; then echo "$LONG_SHARDS"; else echo "$SHORT
 answer_args=()
 [[ -n "${ANSWER_MODE:-}" ]] && answer_args+=(--answer_mode "$ANSWER_MODE")
 [[ -n "${MAX_NEW_TOKENS:-}" ]] && answer_args+=(--max_new_tokens "$MAX_NEW_TOKENS")
+min_tag=""
+if [[ -n "${MIN_NEW_TOKENS:-}" && "$MIN_NEW_TOKENS" != 0 ]]; then
+    answer_args+=(--min_new_tokens "$MIN_NEW_TOKENS"); min_tag="min$MIN_NEW_TOKENS"
+fi
 mode_tag=""; mode_name=""
-[[ "${ANSWER_MODE:-letter}" == reason ]] && { mode_tag="_reason"; mode_name="-reason"; }
+[[ "${ANSWER_MODE:-letter}" == reason ]] && { mode_tag="_reason$min_tag"; mode_name="-reason$min_tag"; }
+[[ "${ANSWER_MODE:-letter}" != reason && -n "$min_tag" ]] && { mode_tag="_$min_tag"; mode_name="-$min_tag"; }
 smoke_args=()
 if ((SMOKE)); then mode_tag+="_smoke"; mode_name+="-smoke"; smoke_args=(--max_samples "$SMOKE_SAMPLES"); fi
 
