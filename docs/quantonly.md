@@ -166,6 +166,15 @@ results.json / accuracy.json / efficiency.json and `attn_sparsity/shard_XX/<ques
 `quantonly_summary.csv` (one row per condition x split and long_short) and `quantonly_sparsity.csv` (condition, split,
 video_name, question_id, decode_step, layer, sparsity_head_mean).
 
+The last shard of a run calls `scripts/merge_shards.py`. `--attn_sparsity_dir` is set per shard
+(`.../attn_sparsity/shard_XX`), so the merge skips that path (and `weights_mem_gib`) when comparing
+`experiment_config` and writes the shard paths as a list on the merged `results.json`. To merge a finished
+run offline (for example from a checkout that already has this fix, without touching a running worktree):
+
+```bash
+$PYTHON_BIN scripts/merge_shards.py <run_dir>
+```
+
 ## Runtime estimate
 
 Measured with letter answers (gen_tokens = 2), same replay path, 1 GPU: 121812 INT4 KIVI g64 short 9.60 s / long 20.36

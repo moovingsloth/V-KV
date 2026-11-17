@@ -380,3 +380,51 @@ def test_question_id_dump_naming(run_dir, monkeypatch, question_id):
     name = str(question_id).replace(os.sep, "_") + ".npz"
     assert (run_dir / "retained_tokens" / name).is_file()
     assert (run_dir / "results.json").is_file()
+
+
+def test_attn_sparsity_dir_differs_across_shards(tmp_path, monkeypatch, capsys):
+    """Regression: per-shard --attn_sparsity_dir must not fail the config check (job 123691_5)."""
+    run = tmp_path / "run"
+    sparsity_dirs = []
+    for index in range(2):
+        shard = run / "shards" / f"shard_{index:02d}_of_02"
+        shard.mkdir(parents=True)
+        sparsity = str(run / "attn_sparsity" / f"shard_{index:02d}")
+        sparsity_dirs.append(sparsity)
+        rows = [
+            {
+                "question_id": f"{index:03d}-{question}",
+                "task_type": "test",
+                "is_correct": question == 1,
+                "duration": "short",
+            }
+            for question in (1, 2)
+        ]
+        config = {
+            "dataset": "videomme",
+            "kv_bits": 16,
+            "weights_mem_gib": index + 1,
+            "attn_sparsity_dir": sparsity,
+        }
+        (shard / "results.json").write_text(json.dumps({"results": rows, "experiment_config": config}))
+    merge(run, monkeypatch, "--skip_retained_tokens")
+    merged = json.loads((run / "results.json").read_text())
+    assert merged["experiment_config"] == {
+        "dataset": "videomme",
+        "kv_bits": 16,
+        "num_shards": 2,
+        "attn_sparsity_dir": sparsity_dirs,
+    }
+    assert merged["accuracy_statistics"]["total_questions"] == 4
+    assert "Merged 2 shards" in capsys.readouterr().out
+
+
+def test_different_kv_bits_still_rejected(run_dir, monkeypatch):
+    path = max(run_dir.glob("shards/*/results.json"))
+    shard = json.loads(path.read_text())
+    shard["experiment_config"]["kv_bits"] = 4
+    path.write_text(json.dumps(shard))
+    with pytest.raises(SystemExit) as error:
+        merge(run_dir, monkeypatch, "--skip_retained_tokens")
+    assert "Shards were run with different experiment configs" in str(error.value)
+    assert_no_results(run_dir)

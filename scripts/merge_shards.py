@@ -18,8 +18,13 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from qwen_inference_ovu import save_results, summarize_results  # noqa: E402
 
-# Differ between shards without meaning a different experiment
+# Differ between shards without meaning a different experiment.
+# weights_mem_gib: measured per process, dropped from the merged config.
+# attn_sparsity_dir: each shard writes .../attn_sparsity/shard_XX (submit_quantonly_eval.sh);
+# the merged experiment_config keeps those paths as a list, in shard order.
 PER_PROCESS_KEYS = {"weights_mem_gib"}
+PER_SHARD_PATH_KEYS = {"attn_sparsity_dir"}
+COMPARE_SKIP_KEYS = PER_PROCESS_KEYS | PER_SHARD_PATH_KEYS
 
 
 def check_retained_tokens_match(source, target):
@@ -94,18 +99,24 @@ def main():
     if len(paths) != num_shards:
         sys.exit(f"Only {len(paths)} of {num_shards} shards have finished")
 
-    results, configs, provenances, shard_results = [], [], [], []
+    results, configs, provenances, shard_results, raw_configs = [], [], [], [], []
     for path in paths:
         with open(path) as f:
             shard = json.load(f)
         results.extend(shard["results"])
         shard_results.append(shard["results"])
-        configs.append({k: v for k, v in shard["experiment_config"].items() if k not in PER_PROCESS_KEYS})
+        raw = shard["experiment_config"]
+        raw_configs.append(raw)
+        configs.append({k: v for k, v in raw.items() if k not in COMPARE_SKIP_KEYS})
         provenances.append(shard.get("provenance"))
     if any(c != configs[0] for c in configs):
         sys.exit("Shards were run with different experiment configs")
 
     config = {**configs[0], "num_shards": num_shards}
+    for key in sorted(PER_SHARD_PATH_KEYS):
+        values = [raw.get(key) for raw in raw_configs]
+        if any(value is not None for value in values):
+            config[key] = values
     final_results = summarize_results(results, config["dataset"], config)
     if any(provenances):
         # Shards differ in --shard_index only; dirty if any shard ran from a dirty tree
