@@ -25,6 +25,20 @@ compressed cache; no generation. Per (video, head):
   kept_tokens_head, kv_bytes ...: the variant cache (cache.stats())
 The layers before the head's layer see identical caches in both runs, so attn_out_mse isolates the head's cache.
 
+Baseline pass only, per video (row "video_attention"): the video attention share and normalized temporal entropy of
+every query head and KV head on the compressed all-4-bit cache, with the definitions of the 11/16 full-KV dump
+(scripts/dump_attn_kv_maps.py at attn-kv-maps b9040df, query_mean of attn.npz; .headmix_ctx notes 11/17):
+  question tokens   every token after the last video token (<|vision_end|>, the question, the assistant prefix),
+                    i.e. the tokens of the answer-prefix forward
+  weights           softmax(q k^T * scaling) of each question token over the whole cache after that forward
+                    (system, kept video tokens dequantized, question tokens), without a causal mask, as the dump;
+                    averaged over the question tokens and rounded to float16 per key, as query_mean is stored
+  video share       sum of those weights over the video tokens (query head); KV head = mean of its 7 query heads
+  entropy           entropy (bits) of the per-frame video weight renormalised by the video share, / log2(frames of
+                    the video); undefined (None) for a query head with video share 0, and then for its KV head
+Computed in the attention call of each layer from the question queries (two passes over key tiles: log-sum-exp,
+then weights binned per frame); no attention matrix is stored.
+
 Outputs (resume-safe: finished (video, head) pairs are skipped; the baseline is recomputed per task, it is
 deterministic): <out_dir>/shards/<tag>.jsonl (one row per baseline and variant) and <tag>.json (meta);
 --dump_evict_scores (baseline pass only, once per video): <out_dir>/evict_dump/<video>.npz (EvictionRecorder).
@@ -48,6 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from dataset_utils import format_question  # noqa: E402
 from qwen_inference_ovu import OfflineVideoEval, git_repo_state, read_video_list  # noqa: E402
+from quant_kv import MixedKVLayer, QuantKVLayer  # noqa: E402
 
 DEFAULT_OUT_DIR = "/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/sensitivity"
 METRICS = ("attn_out_mse", "attn_out_rel", "attn_head_mse", "last_hidden_mse", "kl_full", "kl_options",
@@ -160,6 +175,125 @@ class Capture:
             h.remove()
 
 
+# ---------------------------------------------------------------------------
+# Video attention share and temporal entropy (baseline pass)
+# ---------------------------------------------------------------------------
+
+def _frame_bins(pos: torch.Tensor, sys_len: int, token_per_frame: int, frames: int) -> torch.Tensor:
+    """Frame index of each global position; `frames` for non-video tokens (system, question)"""
+    rel = pos.long() - sys_len
+    video = (rel >= 0) & (rel < frames * token_per_frame)
+    return torch.where(video, rel.clamp(min=0) // token_per_frame, torch.full_like(rel, frames))
+
+
+def _key_tiles(layer: QuantKVLayer, dtype, k_tile: int):
+    """(keys [H, n, D], global positions [H, n]) of every stored token: FP16 part, then dequantized tiles"""
+    H = layer.fp_k.shape[1]
+    yield layer.fp_k[0], layer.fp_positions().view(1, -1).expand(H, -1)
+    for t0 in range(0, layer.num_quant(), k_tile):
+        t1 = min(layer.num_quant(), t0 + k_tile)
+        k, _ = layer.dequant_range(t0, t1, dtype)
+        yield k[0], layer.pos[0, :, t0:t1]
+
+
+def frame_attention_mass(layer, query: torch.Tensor, scaling: float, sys_len: int, token_per_frame: int,
+                         frames: int, k_tile: int = 4096) -> torch.Tensor:
+    """
+    Mean attention weight of the query tokens per frame: query [1, Hq, Sq, D] (the tokens just appended to `layer`,
+    a QuantKVLayer or MixedKVLayer) -> [Hq, frames + 1] float64 on the CPU, column `frames` = non-video keys.
+    Weights: non-causal softmax over every stored key (the 11/16 dump's definition), mean over the Sq query tokens,
+    rounded to float16 per key (like query_mean in attn.npz), summed per frame.
+    """
+    if isinstance(layer, MixedKVLayer):
+        n_rep = query.shape[1] // layer.num_kv_heads
+        out = torch.zeros(query.shape[1], frames + 1, dtype=torch.float64)
+        for (_, heads, group), (_, q_idx) in zip(layer.groups, layer._indices(query.device, n_rep)):
+            out[q_idx.cpu()] = frame_attention_mass(group, query.index_select(1, q_idx), scaling, sys_len,
+                                                    token_per_frame, frames, k_tile)
+        return out
+    _, Hq, Sq, D = query.shape
+    H = layer.fp_k.shape[1]
+    n_rep = Hq // H
+    q = query[0].float().reshape(H, n_rep * Sq, D)  # query heads h * n_rep .. read KV head h
+    lse = None
+    for k, _ in _key_tiles(layer, query.dtype, k_tile):
+        part = torch.logsumexp(torch.matmul(q, k.float().transpose(1, 2)) * scaling, dim=-1)
+        lse = part if lse is None else torch.logaddexp(lse, part)
+    mass = torch.zeros(H, n_rep, frames + 1, dtype=torch.float64, device=query.device)
+    for k, pos in _key_tiles(layer, query.dtype, k_tile):
+        w = torch.exp(torch.matmul(q, k.float().transpose(1, 2)) * scaling - lse.unsqueeze(-1))
+        w = w.view(H, n_rep, Sq, -1).mean(dim=2).half().double()  # [H, n_rep, n]
+        bins = _frame_bins(pos, sys_len, token_per_frame, frames).view(H, 1, -1).expand(-1, n_rep, -1)
+        mass.scatter_add_(2, bins, w)
+    return mass.reshape(Hq, frames + 1).cpu()
+
+
+def video_attention_summary(mass: torch.Tensor, num_kv_heads: int) -> dict:
+    """
+    mass [layers, Hq, frames + 1] (frame_attention_mass per layer) -> video share and normalized temporal entropy per
+    query head [layers][Hq] and per KV head [layers][kv heads] (mean of its query heads); None where undefined
+    """
+    frames = mass.shape[-1] - 1
+    video = mass[..., :frames]
+    share = video.sum(-1)
+    p = video / share.unsqueeze(-1).clamp_min(1e-300)
+    ent = -(torch.where(p > 0, p * torch.log2(p.clamp_min(1e-300)), torch.zeros_like(p))).sum(-1)
+    norm = ent / math.log2(frames) if frames > 1 else torch.full_like(ent, float("nan"))
+    norm = torch.where(share > 0, norm, torch.full_like(norm, float("nan")))
+    L, Hq = share.shape
+    share_kv = share.view(L, num_kv_heads, -1).mean(-1)
+    ent_kv = norm.view(L, num_kv_heads, -1).mean(-1)  # NaN if any query head of the KV head is undefined
+
+    def lists(t):
+        return [[None if math.isnan(x) else round(x, 6) for x in row] for row in t.tolist()]
+    return {"frames": frames, "vis_share_kv": lists(share_kv), "entropy_kv": lists(ent_kv),
+            "vis_share_q": lists(share), "entropy_q": lists(norm),
+            "n_undefined_q": int(torch.isnan(norm).sum()), "n_undefined_kv": int(torch.isnan(ent_kv).sum())}
+
+
+class VideoAttention:
+    """
+    While installed, every attention call on a QuantizedKVCache / HeadMixKVCache layer records
+    frame_attention_mass of its query tokens (the answer-prefix forward), per decoder layer
+    """
+
+    def __init__(self, model, sys_len: int, token_per_frame: int, frames: int):
+        lm = model.model.language_model
+        self.layer_of = {id(layer.self_attn): i for i, layer in enumerate(lm.layers)}
+        self.mass = [None] * len(lm.layers)
+        self.dims = (sys_len, token_per_frame, frames)
+        self.query_tokens = None
+        self._originals = {}
+
+    def install(self, names=("flash_attention_2", "sdpa")):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
+        for name in names:
+            original = ALL_ATTENTION_FUNCTIONS[name]
+            self._originals[name] = original
+
+            def forward(module, query, key, value, attention_mask, *args, _original=original, **kwargs):
+                layer = self.layer_of.get(id(module))
+                if layer is not None and isinstance(key, (QuantKVLayer, MixedKVLayer)):
+                    scaling = kwargs.get("scaling")
+                    self.mass[layer] = frame_attention_mass(
+                        key, query, module.scaling if scaling is None else scaling, *self.dims)
+                    self.query_tokens = query.shape[2]
+                return _original(module, query, key, value, attention_mask, *args, **kwargs)
+            AttentionInterface.register(name, forward)
+
+    def remove(self):
+        from transformers.modeling_utils import AttentionInterface
+        for name, original in self._originals.items():
+            AttentionInterface.register(name, original)
+        self._originals = {}
+
+    def summary(self, num_kv_heads: int) -> dict:
+        missing = [i for i, m in enumerate(self.mass) if m is None]
+        if missing:
+            raise RuntimeError(f"no video attention recorded for layers {missing}")
+        return {**video_attention_summary(torch.stack(self.mass), num_kv_heads), "question_tokens": self.query_tokens}
+
+
 def stream_dims(ev, inputs):
     """(system_size, token_per_frame, total_frames) as in OfflineVideoEval.block_process"""
     input_ids = inputs["input_ids"]
@@ -171,10 +305,11 @@ def stream_dims(ev, inputs):
     return system_size, token_per_frame, frames
 
 
-def answer_forward(ev, inputs, cache, position_ids_full, layers):
+def answer_forward(ev, inputs, cache, position_ids_full, layers, video_attention: Optional[VideoAttention] = None):
     """
     The first forward of OfflineVideoEval._generation_stage (every token after the video) against `cache`, with
-    captures at `layers`. Returns (logits at the last position [vocab] fp32, Capture)
+    captures at `layers` (and video_attention installed during it, if given). Returns (logits at the last position
+    [vocab] fp32, Capture)
     """
     input_ids = inputs["input_ids"]
     mask = (input_ids[0] == ev.model.config.video_token_id).nonzero(as_tuple=True)[0]
@@ -182,11 +317,15 @@ def answer_forward(ev, inputs, cache, position_ids_full, layers):
     pos = torch.arange(post.shape[1], device=post.device) + position_ids_full[0, 0, -1] + 1
     pos = pos.view(1, 1, -1).expand(3, 1, -1)
     capture = Capture(ev.model, layers)
+    if video_attention is not None:
+        video_attention.install()
     try:
         with torch.inference_mode():
             logits = ev.model(post, past_key_values=cache, position_ids=pos).logits[0, -1].float().cpu()
     finally:
         capture.remove()
+        if video_attention is not None:
+            video_attention.remove()
     return logits, capture
 
 
@@ -223,8 +362,11 @@ def compare(base: dict, var: dict, layer: int, kv_head: int, n_rep: int, letter_
 # One video
 # ---------------------------------------------------------------------------
 
-def _run_config(ev, inputs, head_bits, layers, dump: bool = False):
-    """Prefill with head_bits and the answer-prefix forward -> (captures dict, cache stats, prefill seconds, dump)"""
+def _run_config(ev, inputs, head_bits, layers, dump: bool = False, video_attention: bool = False):
+    """
+    Prefill with head_bits and the answer-prefix forward -> (captures dict, cache stats, prefill seconds, dump);
+    video_attention: also the captures' "video_attention" (VideoAttention.summary)
+    """
     system_size, T, frames = stream_dims(ev, inputs)
     ev.set_head_bits(head_bits)
     ev.dump_evict = dump
@@ -238,7 +380,9 @@ def _run_config(ev, inputs, head_bits, layers, dump: bool = False):
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     prefill_s = time.time() - start
-    logits, cap = answer_forward(ev, inputs, cache, pos_full, layers)
+    num_kv_heads = ev._kv_shape()[1]
+    vattn = VideoAttention(ev.model, system_size, T, frames) if video_attention else None
+    logits, cap = answer_forward(ev, inputs, cache, pos_full, layers, vattn)
     stats = cache.stats()
     stats.update(num_compressions=sum(e["compressed"] for e in ev.last_block_log),
                  max_kv_bytes_before_compress=max(e["bytes_after_insert"] for e in ev.last_block_log))
@@ -246,6 +390,8 @@ def _run_config(ev, inputs, head_bits, layers, dump: bool = False):
     head_dim = text_config.hidden_size // text_config.num_attention_heads
     out = {"logits": logits, "attn_out": cap.attn_out, "pre_o": cap.pre_o, "last_hidden": cap.last_hidden,
            "head_dim": head_dim}
+    if vattn is not None:
+        out["video_attention"] = vattn.summary(num_kv_heads)
     evict = ev.last_evict_dump if dump else None
     ev.last_evict_dump = None
     del cache
@@ -280,14 +426,14 @@ def run_video(ev, item: dict, inputs, heads: list, letter_ids: list, done: set, 
            "ground_truth": item.get("answer")}
     layers = [h // num_kv_heads for h in todo]
     base, stats, prefill_s, evict = _run_config(ev, inputs, variant_bits(num_layers, num_kv_heads, None), layers,
-                                                dump)
+                                                dump, video_attention=True)
     system_size, T, frames = stream_dims(ev, inputs)
     lo = torch.log_softmax(base["logits"][torch.tensor(letter_ids)].double(), -1)
     row = {"kind": "baseline", **key, "answer": chr(ord("A") + int(lo.argmax())), "argmax": int(base["logits"].argmax()),
            "option_logprobs": [round(float(x), 6) for x in lo], "frames": frames, "token_per_frame": T,
            "system_tokens": system_size, "n_vision_tokens": frames * T, "prefill_s": prefill_s,
            "kv_bytes": stats["kv_bytes"], "retained_vision_tokens_per_head": stats["retained_vision_tokens_per_head"],
-           "num_compressions": stats["num_compressions"]}
+           "num_compressions": stats["num_compressions"], "video_attention": base["video_attention"]}
     row["correct"] = row["answer"] == item.get("answer")
     if evict is not None:
         row.update(save_evict_dump(dump_path, evict, {**key, "head_bits": "all 4-bit KIVI (baseline)",

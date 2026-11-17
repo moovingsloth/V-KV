@@ -8,9 +8,15 @@ Reads <sens_dir>/shards/*.jsonl (and the shards' .json meta for the video list a
   sensitivity_long.csv   one row per (video, KV head): every metric of the variant with that head 2-bit
   sensitivity_table.csv  one row per KV head: layer, kv_head, flat_head (= layer * num_kv_heads + kv_head),
                          n_videos, <metric>_mean / <metric>_median over the videos, and the video attention share
-                         columns of --vis_share (vis_share_mean and per slot), joined on (layer, kv_head)
+                         columns of --vis_share (vis_share_mean and per slot), joined on (layer, kv_head), then
+                         the same measured on the calibration videos in the stage-1 baseline pass (all-4-bit,
+                         compressed cache; the baseline rows' video_attention, definitions in
+                         headmix_sensitivity.py): cal_vis_share_mean / _min over the videos, cal_entropy_mean (over
+                         the videos where it is defined), cal_entropy_n_defined, cal_n_videos, and per video
+                         cal_vis_share_<video>, cal_entropy_<video> (empty = undefined)
   sensitivity_table.json the same rows plus meta: inputs, --vis_share path and sha256, missing pairs, baseline
-                         answers per video and whether every shard's baseline agreed
+                         answers per video and whether every shard's baseline agreed, which videos have the
+                         calibration attention and how much the shards' copies differ
 All num_layers x num_kv_heads heads x all videos must be present: missing pairs are listed and the exit code is 1
 (the tables are still written; --allow_missing exits 0).
 """
@@ -29,7 +35,13 @@ DEFAULT_VIS_SHARE = os.path.join(ROOT, "data", "headmix", "vis_share_kvhead_1116
 METRICS = ("attn_out_mse", "attn_out_rel", "attn_head_mse", "last_hidden_mse", "kl_full", "kl_options",
            "argmax_changed", "answer_changed", "kept_tokens_head", "kept_tokens_base", "kv_bytes", "kv_bytes_base")
 LONG_FIELDS = ("video", "task_type", "question_id", "flat_head", "layer", "kv_head") + METRICS + (
-    "kept_tokens_layer_others_mean", "answer_base", "answer_var", "argmax_base", "argmax_var", "prefill_s")
+    "kept_tokens_layer_others_mean", "answer_base", "answer_var", "argmax_base", "argmax_var", "prefill_s",
+    "cal_vis_share", "cal_entropy")
+ATTN_DEFINITION = ("stage-1 baseline (all 4-bit KIVI g64, compressed cache), question tokens = every token after the "
+                   "video; non-causal softmax over the whole cache, mean over the question tokens, float16 per key "
+                   "(as attn.npz query_mean of the 11/16 dump); video share = sum over video tokens; entropy = "
+                   "entropy (bits) of the per-frame video weight / video share, / log2(frames); KV head = mean of "
+                   "its query heads, undefined if any is")
 
 
 def sha256(path: str) -> str:
@@ -76,8 +88,50 @@ def _num(v):
     return float(v) if isinstance(v, (bool, int, float)) and v is not None else None
 
 
+def video_attention(baselines: list) -> tuple:
+    """
+    ({video: baseline video_attention} from the first baseline row of each video that has one, largest absolute
+    difference between shards' copies of vis_share_kv / entropy_kv (None if a shard's copy is undefined where
+    another's is not: inf))
+    """
+    out, diff = {}, 0.0
+    for row in baselines:
+        va = row.get("video_attention")
+        if not va:
+            continue
+        if row["video"] not in out:
+            out[row["video"]] = va
+            continue
+        ref = out[row["video"]]
+        for key in ("vis_share_kv", "entropy_kv"):
+            for a_row, b_row in zip(ref[key], va[key]):
+                for a, b in zip(a_row, b_row):
+                    diff = max(diff, float("inf") if (a is None) != (b is None) else abs(a - b) if a is not None
+                               else 0.0)
+    return out, diff
+
+
+def calibration_columns(attn: dict, videos: list, layer: int, kv_head: int) -> dict:
+    """cal_* columns of one KV head from the videos' baseline video_attention"""
+    shares, ents, out = [], [], {}
+    for v in videos:
+        va = attn.get(v)
+        share = va["vis_share_kv"][layer][kv_head] if va else None
+        ent = va["entropy_kv"][layer][kv_head] if va else None
+        out[f"cal_vis_share_{v}"], out[f"cal_entropy_{v}"] = share, ent
+        if va:
+            shares.append(share)
+            if ent is not None:
+                ents.append(ent)
+    head = {"cal_vis_share_mean": sum(shares) / len(shares) if shares else None,
+            "cal_vis_share_min": min(shares) if shares else None,
+            "cal_entropy_mean": sum(ents) / len(ents) if ents else None,
+            "cal_entropy_n_defined": len(ents), "cal_n_videos": len(shares)}
+    return {**head, **out}
+
+
 def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num_layers: int, num_kv_heads: int):
-    """(table rows, long rows, missing pairs, videos, baseline summary)"""
+    """(table rows, long rows, missing pairs, videos, baseline summary, video attention meta)"""
     videos = []
     for meta in metas:
         for v in meta.get("videos", []):
@@ -88,8 +142,15 @@ def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num
             videos.append(video)
     n_heads = num_layers * num_kv_heads
     missing = [(v, h) for v in videos for h in range(n_heads) if (v, h) not in variants]
-    long_rows = [{k: variants[key].get(k) for k in LONG_FIELDS} for key in sorted(variants,
-                                                                                    key=lambda k: (k[1], k[0]))]
+    attn, attn_diff = video_attention(baselines)
+    long_rows = []
+    for key in sorted(variants, key=lambda k: (k[1], k[0])):
+        row = {k: variants[key].get(k) for k in LONG_FIELDS}
+        va = attn.get(key[0])
+        layer, kv_head = divmod(key[1], num_kv_heads)
+        row["cal_vis_share"] = va["vis_share_kv"][layer][kv_head] if va else None
+        row["cal_entropy"] = va["entropy_kv"][layer][kv_head] if va else None
+        long_rows.append(row)
     table = []
     for flat in range(n_heads):
         layer, kv_head = divmod(flat, num_kv_heads)
@@ -101,6 +162,7 @@ def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num
             out[f"{m}_mean"] = sum(vals) / len(vals) if vals else None
             out[f"{m}_median"] = statistics.median(vals) if vals else None
         out.update(vis_share.get((layer, kv_head), {}))
+        out.update(calibration_columns(attn, videos, layer, kv_head))
         table.append(out)
     base = {}
     for row in baselines:
@@ -111,7 +173,12 @@ def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num
     baseline = {v: {"answer": next(iter(e["answers"])) if len(e["answers"]) == 1 else sorted(e["answers"]),
                     "consistent": len(e["answers"]) == 1, "ground_truth": e["ground_truth"],
                     "task_type": e["task_type"], "shards": e["shards"]} for v, e in base.items()}
-    return table, long_rows, missing, videos, baseline
+    attn_meta = {"definition": ATTN_DEFINITION, "videos_with": [v for v in videos if v in attn],
+                 "videos_missing": [v for v in videos if v not in attn], "max_shard_difference": attn_diff,
+                 "frames": {v: attn[v]["frames"] for v in videos if v in attn},
+                 "question_tokens": {v: attn[v].get("question_tokens") for v in videos if v in attn},
+                 "n_undefined_kv": {v: attn[v]["n_undefined_kv"] for v in videos if v in attn}}
+    return table, long_rows, missing, videos, baseline, attn_meta
 
 
 def write_csv(path: str, rows: list, fields=None):
@@ -138,8 +205,8 @@ def main(argv=None):
     num_layers = args.num_layers or next((m["num_layers"] for m in metas if "num_layers" in m), 28)
     num_kv_heads = args.num_kv_heads or next((m["num_kv_heads"] for m in metas if "num_kv_heads" in m), 4)
     vis_share = read_vis_share(args.vis_share)
-    table, long_rows, missing, videos, baseline = aggregate(variants, baselines, metas, vis_share, num_layers,
-                                                            num_kv_heads)
+    table, long_rows, missing, videos, baseline, attn_meta = aggregate(variants, baselines, metas, vis_share,
+                                                                       num_layers, num_kv_heads)
     write_csv(os.path.join(out_dir, "sensitivity_long.csv"), long_rows, LONG_FIELDS)
     write_csv(os.path.join(out_dir, "sensitivity_table.csv"), table)
     meta = {
@@ -153,6 +220,7 @@ def main(argv=None):
                           "(mean of the 7 query heads of each KV head of attn.npz query_mean)",
         "baseline": baseline,
         "baseline_consistent": all(b["consistent"] for b in baseline.values()),
+        "calibration_video_attention": attn_meta,
         "video_sources": sorted({m.get("video_source", "") for m in metas}),
         "git_commits": sorted({m.get("git", {}).get("commit", "") for m in metas}),
     }
@@ -163,6 +231,9 @@ def main(argv=None):
     if not meta["baseline_consistent"]:
         print("WARNING: shards disagree on a baseline answer: " + ", ".join(
             v for v, b in baseline.items() if not b["consistent"]))
+    if attn_meta["videos_missing"]:
+        print("WARNING: no baseline video attention (cal_* columns empty) for: " +
+              ", ".join(attn_meta["videos_missing"]))
     if missing:
         print(f"MISSING {len(missing)} pairs: " + ", ".join(f"{v}/{h}" for v, h in missing[:20]) +
               (" ..." if len(missing) > 20 else ""))

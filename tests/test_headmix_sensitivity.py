@@ -99,6 +99,77 @@ class TestSensitivityHelpers(unittest.TestCase):
                 sens.select_videos(dataset, d, vl, 8)
 
 
+class TestVideoAttention(unittest.TestCase):
+    """frame_attention_mass against a full softmax over all stored keys; the share / entropy summary"""
+
+    def _reference(self, cache, layer_idx, query, scaling, sys_len, T, frames):
+        """Non-causal softmax of every query token over the layer's stored keys (dequantized), mean over the query
+        tokens, float16 per key, summed per frame -> [Hq, frames + 1]"""
+        Hq, n_rep = query.shape[1], query.shape[1] // cache.num_kv_heads
+        out = torch.zeros(Hq, frames + 1, dtype=torch.float64)
+        groups = cache.head_groups(layer_idx) if hasattr(cache, "head_groups") else [
+            (None, torch.arange(cache.num_kv_heads), cache.layers[layer_idx])]
+        for _, heads, layer in groups:
+            k_q, _ = layer.dequant_range(0, layer.num_quant(), query.dtype)
+            keys = torch.cat([layer.fp_k[0], k_q[0]], dim=1).float()  # [h, N, D]
+            pos = torch.cat([layer.fp_positions().view(1, -1).expand(len(heads), -1), layer.pos[0].long()], dim=1)
+            for j, h in enumerate(heads.tolist()):
+                bins = sens._frame_bins(pos[j], sys_len, T, frames)
+                for r in range(n_rep):
+                    qh = h * n_rep + r
+                    w = torch.softmax(query[0, qh].float() @ keys[j].T * scaling, dim=-1).mean(0).half().double()
+                    out[qh].scatter_add_(0, bins, w)
+        return out
+
+    def test_matches_reference(self):
+        from test_headmix import SYS, T, _mixed, _run, _stream, _uniform
+        frames = 32
+        for name, cache in (("kivi", _uniform(4)), ("oscar", _uniform(2)),
+                            ("mixed", _mixed([[4, 2, 2, 4], [2, 2, 2, 4]]))):
+            with self.subTest(name):
+                _run(cache, frames_per_block=(12, 4, 4, 4, 4, 4))
+                k, v = _stream(5, seed=9, heads=4)
+                for l in range(2):
+                    cache.update(k, v, l)  # the question tokens
+                g = torch.Generator().manual_seed(3)
+                query = (torch.randn(1, 8, 5, 64, generator=g) * 0.3).half()
+                for l in range(2):
+                    layer = cache.layers[l]
+                    got = sens.frame_attention_mass(layer, query, 0.125, SYS, T, frames, k_tile=7)
+                    ref = self._reference(cache, l, query, 0.125, SYS, T, frames)
+                    self.assertEqual(got.shape, (8, frames + 1))
+                    torch.testing.assert_close(got, ref, atol=2e-3, rtol=0)
+                    # All the weight: video frames + system / question tokens (float16 rounding aside)
+                    torch.testing.assert_close(got.sum(-1), torch.ones(8, dtype=torch.float64), atol=5e-3, rtol=0)
+                    self.assertGreater(float(got[:, :frames].sum()), 0)
+
+    def test_summary(self):
+        frames = 4
+        mass = torch.zeros(1, 4, frames + 1, dtype=torch.float64)  # 1 layer, 4 query heads, 2 KV heads
+        mass[0, 0] = torch.tensor([0.1, 0.1, 0.1, 0.1, 0.6])  # uniform over the frames: entropy 1
+        mass[0, 1] = torch.tensor([0.3, 0.0, 0.0, 0.0, 0.7])  # one frame: entropy 0
+        mass[0, 2] = torch.tensor([0.2, 0.2, 0.0, 0.0, 0.6])  # two frames: entropy 0.5
+        mass[0, 3] = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0])  # no video weight: undefined
+        out = sens.video_attention_summary(mass, 2)
+        self.assertEqual(out["frames"], 4)
+        self.assertEqual(out["vis_share_q"], [[0.4, 0.3, 0.4, 0.0]])
+        self.assertEqual(out["entropy_q"], [[1.0, 0.0, 0.5, None]])
+        self.assertEqual(out["vis_share_kv"], [[0.35, 0.2]])
+        self.assertEqual(out["entropy_kv"], [[0.5, None]])  # KV head 1: a query head undefined
+        self.assertEqual((out["n_undefined_q"], out["n_undefined_kv"]), (1, 1))
+
+    def test_hook_installed_only_during_forward(self):
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        before = {n: ALL_ATTENTION_FUNCTIONS[n] for n in ("flash_attention_2", "sdpa")}
+        va = sens.VideoAttention(tiny_qwen25vl(), 3, 8, 4)
+        va.install()
+        self.assertTrue(all(ALL_ATTENTION_FUNCTIONS[n] is not f for n, f in before.items()))
+        va.remove()
+        self.assertTrue(all(ALL_ATTENTION_FUNCTIONS[n] is f for n, f in before.items()))
+        with self.assertRaisesRegex(RuntimeError, "no video attention"):
+            va.summary(2)
+
+
 class TestSensitivityRun(unittest.TestCase):
     """One video through run_video with the tiny model: 2 layers x 2 KV heads = 4 heads"""
 
@@ -132,6 +203,15 @@ class TestSensitivityRun(unittest.TestCase):
         self.assertEqual((base["video"], base["ground_truth"], base["n_vision_tokens"]), ("vid.mp4", "B", 48 * 24))
         self.assertGreater(base["num_compressions"], 1)
         self.assertGreater(base["evict_dump_raw_bytes"], 0)
+        # Video attention of the baseline: per KV head [layers][kv heads] and query head [layers][Hq]
+        va = base["video_attention"]
+        self.assertEqual((va["frames"], va["question_tokens"]), (48, 5))  # <|vision_end|> + 4 question tokens
+        self.assertEqual((len(va["vis_share_kv"]), len(va["vis_share_kv"][0]), len(va["vis_share_q"][0])), (2, 2, 4))
+        for row_s, row_e in zip(va["vis_share_kv"], va["entropy_kv"]):
+            for share, ent in zip(row_s, row_e):
+                self.assertTrue(0 < share < 1)
+                self.assertTrue(ent is None or 0 <= ent <= 1)
+        self.assertNotIn("video_attention", rows[1])
         for r in rows[1:]:
             self.assertEqual(r["layer"] * 2 + r["kv_head"], r["flat_head"])
             for m in sens.METRICS:
@@ -168,6 +248,7 @@ class TestSensitivityRun(unittest.TestCase):
         self.assertEqual(os.path.getmtime(dump), mtime)
         # The baseline is deterministic: same answer logits, same variant metrics
         self.assertEqual(rows2[0]["option_logprobs"], base["option_logprobs"])
+        self.assertEqual(rows2[0]["video_attention"], base["video_attention"])
         first = next(r for r in rows[1:] if r["flat_head"] == 2)
         self.assertAlmostEqual(rows2[1]["kl_full"], first["kl_full"], places=9)
 

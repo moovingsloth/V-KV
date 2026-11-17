@@ -12,6 +12,19 @@ Writes six --head_bits files and assign_summary.csv:
                                order. One generator, three draws: the three sets are independent (not nested)
 Each file: head_bits [layers][kv heads], avg_kv_bits, n_heads_4bit, n_heads_2bit, ratio, rule, heads_4bit (flat
 indices = layer * num_kv_heads + kv_head), metric / tiebreak or seed, source table path and sha256.
+
+    python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <...>/sensitivity_table.csv --out_dir <...>
+
+Entropy rule (from the calibration-video columns cal_* of headmix_aggregate.py, measured in the stage-1 baseline):
+candidates = KV heads whose video attention share is >= --vis_share_min (0.20) on every calibration video
+(--vis_share_rule all, the default; "mean": the mean over the videos instead) and whose normalized temporal entropy is
+defined on every video; ranked by the mean entropy over the videos, descending (ties: flat index ascending). The
+first round(ratio x heads) candidates (28 of 112 at 0.25) are the selected heads: 4-bit, the rest 2-bit
+(--selected_bits 2: the selected heads 2-bit, i.e. more tokens, the rest 4-bit). The random control is
+headmix_rand<pct>.json of the default rule (same count, seed 0). Writes headmix_entropy<pct>.json (_sel2bit with
+--selected_bits 2) and entropy<pct>_report.json (candidates, exclusions). With fewer candidates than needed nothing
+is padded: only the report is written (status "shortfall") and the exit code is 3 (EXIT_SHORTFALL); a table without
+the calibration columns for all --num_videos videos exits 1.
 """
 
 import argparse
@@ -25,6 +38,7 @@ import sys
 import numpy as np
 
 RATIOS = (0.25, 0.5, 0.75)
+EXIT_SHORTFALL = 3  # --rule entropy: fewer candidates than heads needed (report written, no assignment)
 
 
 def sha256(path: str) -> str:
@@ -100,6 +114,82 @@ def assignments(rows: list, num_layers: int, num_kv_heads: int, metric: str, tie
     return out
 
 
+def _optional(row: dict, column: str):
+    if column not in row:
+        sys.exit(f"sensitivity table has no column {column} (aggregate a stage-1 run with video attention)")
+    v = row[column]
+    return None if v in ("", "None", "nan") else float(v)
+
+
+def entropy_candidates(rows: list, vis_share_min: float, vis_share_rule: str, num_videos: int) -> tuple:
+    """
+    (candidates [{flat_head, layer, kv_head, cal_entropy_mean, cal_vis_share_min, cal_vis_share_mean}] ranked by
+    mean entropy descending then flat index, exclusion counts)
+    """
+    share_col = {"all": "cal_vis_share_min", "mean": "cal_vis_share_mean"}[vis_share_rule]
+    candidates, excluded = [], {"vis_share": 0, "entropy_undefined": 0}
+    for r in rows:
+        n = _optional(r, "cal_n_videos")
+        if n is None or int(n) != num_videos:
+            sys.exit(f"head {r['flat_head']}: calibration video attention on {0 if n is None else int(n)} of "
+                     f"{num_videos} videos (stage-1 baseline rows without video_attention?)")
+        share, n_def = _optional(r, share_col), int(_optional(r, "cal_entropy_n_defined"))
+        if share < vis_share_min:
+            excluded["vis_share"] += 1
+        elif n_def != num_videos:
+            excluded["entropy_undefined"] += 1
+        else:
+            candidates.append({"flat_head": r["flat_head"], "layer": r["layer"], "kv_head": r["kv_head"],
+                               "cal_entropy_mean": _optional(r, "cal_entropy_mean"),
+                               "cal_vis_share_min": _optional(r, "cal_vis_share_min"),
+                               "cal_vis_share_mean": _optional(r, "cal_vis_share_mean")})
+    candidates.sort(key=lambda c: (-c["cal_entropy_mean"], c["flat_head"]))
+    return candidates, excluded
+
+
+def entropy_main(args, rows: list, num_layers: int, num_kv_heads: int) -> int:
+    n = num_layers * num_kv_heads
+    k = round(n * args.ratio)
+    pct = round(args.ratio * 100)
+    name = f"entropy{pct}" + ("" if args.selected_bits == 4 else "_sel2bit")
+    candidates, excluded = entropy_candidates(rows, args.vis_share_min, args.vis_share_rule, args.num_videos)
+    source = {"source_table": os.path.abspath(args.table), "source_table_sha256": sha256(args.table)}
+    report = {"rule": "entropy", "ratio": args.ratio, "needed": k, "num_heads": n, "n_candidates": len(candidates),
+              "vis_share_min": args.vis_share_min, "vis_share_rule": args.vis_share_rule,
+              "num_videos": args.num_videos, "selected_bits": args.selected_bits, "excluded": excluded,
+              "candidates": candidates, **source}
+    os.makedirs(args.out_dir, exist_ok=True)
+    report_path = os.path.join(args.out_dir, f"entropy{pct}_report.json")
+    if len(candidates) < k:
+        report.update(status="shortfall", message=(
+            f"only {len(candidates)} KV heads have video share >= {args.vis_share_min} "
+            f"({'on every' if args.vis_share_rule == 'all' else 'mean over the'} {args.num_videos} calibration "
+            f"videos) and a defined entropy on all of them; {k} needed for ratio {args.ratio}. Not padded: no "
+            f"assignment written ({excluded['vis_share']} heads below the share, {excluded['entropy_undefined']} "
+            f"with undefined entropy)"))
+        with open(report_path, "w") as f:
+            json.dump(report, f, indent=1)
+        print(f"{name}: SHORTFALL {report['message']} -> {report_path}")
+        return EXIT_SHORTFALL
+    selected = sorted(c["flat_head"] for c in candidates[:k])
+    heads_4bit = selected if args.selected_bits == 4 else sorted(set(range(n)) - set(selected))
+    a = {"name": name, "rule": "entropy", "ratio": args.ratio, "heads_selected": selected,
+         "selected_bits": args.selected_bits, "heads_4bit": heads_4bit,
+         "head_bits": bits_matrix(heads_4bit, num_layers, num_kv_heads), "n_heads_4bit": len(heads_4bit),
+         "n_heads_2bit": n - len(heads_4bit), "vis_share_min": args.vis_share_min,
+         "vis_share_rule": args.vis_share_rule, "random_control": f"headmix_rand{pct}.json", **source}
+    a["avg_kv_bits"] = (4 * a["n_heads_4bit"] + 2 * a["n_heads_2bit"]) / n
+    path = os.path.join(args.out_dir, f"headmix_{name}.json")
+    with open(path, "w") as f:
+        json.dump(a, f, indent=1)
+    report.update(status="ok", assignment=path, heads_selected=selected)
+    with open(report_path, "w") as f:
+        json.dump(report, f, indent=1)
+    print(f"{name}: {len(candidates)} candidates, {k} selected ({args.selected_bits}-bit), avg "
+          f"{a['avg_kv_bits']:.2f} bits -> {path}")
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--table", required=True, help="sensitivity_table.csv of scripts/headmix_aggregate.py")
@@ -107,8 +197,21 @@ def main(argv=None):
     p.add_argument("--metric", default="kl_full_mean")
     p.add_argument("--tiebreak", default="attn_out_mse_mean")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--rule", default="sensitivity", choices=["sensitivity", "entropy"],
+                   help="sensitivity: the six top / rand files (default); entropy: one file at --ratio")
+    p.add_argument("--ratio", type=float, default=0.25, help="--rule entropy: fraction of the heads selected")
+    p.add_argument("--vis_share_min", type=float, default=0.20)
+    p.add_argument("--vis_share_rule", default="all", choices=["all", "mean"],
+                   help="--rule entropy: share >= vis_share_min on every calibration video (all) or on their mean")
+    p.add_argument("--num_videos", type=int, default=8, help="--rule entropy: calibration videos required")
+    p.add_argument("--selected_bits", type=int, default=4, choices=[4, 2],
+                   help="--rule entropy: bit width of the selected heads (the others get the other one)")
     args = p.parse_args(argv)
     rows, num_layers, num_kv_heads = read_table(args.table)
+    if args.rule == "entropy":
+        if not 0 < args.ratio < 1:
+            p.error("--ratio must be in (0, 1)")
+        return entropy_main(args, rows, num_layers, num_kv_heads)
     if any(math.isnan(_value(r, args.metric)) for r in rows):
         sys.exit(f"{args.table}: NaN in {args.metric}")
     os.makedirs(args.out_dir, exist_ok=True)

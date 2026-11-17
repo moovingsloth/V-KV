@@ -29,7 +29,30 @@ from quant_kv import load_head_bits  # noqa: E402
 from test_headmix import TEST_TMP  # noqa: E402
 
 
-def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16, skip=()):
+def _fake_attention(vi, num_layers=28, num_kv_heads=4):
+    """
+    Synthetic baseline video_attention of video vi: heads 0..29 share 0.30 on every video except head 29 (0.19 on
+    video 1); heads 30..59 share 0.25 on video 0 only (mean >= 0.20 with two videos at 0.15); the rest 0.05.
+    Entropy = 0.5 + flat / 1000; undefined for head 3 on video 1
+    """
+    share, ent = [], []
+    for l in range(num_layers):
+        share.append([]), ent.append([])
+        for h in range(num_kv_heads):
+            flat = l * num_kv_heads + h
+            if flat < 30:
+                sv = 0.19 if (flat == 29 and vi == 1) else 0.30
+            elif flat < 60:
+                sv = 0.25 if vi == 0 else 0.15
+            else:
+                sv = 0.05
+            share[-1].append(sv)
+            ent[-1].append(None if (flat == 3 and vi == 1) else 0.5 + flat / 1000)
+    return {"frames": 96, "question_tokens": 40, "vis_share_kv": share, "entropy_kv": ent,
+            "n_undefined_kv": sum(e is None for row in ent for e in row)}
+
+
+def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16, skip=(), attention=True):
     """Stage-1 shard outputs with synthetic metrics: kl_full = flat / 100 + video index / 1000"""
     n = num_layers * num_kv_heads
     shards = os.path.join(sens_dir, "shards")
@@ -39,7 +62,10 @@ def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16,
         tag = f"shard_{s:02d}_of_{num_shards:02d}"
         with open(os.path.join(shards, tag + ".jsonl"), "w") as f:
             for vi, v in enumerate(videos):
-                f.write(json.dumps({"kind": "baseline", "video": v, "answer": "A", "ground_truth": "A"}) + "\n")
+                base = {"kind": "baseline", "video": v, "answer": "A", "ground_truth": "A"}
+                if attention:
+                    base["video_attention"] = _fake_attention(vi, num_layers, num_kv_heads)
+                f.write(json.dumps(base) + "\n")
                 for h in heads:
                     if (v, h) in skip:
                         continue
@@ -80,6 +106,92 @@ class TestAggregateAndAssign(unittest.TestCase):
             self.assertEqual(meta["vis_share_path"], os.path.abspath(headmix_aggregate.DEFAULT_VIS_SHARE))
             self.assertEqual(len(meta["vis_share_sha256"]), 64)
             self.assertTrue(meta["baseline_consistent"])
+
+    def test_aggregate_calibration_attention(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1", "v2"])
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d]), 0)
+            with open(os.path.join(d, "sensitivity_table.csv")) as f:
+                reader = csv.DictReader(f)
+                fields, rows = reader.fieldnames, list(reader)
+            # Next to the 11/16 columns
+            i = fields.index("vis_share_slot03_videomme")
+            self.assertEqual(fields[i + 1:i + 6], ["cal_vis_share_mean", "cal_vis_share_min", "cal_entropy_mean",
+                                                   "cal_entropy_n_defined", "cal_n_videos"])
+            for v in ("v0", "v1", "v2"):
+                self.assertIn(f"cal_vis_share_{v}", fields)
+                self.assertIn(f"cal_entropy_{v}", fields)
+            r29, r3, r40 = rows[29], rows[3], rows[40]
+            self.assertAlmostEqual(float(r29["cal_vis_share_min"]), 0.19)
+            self.assertAlmostEqual(float(r29["cal_vis_share_mean"]), (0.30 + 0.19 + 0.30) / 3)
+            self.assertAlmostEqual(float(r40["cal_vis_share_mean"]), (0.25 + 0.15 + 0.15) / 3)
+            self.assertEqual((r3["cal_entropy_n_defined"], r3["cal_n_videos"], r3["cal_entropy_v1"]), ("2", "3", ""))
+            self.assertAlmostEqual(float(r3["cal_entropy_mean"]), 0.503)  # over the videos where it is defined
+            with open(os.path.join(d, "sensitivity_long.csv")) as f:
+                long_rows = list(csv.DictReader(f))
+            row = next(x for x in long_rows if (x["video"], x["flat_head"]) == ("v1", "29"))
+            self.assertAlmostEqual(float(row["cal_vis_share"]), 0.19)
+            with open(os.path.join(d, "sensitivity_table.json")) as f:
+                meta = json.load(f)["meta"]["calibration_video_attention"]
+            self.assertEqual((meta["videos_with"], meta["videos_missing"], meta["max_shard_difference"]),
+                             (["v0", "v1", "v2"], [], 0.0))
+            self.assertIn("non-causal", meta["definition"])
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0"], attention=False)
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d]), 0)
+            with open(os.path.join(d, "sensitivity_table.json")) as f:
+                meta = json.load(f)["meta"]["calibration_video_attention"]
+            self.assertEqual(meta["videos_missing"], ["v0"])
+
+    def test_entropy_rule(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1", "v2"])
+            headmix_aggregate.main(["--sens_dir", d])
+            table = os.path.join(d, "sensitivity_table.csv")
+            out = os.path.join(d, "assign")
+            common = ["--table", table, "--out_dir", out, "--rule", "entropy", "--num_videos", "3"]
+            # all rule: heads 0..28 except 3 (entropy undefined) -> 28 candidates, exactly enough for 25 %
+            self.assertEqual(headmix_assign.main(common + ["--ratio", "0.25"]), 0)
+            with open(os.path.join(out, "headmix_entropy25.json")) as f:
+                a = json.load(f)
+            expected = sorted(set(range(29)) - {3})
+            self.assertEqual(a["heads_4bit"], expected)
+            self.assertEqual((a["n_heads_4bit"], a["avg_kv_bits"], a["random_control"]), (28, 2.5,
+                                                                                          "headmix_rand25.json"))
+            self.assertEqual(int((load_head_bits(os.path.join(out, "headmix_entropy25.json"), 28, 4) == 4).sum()), 28)
+            with open(os.path.join(out, "entropy25_report.json")) as f:
+                rep = json.load(f)
+            self.assertEqual((rep["status"], rep["n_candidates"], rep["excluded"]),
+                             ("ok", 28, {"vis_share": 83, "entropy_undefined": 1}))
+            self.assertEqual([c["flat_head"] for c in rep["candidates"]][:3], [28, 27, 26])  # entropy descending
+            # 50 % needs 56: shortfall, no padding, distinct exit code, report only
+            os.remove(os.path.join(out, "headmix_entropy25.json"))
+            self.assertEqual(headmix_assign.main(common + ["--ratio", "0.5"]), headmix_assign.EXIT_SHORTFALL)
+            self.assertFalse(os.path.exists(os.path.join(out, "headmix_entropy50.json")))
+            with open(os.path.join(out, "entropy50_report.json")) as f:
+                rep = json.load(f)
+            self.assertEqual((rep["status"], rep["needed"], rep["n_candidates"]), ("shortfall", 56, 28))
+            self.assertIn("Not padded", rep["message"])
+            # mean rule: head 29 (min 0.19, mean 0.263) and heads 30..59 (mean 0.183) -> only 29 joins
+            self.assertEqual(headmix_assign.main(common + ["--ratio", "0.25", "--vis_share_rule", "mean"]), 0)
+            with open(os.path.join(out, "entropy25_report.json")) as f:
+                rep = json.load(f)
+            self.assertEqual(rep["n_candidates"], 29)
+            with open(os.path.join(out, "headmix_entropy25.json")) as f:
+                self.assertEqual(json.load(f)["heads_4bit"], sorted(set(range(30)) - {3, 0}))
+            # selected heads 2-bit instead
+            self.assertEqual(headmix_assign.main(common + ["--ratio", "0.25", "--selected_bits", "2"]), 0)
+            with open(os.path.join(out, "headmix_entropy25_sel2bit.json")) as f:
+                a = json.load(f)
+            self.assertEqual((a["n_heads_2bit"], a["heads_selected"]), (28, expected))
+            # Calibration attention for fewer videos than required: an error, not a shortfall
+            with self.assertRaises(SystemExit) as cm:
+                headmix_assign.main(["--table", table, "--out_dir", out, "--rule", "entropy"])
+            self.assertIn("3 of 8 videos", str(cm.exception.code))
+            # Default rule unchanged: the six files
+            out2 = os.path.join(d, "assign2")
+            self.assertEqual(headmix_assign.main(["--table", table, "--out_dir", out2]), 0)
+            self.assertEqual(len([f for f in os.listdir(out2) if f.startswith("headmix_")]), 6)
 
     def test_missing_pairs(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
