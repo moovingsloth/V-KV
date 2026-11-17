@@ -1303,6 +1303,15 @@ class MixedKVLayer:
         self.groups = groups
         for _, heads, layer in groups:
             layer.head_ids = heads
+        self._index = {}  # (device, n_rep) -> per group (KV head ids, query head ids) on that device
+
+    def _indices(self, device, n_rep: int):
+        """KV and query head indices of each group on `device`, uploaded once (not per decode step)"""
+        key = (device, n_rep)
+        if key not in self._index:
+            self._index[key] = [(heads.to(device), (heads.view(-1, 1) * n_rep + torch.arange(n_rep)).flatten().to(
+                device)) for _, heads, _ in self.groups]
+        return self._index[key]
 
     @property
     def seen(self) -> int:
@@ -1315,16 +1324,14 @@ class MixedKVLayer:
         return sum(layer.nbytes() for _, _, layer in self.groups)
 
     def append(self, key_states, value_states):
-        for _, heads, layer in self.groups:
-            idx = heads.to(key_states.device)
+        for (_, _, layer), (idx, _) in zip(self.groups, self._indices(key_states.device, 1)):
             layer.append(key_states.index_select(1, idx), value_states.index_select(1, idx))
 
     def attend(self, query, scaling: float):
         """query [1, Hq, Sq, D] -> [1, Sq, Hq, D]; query head i belongs to KV head i // (Hq / num_kv_heads)"""
         n_rep = query.shape[1] // self.num_kv_heads
         out = query.new_empty(query.shape[0], query.shape[2], query.shape[1], query.shape[3])
-        for _, heads, layer in self.groups:
-            q_idx = (heads.view(-1, 1) * n_rep + torch.arange(n_rep)).flatten().to(query.device)
+        for (_, _, layer), (_, q_idx) in zip(self.groups, self._indices(query.device, n_rep)):
             out[:, :, q_idx] = layer.attend(query.index_select(1, q_idx), scaling)
         return out
 

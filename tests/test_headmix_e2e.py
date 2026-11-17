@@ -107,6 +107,21 @@ class TestHeadMixEndToEnd(unittest.TestCase):
         self.assertEqual(config["oscar_rotation_dir"], self.rot)
         self.assertIsNone(config["head_bits_path"])
 
+    def test_prefill_cache_released(self):
+        """No reference cycle: a finished mixed prefill's cache is freed without the garbage collector"""
+        import gc
+        import weakref
+        inputs, sys_len, T, frames = tiny_inputs(frames=24, grid_h=8, grid_w=12)
+        ev = self._evaluator("mixed", head_bits=[[4, 2], [2, 4]])
+        gc.disable()
+        try:
+            cache, _ = ev._block_wise_prefill_quant(inputs, inputs["input_ids"], sys_len, T, frames)
+            refs = [weakref.ref(cache)] + [weakref.ref(c) for c in cache.group_caches.values()]
+            del cache
+            self.assertTrue(all(r() is None for r in refs))
+        finally:
+            gc.enable()
+
     def test_block_process_and_results(self):
         """head_bits from a file: path + sha256 in the config, accuracy.json and through merge_shards"""
         import hashlib
