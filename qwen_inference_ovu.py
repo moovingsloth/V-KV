@@ -213,6 +213,10 @@ def save_results(final_results, dataset_name, output_path):
         # Head-wise mixed precision: which heads were 4 / 2 bit (the matrix itself is in results.json)
         for key in ("avg_kv_bits", "n_heads_4bit", "n_heads_2bit", "head_bits_path", "head_bits_sha256"):
             simple_results[key] = config.get(key)
+    if "excluded_videos" in config:
+        # --exclude_calibration_videos: the questions left out of these numbers
+        for key in ("exclude_calibration_videos", "excluded_videos", "excluded_questions"):
+            simple_results[key] = config[key]
     repo = git_repo_state()
     simple_results["git_commit"] = repo["commit"]
     simple_results["git_dirty"] = repo["dirty"]
@@ -245,6 +249,55 @@ def filter_by_video_list(data, names):
     kept = [item for item in data if str(item["video_name"]) in wanted]
     found = {str(item["video_name"]) for item in kept}
     return kept, [name for name in names if name not in found]
+
+
+def calibration_items(data, num_videos):
+    """
+    The OSCAR calibration videos (scripts/oscar_calibrate.py pick_videos): one video per task in turn (tasks sorted
+    by name), each video's first question in dataset order, until num_videos videos
+    """
+    by_task = {}
+    for item in data:
+        by_task.setdefault(item["task_type"], {}).setdefault(item["video"], item)
+    queues = [list(by_task[t].values()) for t in sorted(by_task)]
+    picked = []
+    while len(picked) < num_videos and any(queues):
+        for q in queues:
+            if q and len(picked) < num_videos:
+                picked.append(q.pop(0))
+    return picked
+
+
+def video_key(video_path):
+    """<task dir>/<file name> of a video path: the same video under any data root (calibration.json lists the
+    paths of the machine that calibrated)"""
+    return "/".join(os.path.normpath(video_path).split(os.sep)[-2:])
+
+
+def calibration_exclusion(data, num_videos, rotation_dir=None):
+    """
+    --exclude_calibration_videos: (sorted video keys of the first num_videos calibration videos of `data`, number of
+    questions on them). If rotation_dir has a calibration.json listing videos, its first num_videos must be the
+    same videos (else ValueError: the dataset is not the one the rotations were calibrated on)
+    """
+    keys = sorted({video_key(item["video"]) for item in calibration_items(data, num_videos)})
+    if len(keys) < num_videos:
+        raise ValueError(f"exclude_calibration_videos {num_videos}: the dataset has only {len(keys)} videos")
+    calib = os.path.join(rotation_dir, "calibration.json") if rotation_dir else None
+    if calib and os.path.exists(calib):
+        with open(calib) as f:
+            listed = [v["video"] for v in json.load(f).get("videos", [])][:num_videos]
+        if listed and sorted(video_key(v) for v in listed) != keys:
+            raise ValueError(f"exclude_calibration_videos {num_videos}: pick_videos gives {keys}, but {calib} lists "
+                             f"{sorted(video_key(v) for v in listed)}")
+    wanted = set(keys)
+    return keys, sum(video_key(item["video"]) in wanted for item in data)
+
+
+def exclude_videos(data, keys):
+    """Samples of `data` whose video_key is not in keys, in order"""
+    keys = set(keys)
+    return [item for item in data if video_key(item["video"]) not in keys]
 
 
 def resume_key(video_path, question, question_id=None, choices=None):
@@ -450,6 +503,9 @@ class OfflineVideoEval:
         self.int_kv = int_kv
         # kv_bits mixed: [layers, kv heads] bits (set_head_bits), its file and sha256
         self.head_bits = self.head_bits_path = self.head_bits_sha256 = None
+        # --exclude_calibration_videos: {"exclude_calibration_videos", "excluded_videos", "excluded_questions"} of
+        # the whole dataset (set by main; the same in every shard), recorded in the config and accuracy.json
+        self.excluded = None
         # Set dump_evict to record every vision token's eviction score in the next INT prefill (last_evict_dump)
         self.dump_evict = False
         self.last_evict_dump = None
@@ -1400,6 +1456,8 @@ class OfflineVideoEval:
                if self.int_kv else {}),
             # Only when on, so that the configs without it stay as before
             **({"equal_bytes": True} if self.equal_bytes else {}),
+            # Only with --exclude_calibration_videos, so that the configs without it stay as before
+            **(self.excluded or {}),
             # Head-wise mixed precision only (kv_bits mixed)
             **({"head_bits": self.head_bits.tolist(), "head_bits_path": self.head_bits_path,
                 "head_bits_sha256": self.head_bits_sha256, **head_bits_summary(self.head_bits)}
@@ -1685,6 +1743,11 @@ def build_parser():
     parser.add_argument("--video_list", type=str, default=None,
                         help="File with one video_name (Video-MME: YouTube id) per line; only those videos' samples "
                              "are evaluated (applied before sharding)")
+    parser.add_argument("--exclude_calibration_videos", type=int, default=0, metavar="N",
+                        help="Leave out the questions of the first N OSCAR calibration videos (oscar_calibrate.py "
+                             "pick_videos over the whole dataset; MLVU 8 videos: 2,174 -> 2,156 questions), checked "
+                             "against calibration.json of --oscar_rotation_dir if it has one. Applied after "
+                             "sharding, so every other video stays in its shard and order. 0: off")
     parser.add_argument("--num_shards", type=int, default=1,
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
@@ -1703,6 +1766,8 @@ def main():
     if args.max_samples < 0:
         parser.error("--max_samples must be >= 0")
     resolve_kv_args(parser, args)
+    if args.exclude_calibration_videos < 0:
+        parser.error("--exclude_calibration_videos must be >= 0")
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1749,6 +1814,14 @@ def main():
 
     # Load dataset
     dataset = evaluator.load_dataset(args.dataset, args.data_path)
+    excluded = None
+    if args.exclude_calibration_videos:
+        # Picked from the whole dataset, so every shard (and --video_list) leaves out the same videos
+        excluded, n_questions = calibration_exclusion(dataset.data, args.exclude_calibration_videos,
+                                                      args.oscar_rotation_dir)
+        evaluator.excluded = {"exclude_calibration_videos": args.exclude_calibration_videos,
+                              "excluded_videos": excluded, "excluded_questions": n_questions}
+        print(f"Excluding {n_questions} questions of the {len(excluded)} calibration videos: {', '.join(excluded)}")
     if args.video_list:
         total = len(dataset)
         dataset.data, missing = filter_by_video_list(dataset.data, read_video_list(args.video_list))
@@ -1763,6 +1836,10 @@ def main():
         dataset.data = shard_by_video(dataset.data, args.num_shards, args.shard_index)
         shard_tag = f"shard_{args.shard_index:02d}_of_{args.num_shards:02d}"
         print(f"Shard {args.shard_index}/{args.num_shards}: {len(dataset)} of {total} samples")
+    if excluded:
+        total = len(dataset)
+        dataset.data = exclude_videos(dataset.data, excluded)
+        print(f"Calibration videos excluded: {len(dataset)} of {total} samples left")
     if args.max_samples > 0:
         total = len(dataset)
         dataset.data = dataset.data[:args.max_samples]

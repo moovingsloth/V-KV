@@ -30,7 +30,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 
 from dataset_utils import format_question  # noqa: E402
-from qwen_inference_ovu import OfflineVideoEval  # noqa: E402
+from qwen_inference_ovu import OfflineVideoEval, calibration_items  # noqa: E402
 from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION, load_oscar_rotations  # noqa: E402
 
 COMPUTE_SCRIPT = os.path.join(ROOT, "third_party", "OSCAR", "rotation", "compute_kv_rotation.py")
@@ -100,16 +100,7 @@ class QKVCapture:
 
 def pick_videos(dataset, num_videos):
     """One video per MLVU task in turn (tasks sorted by name), first questions first"""
-    by_task = {}
-    for item in dataset.data:
-        by_task.setdefault(item["task_type"], {}).setdefault(item["video"], item)
-    queues = [list(by_task[t].values()) for t in sorted(by_task)]
-    picked = []
-    while len(picked) < num_videos and any(queues):
-        for q in queues:
-            if q and len(picked) < num_videos:
-                picked.append(q.pop(0))
-    return picked
+    return calibration_items(dataset.data, num_videos)
 
 
 def main():
