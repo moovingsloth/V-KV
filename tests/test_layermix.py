@@ -1,8 +1,9 @@
 """
-Layer-wise mixed precision (--kv_bits mixed --layer_bits / --high_bit_layers --mixed_2bit_quantizer kivi,
-docs/layermix.md): parsing and validation of layer-bit specs, the configs/layermix/*.json files, the per-layer
-mapping inside HeadMixKVCache (each layer's storage really has its own bit width, all KIVI), equality with the uniform
-KIVI runs for all-4 / all-2, the recorded config / accuracy.json fields, --durations and the CLI.
+Layer-wise mixed precision (--kv_bits mixed --layer_bits / --high_bit_layers, docs/layermix.md): parsing and
+validation of layer-bit specs, the configs/layermix/*.json files, the per-layer mapping inside HeadMixKVCache (each
+layer's storage has its own bit width: 4-bit layers KIVI g64, 2-bit layers OSCAR, the default used by the layermix
+runs), equality with the uniform runs for all-4 (KIVI) / all-2 (OSCAR), the recorded config / accuracy.json fields,
+--durations, the CLI, the submit script, and the optional --mixed_2bit_quantizer kivi (not used by layermix runs).
 
     python -m pytest tests/test_layermix.py -v
 
@@ -23,10 +24,11 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import (MIXED_KIVI_QUANTIZER, HeadMixKVCache, QuantizedKVCache, layer_bits_from_high_layers,  # noqa: E402
+from quant_kv import (HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER, HeadMixKVCache, QuantizedKVCache,  # noqa: E402
+                      layer_bits_from_high_layers,
                       layer_bits_spec_to_tensor, layer_bits_to_head_bits, load_layer_bits, parse_layer_list,
                       validate_layer_bits)
-from test_headmix import TEST_TMP, _assert_same_layer  # noqa: E402
+from test_headmix import TEST_TMP, _assert_same_layer, write_rotation_dir  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
 CONFIG_DIR = os.path.join(ROOT, "configs", "layermix")
@@ -104,10 +106,20 @@ class TestLayerMixEndToEnd(unittest.TestCase):
         from qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
+        cls.tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
+        cls.rot = write_rotation_dir(os.path.join(cls.tmp.name, "rot"), 2, 64)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
 
     def _evaluator(self, kv_bits, **kw):
         kw = {"block_size": 8, "compress_frame_num": 6, "compression_method": "infinipot-v", "adaptive_pooling": True,
               "kivi_group_size": 64, "kivi_residual": 24, **kw}
+        if kw.get("kv_quantizer") == "oscar" or (kv_bits == "mixed" and kw.get("mixed_2bit_quantizer") != "kivi"):
+            kw.setdefault("oscar_rotation_dir", self.rot)
+        if kw.get("kv_quantizer") not in ("kivi", None) or kv_bits == 16:
+            kw.pop("kivi_group_size")
         return self.Eval("tiny/Qwen2.5-VL-tiny", model=self.model, processor=object(), kv_bits=kv_bits, **kw)
 
     def _prefill_and_logits(self, ev, inputs, sys_len, T, frames):
@@ -118,13 +130,15 @@ class TestLayerMixEndToEnd(unittest.TestCase):
             logits = self.model(ids, past_key_values=cache, position_ids=pos).logits
         return cache, logits
 
-    def test_uniform_layer_bits_match_uniform_kivi(self):
-        """all-4 / all-2 layer_bits with KIVI 2-bit == --kv_bits 4 / 2 --kv_quantizer kivi (same tensors, logits)"""
+    def test_uniform_layer_bits_match_uniform_runs(self):
+        """all-4 layer_bits == --kv_bits 4 --kv_quantizer kivi g64 (baseline 117397); all-2 (default OSCAR) ==
+        --kv_bits 2 --kv_quantizer oscar (baseline 117433); and the optional all-2 KIVI == --kv_bits 2 kivi: same
+        cache tensors and logits"""
         inputs, sys_len, T, frames = tiny_inputs(frames=48, grid_h=8, grid_w=12)
-        for bits in (4, 2):
-            with self.subTest(bits=bits):
-                ev_mix = self._evaluator("mixed", layer_bits=[bits, bits], mixed_2bit_quantizer="kivi")
-                ev_ref = self._evaluator(bits, kv_quantizer="kivi")
+        for bits, quantizer, two in ((4, "kivi", "oscar"), (2, "oscar", "oscar"), (2, "kivi", "kivi")):
+            with self.subTest(bits=bits, quantizer=quantizer):
+                ev_mix = self._evaluator("mixed", layer_bits=[bits, bits], mixed_2bit_quantizer=two)
+                ev_ref = self._evaluator(bits, kv_quantizer=quantizer)
                 cache_mix, logits_mix = self._prefill_and_logits(ev_mix, inputs, sys_len, T, frames)
                 cache_ref, logits_ref = self._prefill_and_logits(ev_ref, inputs, sys_len, T, frames)
                 self.assertTrue(torch.equal(logits_mix, logits_ref))
@@ -134,18 +148,22 @@ class TestLayerMixEndToEnd(unittest.TestCase):
                     _assert_same_layer(self, a, b)
 
     def test_mapping_applied_per_layer(self):
-        """[4, 2]: layer 0 stores 4-bit KIVI, layer 1 2-bit KIVI and keeps more tokens in the same bytes; each layer
-        equals the same layer of the uniform run of its width; swapping the list swaps the layers"""
+        """Layermix runs (default 2-bit format): [4, 2] stores layer 0 as 4-bit KIVI g64 and layer 1 as 2-bit OSCAR,
+        which keeps more tokens in the same bytes; swapping the list swaps the layers"""
         inputs, sys_len, T, frames = tiny_inputs(frames=48, grid_h=8, grid_w=12)
         caches = {}
+        fmt = {4: "kivi", 2: "oscar"}
         for lb in ([4, 2], [2, 4]):
-            ev = self._evaluator("mixed", layer_bits=lb, mixed_2bit_quantizer="kivi")
+            ev = self._evaluator("mixed", layer_bits=lb)
             cache, logits = self._prefill_and_logits(ev, inputs, sys_len, T, frames)
             self.assertIsInstance(cache, HeadMixKVCache)
             self.assertTrue(bool(torch.isfinite(logits).all()))
             self.assertEqual(ev.head_bits.tolist(), [[lb[0]] * 2, [lb[1]] * 2])
             for li, b in enumerate(lb):
-                self.assertEqual((cache.layers[li].cache.bits, cache.layers[li].cache.quantizer), (b, "kivi"))
+                layer_cache = cache.layers[li].cache
+                self.assertEqual((layer_cache.bits, layer_cache.quantizer), (b, fmt[b]))
+                if b == 4:
+                    self.assertEqual(layer_cache.group_size, 64)
             for e in ev.last_block_log:
                 self.assertLessEqual(e["bytes_after_insert"], e["budget_pre"])
                 if e["compressed"]:
@@ -168,13 +186,13 @@ class TestLayerMixEndToEnd(unittest.TestCase):
             path = os.path.join(d, "lb.json")
             with open(path, "w") as f:
                 json.dump({"layer_bits": [2, 4], "high_bit_layers": [1], "note": "x"}, f)
-            ev = self._evaluator("mixed", layer_bits=path, mixed_2bit_quantizer="kivi")
+            ev = self._evaluator("mixed", layer_bits=path)
             ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
                 eos_token_id=0, decode=lambda ids, **kw: "A"))
             ev.MAX_GEN_TOKENS = 2
             ev.block_process(inputs)
             st = ev.last_stats
-            self.assertEqual((st["kv_bits"], st["kv_quantizer"]), ("mixed", MIXED_KIVI_QUANTIZER))
+            self.assertEqual((st["kv_bits"], st["kv_quantizer"]), ("mixed", HEADMIX_QUANTIZER))
             self.assertTrue(st["kv_budget_ok"])
             self.assertEqual((st["n_heads_4bit"], st["n_heads_2bit"], st["avg_kv_bits"]), (2, 2, 3.0))
             # latency / throughput per question; peak GPU memory is added per question on CUDA only
@@ -182,14 +200,14 @@ class TestLayerMixEndToEnd(unittest.TestCase):
             for key in ("prefill_time", "decode_time", "decode_tok_per_s", "kv_bytes"):
                 self.assertIn(key, st)
             config = ev.experiment_config("videomme")
-            self.assertEqual(config["kv_quantizer"], MIXED_KIVI_QUANTIZER)
-            self.assertEqual(config["mixed_2bit_quantizer"], "kivi")
+            self.assertEqual(config["kv_quantizer"], HEADMIX_QUANTIZER)
+            self.assertEqual(config["mixed_2bit_quantizer"], "oscar")
+            self.assertEqual((config["kivi_group_size"], config["oscar_rotation_dir"]), (64, self.rot))
             self.assertEqual(config["layer_bits"], [2, 4])
             self.assertEqual(config["high_bit_layers"], [1])
             with open(path, "rb") as f:
                 sha = hashlib.sha256(f.read()).hexdigest()
             self.assertEqual((config["layer_bits_path"], config["layer_bits_sha256"]), (os.path.abspath(path), sha))
-            self.assertNotIn("oscar_rotation_dir", {k: v for k, v in config.items() if v})
             ev.duration_filter = ["long"]
             config = ev.experiment_config("videomme")
             row = {"task_type": "t", "is_correct": True, "duration": "long", **st}
@@ -201,7 +219,7 @@ class TestLayerMixEndToEnd(unittest.TestCase):
             self.assertNotIn("short", acc)
             self.assertNotIn("medium", acc)
             self.assertEqual(acc["high_bit_layers"], [1])
-            self.assertEqual(acc["mixed_2bit_quantizer"], "kivi")
+            self.assertEqual(acc["mixed_2bit_quantizer"], "oscar")
             with open(os.path.join(d, "results.json")) as f:
                 res = json.load(f)
             self.assertEqual(res["efficiency"]["long"]["num_samples"], 1)
@@ -215,7 +233,8 @@ class TestLayerMixEndToEnd(unittest.TestCase):
 
     def test_validation(self):
         with self.assertRaisesRegex(ValueError, "oscar_rotation_dir"):
-            self._evaluator("mixed", layer_bits=[4, 2])  # 2-bit default is OSCAR
+            self._evaluator("mixed", layer_bits=[4, 2], oscar_rotation_dir=None)  # 2-bit default is OSCAR
+        self._evaluator("mixed", layer_bits=[4, 4], oscar_rotation_dir=None)  # all 4-bit: no rotations needed
         with self.assertRaisesRegex(ValueError, "exclusive"):
             self._evaluator("mixed", layer_bits=[4, 2], head_bits=[[4, 4], [2, 2]], mixed_2bit_quantizer="kivi")
         with self.assertRaisesRegex(ValueError, "layer_bits needs kv_bits mixed"):
@@ -269,6 +288,18 @@ class TestLayerMixScripts(unittest.TestCase):
         self.assertEqual([r["questions"] for r in rows if r["split"] == "long"], [9, 9, 6, 6])
         self.assertEqual(sum(r["questions"] for r in rows if r["split"] == "short"), 18)
         self.assertEqual(rows[0]["first_question_id"], "0-0")
+
+    def test_submit_script_uses_oscar_for_2bit(self):
+        """scripts/submit_layermix_eval.sh: mixed and all2 conditions store 2-bit layers in OSCAR, never KIVI 2-bit"""
+        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+            text = f.read()
+        self.assertNotIn("--mixed_2bit_quantizer", text.split("set -euo pipefail", 1)[1])
+        self.assertNotIn("--kv_bits 2 --kv_quantizer kivi", text)
+        self.assertIn('all2) echo "--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir $ROT_DIR"', text)
+        self.assertIn("--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 "
+                      "--oscar_rotation_dir $ROT_DIR", text)
+        # jobs of another commit (held d7dcf11 jobs) are not taken as "already queued"
+        self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${split}-${i}of${n}"', text)
 
     def test_summary_rows(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
