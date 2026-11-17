@@ -546,12 +546,15 @@ class TestQtVdimEndToEnd(unittest.TestCase):
             with open(os.path.join(d, "meta.json")) as f:
                 self.assertEqual(json.load(f)["arrays"]["qt_vdim.npz:v"]["shape"], [2, n, 8])
             self.assertEqual(sorted(os.listdir(d)), sorted(dump.qt_vdim_file_names(2) + ["meta.json"]))
-            z = np.load(os.path.join(d, "qt_vdim.npz"))
+            # close every npz: an open handle leaves .nfs files that block cleanup on NFS (seraph /data)
+            with np.load(os.path.join(d, "qt_vdim.npz")) as zf:
+                z = {key: zf[key] for key in zf.files}
             self.assertEqual(z["v"].shape, (2, n, 8))
             self.assertEqual(z["v"].dtype, np.float16)
             self.assertEqual(z["attn_out"].shape, (2, n - q_start, 8))
             for li in range(2):
-                p = np.load(os.path.join(d, f"qt_prob_L{li:02d}.npz"))["prob"]
+                with np.load(os.path.join(d, f"qt_prob_L{li:02d}.npz")) as pf:
+                    p = pf["prob"]
                 self.assertEqual(p.shape, (n - q_start, 28, n))
                 self.assertEqual(p.dtype, np.float16)
                 # (3) rebuilt from the saved (1) and (2)
@@ -566,7 +569,8 @@ class TestQtVdimEndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             meta, *_ = self._run(d, prob_heads=[14])
             self.assertFalse(meta["prob_heads_all"])
-            self.assertEqual(np.load(os.path.join(d, "qt_prob_L00.npz"))["prob"].shape[1], 1)
+            with np.load(os.path.join(d, "qt_prob_L00.npz")) as pf:
+                self.assertEqual(pf["prob"].shape[1], 1)
 
     def test_mismatch_writes_nothing(self):
         import tempfile
