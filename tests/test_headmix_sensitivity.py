@@ -99,6 +99,53 @@ class TestSensitivityHelpers(unittest.TestCase):
                 sens.select_videos(dataset, d, vl, 8)
 
 
+class TestJsonlResume(unittest.TestCase):
+    """A task killed during an append leaves an incomplete last line: resume drops it, corruption elsewhere fails"""
+
+    ROW = {"kind": "variant", "video": "v.mp4", "flat_head": 5, "kl_full": 0.1}
+
+    def _write(self, d, text):
+        path = os.path.join(d, "shards", "s.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_truncated_last_line(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            full = json.dumps(self.ROW) + "\n"
+            text = json.dumps({"kind": "baseline", "video": "v.mp4"}) + "\n" + full + \
+                json.dumps({**self.ROW, "flat_head": 6})[:25]
+            path = self._write(d, text)
+            self.assertEqual(sens.finished_pairs(path), {("v.mp4", 5)})
+            with open(path) as f:
+                self.assertEqual(f.read(), text)  # reading alone does not rewrite
+            rows = sens.read_jsonl(path, repair=True)
+            self.assertEqual([r["kind"] for r in rows], ["baseline", "variant"])
+            with open(path) as f:
+                text = f.read()
+            self.assertTrue(text.endswith(full))  # rewritten without the partial record
+            sens.JsonlWriter(path)({**self.ROW, "flat_head": 6})
+            self.assertEqual(sens.finished_pairs(path), {("v.mp4", 5), ("v.mp4", 6)})
+
+    def test_complete_last_line_without_newline(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            path = self._write(d, json.dumps(self.ROW))
+            self.assertEqual(len(sens.read_jsonl(path, repair=True)), 1)
+            sens.JsonlWriter(path)({**self.ROW, "flat_head": 6})  # not glued onto the previous record
+            self.assertEqual(sens.finished_pairs(path), {("v.mp4", 5), ("v.mp4", 6)})
+
+    def test_corruption_elsewhere_is_an_error(self):
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            path = self._write(d, json.dumps(self.ROW)[:20] + "\n" + json.dumps(self.ROW) + "\n")
+            with self.assertRaisesRegex(ValueError, "line 1"):
+                sens.finished_pairs(path)
+            with self.assertRaisesRegex(ValueError, "line 1"):
+                sens.read_jsonl(path, repair=True)
+            with open(path) as f:
+                self.assertEqual(len(f.readlines()), 2)  # left as it is
+
+
 class TestVideoAttention(unittest.TestCase):
     """frame_attention_mass against a full softmax over all stored keys; the share / entropy summary"""
 

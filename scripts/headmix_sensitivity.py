@@ -61,6 +61,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from dataset_utils import format_question  # noqa: E402
+from headmix_aggregate import read_jsonl  # noqa: E402
 from qwen_inference_ovu import OfflineVideoEval, git_repo_state, read_video_list  # noqa: E402
 from quant_kv import MixedKVLayer, QuantKVLayer  # noqa: E402
 
@@ -474,16 +475,10 @@ class JsonlWriter:
 
 
 def finished_pairs(path: str) -> set:
-    """(video, flat_head) of the variant rows already in a shard's jsonl"""
-    done = set()
-    if os.path.exists(path):
-        with open(path) as f:
-            for line in f:
-                if line.strip():
-                    row = json.loads(line)
-                    if row.get("kind") == "variant":
-                        done.add((row["video"], row["flat_head"]))
-    return done
+    """(video, flat_head) of the variant rows already in a shard's jsonl (an incomplete last record not counted)"""
+    if not os.path.exists(path):
+        return set()
+    return {(row["video"], row["flat_head"]) for row in read_jsonl(path) if row.get("kind") == "variant"}
 
 
 def build_parser():
@@ -546,6 +541,8 @@ def main():
     ev._load_oscar_rotations()  # fail before the first video if the rotations are unusable
     dataset = ev.load_dataset(args.dataset, args.data_path)
     videos, source = select_videos(dataset, args.oscar_rotation_dir, args.video_list, args.num_videos)
+    if os.path.exists(jsonl):
+        read_jsonl(jsonl, repair=True)  # a record cut off by a kill: dropped before appending again
     done = finished_pairs(jsonl)
     emit = JsonlWriter(jsonl)
     meta = {"tag": tag, "heads": heads, "videos": [str(v["video_name"]) for v in videos],

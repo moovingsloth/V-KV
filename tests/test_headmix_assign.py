@@ -193,6 +193,27 @@ class TestAggregateAndAssign(unittest.TestCase):
             self.assertEqual(headmix_assign.main(["--table", table, "--out_dir", out2]), 0)
             self.assertEqual(len([f for f in os.listdir(out2) if f.startswith("headmix_")]), 6)
 
+    def test_truncated_shard(self):
+        """An incomplete last record is dropped with a warning (that pair counts as missing); a corrupt record
+        elsewhere is an error"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1"])
+            path = os.path.join(d, "shards", "shard_03_of_16.jsonl")
+            with open(path) as f:
+                lines = f.readlines()
+            with open(path, "w") as f:
+                f.writelines(lines[:-1])
+                f.write(lines[-1][:30])
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d]), 1)
+            with open(os.path.join(d, "sensitivity_table.json")) as f:
+                meta = json.load(f)["meta"]
+            self.assertEqual(meta["missing_pairs"], [{"video": "v1", "flat_head": 27}])
+            with open(path, "w") as f:
+                f.write(lines[1][:30] + "\n")
+                f.writelines(lines[2:])
+            with self.assertRaisesRegex(ValueError, "line 1"):
+                headmix_aggregate.main(["--sens_dir", d])
+
     def test_missing_pairs(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             _fake_shards(d, ["v0", "v1"], skip={("v1", 7), ("v0", 111)})

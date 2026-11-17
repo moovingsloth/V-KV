@@ -49,6 +49,38 @@ def sha256(path: str) -> str:
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def read_jsonl(path: str, repair: bool = False) -> list:
+    """
+    Rows of a stage-1 shard jsonl. A last line that is not valid JSON is the record a killed task was appending: it
+    is dropped with a warning, and with `repair` the file is rewritten (atomically) without it and with a final
+    newline, so the next append starts a new line. An invalid line anywhere else is corruption: ValueError.
+    """
+    with open(path) as f:
+        lines = f.read().split("\n")
+    ends_with_newline = lines[-1] == ""
+    nonempty = [i for i, line in enumerate(lines) if line.strip()]
+    rows, keep, dropped = [], [], None
+    for i in nonempty:
+        try:
+            rows.append(json.loads(lines[i]))
+            keep.append(lines[i])
+        except json.JSONDecodeError as e:
+            if i != nonempty[-1]:
+                raise ValueError(f"{path} line {i + 1}: corrupt JSON record (not the last line): {e}") from None
+            dropped = lines[i]
+    if dropped is not None:
+        print(f"WARNING: {path}: dropped an incomplete last record ({len(dropped)} characters, line "
+              f"{nonempty[-1] + 1}){', file rewritten without it' if repair else ''}", file=sys.stderr, flush=True)
+    if repair and (dropped is not None or (nonempty and not ends_with_newline)):
+        tmp = f"{path}.tmp{os.getpid()}"
+        with open(tmp, "w") as f:
+            f.write("".join(line + "\n" for line in keep))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    return rows
+
+
 def read_shards(sens_dir: str):
     """(variant rows deduplicated by (video, flat_head), baseline rows, shard metas)"""
     paths = sorted(glob.glob(os.path.join(sens_dir, "shards", "*.jsonl")))
@@ -56,16 +88,14 @@ def read_shards(sens_dir: str):
         sys.exit(f"No shard results under {sens_dir}/shards")
     variants, baselines, metas = {}, [], []
     for path in paths:
-        with open(path) as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                row["_shard"] = os.path.basename(path)
-                if row.get("kind") == "variant":
-                    variants[(row["video"], int(row["flat_head"]))] = row
-                elif row.get("kind") == "baseline":
-                    baselines.append(row)
+        # Read only: an incomplete last record is skipped here (its pair counts as missing) but the shard is left
+        # to the task that wrote it, which repairs it when it resumes
+        for row in read_jsonl(path):
+            row["_shard"] = os.path.basename(path)
+            if row.get("kind") == "variant":
+                variants[(row["video"], int(row["flat_head"]))] = row
+            elif row.get("kind") == "baseline":
+                baselines.append(row)
         meta_path = path[:-len(".jsonl")] + ".json"
         if os.path.exists(meta_path):
             with open(meta_path) as f:
