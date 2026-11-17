@@ -15,18 +15,22 @@ indices = layer * num_kv_heads + kv_head), metric / tiebreak or seed, source tab
 
     python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <...>/sensitivity_table.csv --out_dir <...>
 
-Entropy rule (from the calibration-video columns cal_* of headmix_aggregate.py, measured in the stage-1 baseline):
-candidates = KV heads whose video attention share is >= --vis_share_min (0.20) on every calibration video
-(--vis_share_rule all, the default; "mean": the mean over the videos instead) and whose normalized temporal entropy is
-defined on every video; ranked by the mean entropy over the videos, descending (ties: flat index ascending). The
-first round(ratio x heads) candidates (28 of 112 at 0.25) are the selected heads: 4-bit, the rest 2-bit
-(--selected_bits 2: the selected heads 2-bit, i.e. more tokens, the rest 4-bit). The random control is
-headmix_rand<pct>.json of the default rule (same count, seed 0). Writes headmix_<name>.json and <name>_report.json,
-name = entropy<pct> (entropy<pct>_sel2bit with --selected_bits 2); the report lists candidates and exclusions and,
-with status "ok", the rule settings, source table sha256 and the assignment's sha256. An earlier headmix_<name>.json
-is first renamed to .stale, so a run that does not succeed leaves none: with fewer candidates than needed nothing is
-padded, only the report is written (status "shortfall") and the exit code is 3 (EXIT_SHORTFALL); any failure (e.g. a
-table without the calibration columns for all --num_videos videos: exit 1) writes a report with status "error".
+Entropy rule "entropy_nofilter" (from the calibration-video columns cal_* of headmix_aggregate.py, measured in the
+stage-1 baseline on the --num_videos (8) calibration videos): ALL KV heads, no video share filter, ranked by
+cal_entropy_mean (normalized temporal entropy, mean over the calibration videos where it is defined) descending, ties
+by flat index ascending; heads whose entropy is undefined on every video rank last (by flat index), so they are
+selected only if fewer than round(ratio x heads) heads have an entropy (counted in the report and warned about). The
+first round(ratio x heads) heads (28 of 112 at 0.25) are the selected heads: 4-bit, the rest 2-bit (--selected_bits 2:
+the selected heads 2-bit, i.e. more tokens, the rest 4-bit). The random control is headmix_rand<pct>.json of the
+default rule (same count, seed 0). Writes, name = entropy<pct> (entropy<pct>_sel2bit with --selected_bits 2):
+  headmix_<name>.json   the assignment, the same format as the other --head_bits files
+  <name>_heads.csv      the selected heads in rank order: rank, flat_head, layer, kv_head, cal_entropy_mean,
+                        cal_entropy_n_defined, cal_vis_share_mean
+  <name>_report.json    status "ok", rule, ratio, selected_bits, num_videos, source table sha256, the assignment's
+                        sha256, the selected heads (layer, kv_head, flat, cal_entropy_mean, n_defined) and counts
+An earlier headmix_<name>.json / <name>_heads.csv is first renamed to .stale, so a run that does not succeed leaves
+none; a failure (e.g. a table without the calibration columns, or with them for fewer than --num_videos videos: exit
+1) writes the report with status "error". There is no shortfall any more (old reports may still say "shortfall").
 
     python scripts/headmix_assign.py --check_report <dir>/entropy25_report.json \
         --assignment <dir>/headmix_entropy25.json
@@ -46,7 +50,6 @@ import sys
 import numpy as np
 
 RATIOS = (0.25, 0.5, 0.75)
-EXIT_SHORTFALL = 3  # --rule entropy: fewer candidates than heads needed (report written, no assignment)
 
 
 def sha256(path: str) -> str:
@@ -129,30 +132,29 @@ def _optional(row: dict, column: str):
     return None if v in ("", "None", "nan") else float(v)
 
 
-def entropy_candidates(rows: list, vis_share_min: float, vis_share_rule: str, num_videos: int) -> tuple:
+def entropy_ranking(rows: list, num_videos: int) -> list:
     """
-    (candidates [{flat_head, layer, kv_head, cal_entropy_mean, cal_vis_share_min, cal_vis_share_mean}] ranked by
-    mean entropy descending then flat index, exclusion counts)
+    Every KV head [{flat_head, layer, kv_head, cal_entropy_mean, cal_entropy_n_defined, cal_vis_share_mean}], ranked:
+    heads with an entropy on at least one calibration video by cal_entropy_mean (mean over the videos where it is
+    defined) descending, then flat index ascending; then the heads with no defined entropy, by flat index. No video
+    share filter. Exits if a head lacks the calibration columns or has them for fewer than num_videos videos
     """
-    share_col = {"all": "cal_vis_share_min", "mean": "cal_vis_share_mean"}[vis_share_rule]
-    candidates, excluded = [], {"vis_share": 0, "entropy_undefined": 0}
+    ranked = []
     for r in rows:
         n = _optional(r, "cal_n_videos")
         if n is None or int(n) != num_videos:
             sys.exit(f"head {r['flat_head']}: calibration video attention on {0 if n is None else int(n)} of "
                      f"{num_videos} videos (stage-1 baseline rows without video_attention?)")
-        share, n_def = _optional(r, share_col), int(_optional(r, "cal_entropy_n_defined"))
-        if share < vis_share_min:
-            excluded["vis_share"] += 1
-        elif n_def != num_videos:
-            excluded["entropy_undefined"] += 1
-        else:
-            candidates.append({"flat_head": r["flat_head"], "layer": r["layer"], "kv_head": r["kv_head"],
-                               "cal_entropy_mean": _optional(r, "cal_entropy_mean"),
-                               "cal_vis_share_min": _optional(r, "cal_vis_share_min"),
-                               "cal_vis_share_mean": _optional(r, "cal_vis_share_mean")})
-    candidates.sort(key=lambda c: (-c["cal_entropy_mean"], c["flat_head"]))
-    return candidates, excluded
+        n_def = _optional(r, "cal_entropy_n_defined")
+        ent = _optional(r, "cal_entropy_mean")
+        n_def = 0 if n_def is None else int(n_def)
+        if (ent is None) != (n_def == 0):
+            sys.exit(f"head {r['flat_head']}: cal_entropy_mean {ent} with cal_entropy_n_defined {n_def}")
+        ranked.append({"flat_head": r["flat_head"], "layer": r["layer"], "kv_head": r["kv_head"],
+                       "cal_entropy_mean": ent, "cal_entropy_n_defined": n_def,
+                       "cal_vis_share_mean": _optional(r, "cal_vis_share_mean")})
+    ranked.sort(key=lambda c: (c["cal_entropy_mean"] is None, -(c["cal_entropy_mean"] or 0.0), c["flat_head"]))
+    return ranked
 
 
 def write_json(path: str, obj: dict):
@@ -161,72 +163,89 @@ def write_json(path: str, obj: dict):
     os.replace(path + ".tmp", path)
 
 
+HEADS_CSV_FIELDS = ("rank", "flat_head", "layer", "kv_head", "cal_entropy_mean", "cal_entropy_n_defined",
+                    "cal_vis_share_mean")
+
+
+def write_heads_csv(path: str, selected: list):
+    """<name>_heads.csv: the selected heads in rank order (rank 1 = highest entropy)"""
+    with open(path + ".tmp", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(HEADS_CSV_FIELDS)
+        for rank, c in enumerate(selected, 1):
+            w.writerow([rank] + ["" if c[k] is None else c[k] for k in HEADS_CSV_FIELDS[1:]])
+    os.replace(path + ".tmp", path)
+
+
 # Fields that a successful report and its assignment must share (check_report)
-REPORT_BINDING = ("rule", "ratio", "vis_share_min", "vis_share_rule", "selected_bits", "source_table_sha256")
+REPORT_BINDING = ("rule", "ratio", "selected_bits", "num_videos", "source_table_sha256")
+ENTROPY_RULE = "entropy_nofilter"
 
 
 def entropy_main(args) -> int:
     """
-    --rule entropy. Before anything else an earlier headmix_<name>.json is renamed to .stale, so that only this run's
-    result can be used: on success it writes the assignment and <name>_report.json with status "ok"; on a
-    shortfall (EXIT_SHORTFALL) or any failure (re-raised) only the report, with status "shortfall" / "error"
+    --rule entropy. Before anything else an earlier headmix_<name>.json (and <name>_heads.csv) is renamed to .stale,
+    so that only this run's result can be used: on success it writes the assignment, <name>_heads.csv and
+    <name>_report.json with status "ok"; on any failure (re-raised) only the report, with status "error"
     """
     pct = round(args.ratio * 100)
     name = f"entropy{pct}" + ("" if args.selected_bits == 4 else "_sel2bit")
     os.makedirs(args.out_dir, exist_ok=True)
     path = os.path.join(args.out_dir, f"headmix_{name}.json")
+    heads_path = os.path.join(args.out_dir, f"{name}_heads.csv")
     report_path = os.path.join(args.out_dir, f"{name}_report.json")
-    report = {"rule": "entropy", "name": name, "ratio": args.ratio, "vis_share_min": args.vis_share_min,
-              "vis_share_rule": args.vis_share_rule, "num_videos": args.num_videos,
+    report = {"rule": ENTROPY_RULE, "name": name, "ratio": args.ratio, "num_videos": args.num_videos,
               "selected_bits": args.selected_bits, "source_table": os.path.abspath(args.table)}
-    if os.path.exists(path):
-        os.replace(path, path + ".stale")
-        report["invalidated"] = path + ".stale"
-        print(f"{name}: earlier {path} moved to {path}.stale")
+    for old in (path, heads_path):
+        if os.path.exists(old):
+            os.replace(old, old + ".stale")
+            report.setdefault("invalidated", []).append(old + ".stale")
+            print(f"{name}: earlier {old} moved to {old}.stale")
     try:
         rows, num_layers, num_kv_heads = read_table(args.table)
         report["source_table_sha256"] = sha256(args.table)
         n = num_layers * num_kv_heads
         k = round(n * args.ratio)
-        candidates, excluded = entropy_candidates(rows, args.vis_share_min, args.vis_share_rule, args.num_videos)
+        ranked = entropy_ranking(rows, args.num_videos)
     except (Exception, SystemExit) as e:
         message = str(e.code) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
         write_json(report_path, {**report, "status": "error", "message": message})
         print(f"{name}: ERROR, no assignment -> {report_path}")
         raise
-    report.update(needed=k, num_heads=n, n_candidates=len(candidates), excluded=excluded, candidates=candidates)
-    if len(candidates) < k:
-        report.update(status="shortfall", message=(
-            f"only {len(candidates)} KV heads have video share >= {args.vis_share_min} "
-            f"({'on every' if args.vis_share_rule == 'all' else 'mean over the'} {args.num_videos} calibration "
-            f"videos) and a defined entropy on all of them; {k} needed for ratio {args.ratio}. Not padded: no "
-            f"assignment written ({excluded['vis_share']} heads below the share, {excluded['entropy_undefined']} "
-            f"with undefined entropy)"))
-        write_json(report_path, report)
-        print(f"{name}: SHORTFALL {report['message']} -> {report_path}")
-        return EXIT_SHORTFALL
-    selected = sorted(c["flat_head"] for c in candidates[:k])
+    chosen = ranked[:k]
+    selected = sorted(c["flat_head"] for c in chosen)
     heads_4bit = selected if args.selected_bits == 4 else sorted(set(range(n)) - set(selected))
-    a = {"name": name, "rule": "entropy", "ratio": args.ratio, "heads_selected": selected,
-         "selected_bits": args.selected_bits, "heads_4bit": heads_4bit,
+    n_defined = sum(c["cal_entropy_mean"] is not None for c in ranked)
+    counts = {"num_heads": n, "selected": k, "entropy_defined": n_defined, "entropy_undefined": n - n_defined,
+              "entropy_defined_on_all_videos": sum(c["cal_entropy_n_defined"] == args.num_videos for c in ranked),
+              "selected_without_entropy": sum(c["cal_entropy_mean"] is None for c in chosen)}
+    a = {"name": name, "rule": ENTROPY_RULE, "ratio": args.ratio, "num_videos": args.num_videos,
+         "heads_selected": selected, "selected_bits": args.selected_bits, "heads_4bit": heads_4bit,
          "head_bits": bits_matrix(heads_4bit, num_layers, num_kv_heads), "n_heads_4bit": len(heads_4bit),
-         "n_heads_2bit": n - len(heads_4bit), "vis_share_min": args.vis_share_min,
-         "vis_share_rule": args.vis_share_rule, "random_control": f"headmix_rand{pct}.json",
+         "n_heads_2bit": n - len(heads_4bit), "random_control": f"headmix_rand{pct}.json",
          "source_table": report["source_table"], "source_table_sha256": report["source_table_sha256"]}
     a["avg_kv_bits"] = (4 * a["n_heads_4bit"] + 2 * a["n_heads_2bit"]) / n
     write_json(path, a)
-    report.update(status="ok", assignment=path, assignment_sha256=sha256(path), heads_selected=selected)
+    write_heads_csv(heads_path, chosen)
+    report.update(status="ok", assignment=path, assignment_sha256=sha256(path), heads_csv=heads_path,
+                  heads_selected=selected, counts=counts,
+                  selected=[{"rank": i, "layer": c["layer"], "kv_head": c["kv_head"], "flat_head": c["flat_head"],
+                             "cal_entropy_mean": c["cal_entropy_mean"], "n_defined": c["cal_entropy_n_defined"]}
+                            for i, c in enumerate(chosen, 1)])
     write_json(report_path, report)
-    print(f"{name}: {len(candidates)} candidates, {k} selected ({args.selected_bits}-bit), avg "
-          f"{a['avg_kv_bits']:.2f} bits -> {path}")
+    if counts["selected_without_entropy"]:
+        print(f"{name}: WARNING only {n_defined} heads have a defined entropy; "
+              f"{counts['selected_without_entropy']} selected without one (flat index order)")
+    print(f"{name}: {k} of {n} heads selected by entropy ({args.selected_bits}-bit), avg "
+          f"{a['avg_kv_bits']:.2f} bits -> {path}, {heads_path}")
     return 0
 
 
 def check_report(report_path: str, assignment_path: str) -> str:
     """
     Why the entropy-rule assignment must not be used ("" if it may): its report must say status "ok", name this
-    file with its sha256, and agree with it on REPORT_BINDING (rule, ratio, share threshold / rule, selected bits,
-    source table sha256)
+    file with its sha256, and agree with it on REPORT_BINDING (rule, ratio, selected bits, number of calibration
+    videos, source table sha256)
     """
     if not os.path.exists(report_path):
         return f"no report {report_path}"
@@ -264,9 +283,6 @@ def main(argv=None):
     p.add_argument("--rule", default="sensitivity", choices=["sensitivity", "entropy"],
                    help="sensitivity: the six top / rand files (default); entropy: one file at --ratio")
     p.add_argument("--ratio", type=float, default=0.25, help="--rule entropy: fraction of the heads selected")
-    p.add_argument("--vis_share_min", type=float, default=0.20)
-    p.add_argument("--vis_share_rule", default="all", choices=["all", "mean"],
-                   help="--rule entropy: share >= vis_share_min on every calibration video (all) or on their mean")
     p.add_argument("--num_videos", type=int, default=8, help="--rule entropy: calibration videos required")
     p.add_argument("--selected_bits", type=int, default=4, choices=[4, 2],
                    help="--rule entropy: bit width of the selected heads (the others get the other one)")

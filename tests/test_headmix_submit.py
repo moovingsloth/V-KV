@@ -201,29 +201,27 @@ class TestSubmitScripts(unittest.TestCase):
                                     "--rule", "entropy", "--num_videos", "3", *extra])
 
     def test_entropy_stale_assignment(self):
-        """The reviewer's case: a successful mean-rule assignment, then the default all rule falls short. The
-        entropy25 wave must not run the old selection"""
+        """A successful assignment, then a failed rerun: the entropy25 wave must not run the old selection"""
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             repo, sha, assign = self._repo(d)
-            self.assertEqual(self._entropy_assignment(d, assign, "--vis_share_rule", "mean"), 0)
+            self.assertEqual(self._entropy_assignment(d, assign), 0)
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(len(self._cmds(res.stdout)), 2)
             with open(os.path.join(assign, "headmix_entropy25.json")) as f:
-                mean_assignment = f.read()
-            self.assertEqual(self._entropy_assignment(d, assign, "--vis_share_min", "0.5"), 3)  # zero candidates
+                old = f.read()
+            with self.assertRaises(SystemExit):  # 3 of 8 videos: error report, file moved to .stale
+                self._entropy_assignment(d, assign, "--num_videos", "8")
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(self._cmds(res.stdout), [])
-            self.assertIn("wave skipped: fewer candidate heads", res.stdout)
-            # The old file restored next to a later successful report of another rule: refused
-            self.assertEqual(self._entropy_assignment(d, assign), 0)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("no " + os.path.join(assign, "headmix_entropy25.json"), res.stderr)
+            # The old file restored next to the error report: refused
             with open(os.path.join(assign, "headmix_entropy25.json"), "w") as f:
-                f.write(mean_assignment)
+                f.write(old)
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("invalid assignment", res.stderr)
-            self.assertIn("vis_share_rule", res.stderr)
+            self.assertIn("status error", res.stderr)
             self.assertEqual(self._cmds(res.stdout), [])
 
     def test_chain_with_job_ids(self):

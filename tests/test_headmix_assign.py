@@ -32,11 +32,11 @@ from quant_kv import load_head_bits  # noqa: E402
 from test_headmix import TEST_TMP  # noqa: E402
 
 
-def _fake_attention(vi, num_layers=28, num_kv_heads=4):
+def _fake_attention(vi, num_layers=28, num_kv_heads=4, undefined_all=()):
     """
     Synthetic baseline video_attention of video vi: heads 0..29 share 0.30 on every video except head 29 (0.19 on
     video 1); heads 30..59 share 0.25 on video 0 only (mean >= 0.20 with two videos at 0.15); the rest 0.05.
-    Entropy = 0.5 + flat / 1000; undefined for head 3 on video 1
+    Entropy = 0.5 + flat / 1000; undefined for head 3 on video 1 and for the heads undefined_all on every video
     """
     share, ent = [], []
     for l in range(num_layers):
@@ -50,13 +50,13 @@ def _fake_attention(vi, num_layers=28, num_kv_heads=4):
             else:
                 sv = 0.05
             share[-1].append(sv)
-            ent[-1].append(None if (flat == 3 and vi == 1) else 0.5 + flat / 1000)
+            ent[-1].append(None if (flat == 3 and vi == 1) or flat in undefined_all else 0.5 + flat / 1000)
     return {"frames": 96, "question_tokens": 40, "vis_share_kv": share, "entropy_kv": ent,
             "n_undefined_kv": sum(e is None for row in ent for e in row)}
 
 
 def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16, skip=(), attention=True,
-                 experiment=None, baseline=None):
+                 experiment=None, baseline=None, undefined_all=()):
     """
     Stage-1 shard outputs with synthetic metrics: kl_full = flat / 100 + video index / 1000. experiment(s) -> the
     experiment fingerprint of shard s (default: the same for all); baseline(s, vi) -> fields replacing those of the
@@ -78,7 +78,7 @@ def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16,
                 if baseline:
                     base.update(baseline(s, vi))
                 if attention:
-                    base["video_attention"] = _fake_attention(vi, num_layers, num_kv_heads)
+                    base["video_attention"] = _fake_attention(vi, num_layers, num_kv_heads, undefined_all)
                 f.write(json.dumps({**base, "fingerprint": fp}) + "\n")
                 for h in heads:
                     if (v, h) in skip:
@@ -159,47 +159,63 @@ class TestAggregateAndAssign(unittest.TestCase):
             self.assertEqual(meta["videos_missing"], ["v0"])
 
     def test_entropy_rule(self):
+        """No video share filter: all 112 heads ranked by cal_entropy_mean, top 28 4-bit; heads with no entropy last"""
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
-            _fake_shards(d, ["v0", "v1", "v2"])
+            _fake_shards(d, ["v0", "v1", "v2"], undefined_all={111})
             headmix_aggregate.main(["--sens_dir", d])
             table = os.path.join(d, "sensitivity_table.csv")
             out = os.path.join(d, "assign")
             common = ["--table", table, "--out_dir", out, "--rule", "entropy", "--num_videos", "3"]
-            # all rule: heads 0..28 except 3 (entropy undefined) -> 28 candidates, exactly enough for 25 %
             self.assertEqual(headmix_assign.main(common + ["--ratio", "0.25"]), 0)
-            with open(os.path.join(out, "headmix_entropy25.json")) as f:
+            path = os.path.join(out, "headmix_entropy25.json")
+            with open(path) as f:
                 a = json.load(f)
-            expected = sorted(set(range(29)) - {3})
+            # entropy 0.5 + flat / 1000 descending; head 111 has none on any video -> heads 83..110, low-share
+            # heads included (no filter)
+            expected = list(range(83, 111))
             self.assertEqual(a["heads_4bit"], expected)
-            self.assertEqual((a["n_heads_4bit"], a["avg_kv_bits"], a["random_control"]), (28, 2.5,
-                                                                                          "headmix_rand25.json"))
-            self.assertEqual(int((load_head_bits(os.path.join(out, "headmix_entropy25.json"), 28, 4) == 4).sum()), 28)
+            self.assertEqual((a["rule"], a["n_heads_4bit"], a["n_heads_2bit"], a["avg_kv_bits"], a["random_control"]),
+                             ("entropy_nofilter", 28, 84, 2.5, "headmix_rand25.json"))
+            self.assertNotIn("vis_share_min", a)
+            bits = load_head_bits(path, 28, 4)
+            self.assertEqual(int((bits == 4).sum()), 28)
+            self.assertEqual(int(bits[27, 3]), 2)  # head 111
             with open(os.path.join(out, "entropy25_report.json")) as f:
                 rep = json.load(f)
-            self.assertEqual((rep["status"], rep["n_candidates"], rep["excluded"]),
-                             ("ok", 28, {"vis_share": 83, "entropy_undefined": 1}))
-            self.assertEqual([c["flat_head"] for c in rep["candidates"]][:3], [28, 27, 26])  # entropy descending
-            # 50 % needs 56: shortfall, no padding, distinct exit code, report only
-            os.remove(os.path.join(out, "headmix_entropy25.json"))
-            self.assertEqual(headmix_assign.main(common + ["--ratio", "0.5"]), headmix_assign.EXIT_SHORTFALL)
-            self.assertFalse(os.path.exists(os.path.join(out, "headmix_entropy50.json")))
-            with open(os.path.join(out, "entropy50_report.json")) as f:
-                rep = json.load(f)
-            self.assertEqual((rep["status"], rep["needed"], rep["n_candidates"]), ("shortfall", 56, 28))
-            self.assertIn("Not padded", rep["message"])
-            # mean rule: head 29 (min 0.19, mean 0.263) and heads 30..59 (mean 0.183) -> only 29 joins
-            self.assertEqual(headmix_assign.main(common + ["--ratio", "0.25", "--vis_share_rule", "mean"]), 0)
-            with open(os.path.join(out, "entropy25_report.json")) as f:
-                rep = json.load(f)
-            self.assertEqual(rep["n_candidates"], 29)
-            with open(os.path.join(out, "headmix_entropy25.json")) as f:
-                self.assertEqual(json.load(f)["heads_4bit"], sorted(set(range(30)) - {3, 0}))
+            self.assertEqual((rep["status"], rep["rule"], rep["ratio"], rep["selected_bits"]),
+                             ("ok", "entropy_nofilter", 0.25, 4))
+            self.assertEqual((rep["source_table_sha256"], rep["assignment_sha256"]),
+                             (headmix_assign.sha256(table), headmix_assign.sha256(path)))
+            self.assertEqual(rep["counts"], {"num_heads": 112, "selected": 28, "entropy_defined": 111,
+                                             "entropy_undefined": 1, "entropy_defined_on_all_videos": 110,
+                                             "selected_without_entropy": 0})
+            self.assertEqual([h["flat_head"] for h in rep["selected"]], list(range(110, 82, -1)))
+            self.assertEqual(rep["selected"][0], {"rank": 1, "layer": 27, "kv_head": 2, "flat_head": 110,
+                                                  "cal_entropy_mean": rep["selected"][0]["cal_entropy_mean"],
+                                                  "n_defined": 3})
+            self.assertAlmostEqual(rep["selected"][0]["cal_entropy_mean"], 0.61)
+            with open(os.path.join(out, "entropy25_heads.csv")) as f:
+                heads = list(csv.DictReader(f))
+            self.assertEqual(list(heads[0]), list(headmix_assign.HEADS_CSV_FIELDS))
+            self.assertEqual([int(h["flat_head"]) for h in heads], list(range(110, 82, -1)))
+            self.assertEqual((heads[0]["rank"], heads[0]["layer"], heads[0]["kv_head"],
+                              heads[0]["cal_entropy_n_defined"]), ("1", "27", "2", "3"))
+            self.assertAlmostEqual(float(heads[0]["cal_vis_share_mean"]), 0.05)
+            self.assertEqual(headmix_assign.check_report(os.path.join(out, "entropy25_report.json"), path), "")
+            # Head 3 (entropy on 2 of 3 videos) ranks by its mean over those, like any other head
+            ranked = headmix_assign.entropy_ranking(headmix_assign.read_table(table)[0], 3)
+            self.assertEqual([c["flat_head"] for c in ranked][-5:], [3, 2, 1, 0, 111])
+            self.assertEqual(ranked[-5]["cal_entropy_n_defined"], 2)
             # selected heads 2-bit instead
             self.assertEqual(headmix_assign.main(common + ["--ratio", "0.25", "--selected_bits", "2"]), 0)
             with open(os.path.join(out, "headmix_entropy25_sel2bit.json")) as f:
                 a = json.load(f)
             self.assertEqual((a["n_heads_2bit"], a["heads_selected"]), (28, expected))
-            # Calibration attention for fewer videos than required: an error, not a shortfall
+            self.assertTrue(os.path.exists(os.path.join(out, "entropy25_sel2bit_heads.csv")))
+            # Removed options are rejected, not silently ignored
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                headmix_assign.main(common + ["--vis_share_min", "0.2"])
+            # Calibration attention for fewer videos than required: an error
             with self.assertRaises(SystemExit) as cm:
                 headmix_assign.main(["--table", table, "--out_dir", out, "--rule", "entropy"])
             self.assertIn("3 of 8 videos", str(cm.exception.code))
@@ -207,6 +223,27 @@ class TestAggregateAndAssign(unittest.TestCase):
             out2 = os.path.join(d, "assign2")
             self.assertEqual(headmix_assign.main(["--table", table, "--out_dir", out2]), 0)
             self.assertEqual(len([f for f in os.listdir(out2) if f.startswith("headmix_")]), 6)
+
+    def test_entropy_rule_few_defined(self):
+        """Fewer heads with an entropy than needed: no shortfall exit, the undefined heads fill up by flat index"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1", "v2"], undefined_all=set(range(100)))
+            headmix_aggregate.main(["--sens_dir", d])
+            out = os.path.join(d, "assign")
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                self.assertEqual(headmix_assign.main(["--table", os.path.join(d, "sensitivity_table.csv"), "--out_dir",
+                                                      out, "--rule", "entropy", "--num_videos", "3"]), 0)
+            self.assertIn("WARNING only 12 heads have a defined entropy", out_buf.getvalue())
+            with open(os.path.join(out, "entropy25_report.json")) as f:
+                rep = json.load(f)
+            self.assertEqual((rep["counts"]["entropy_defined"], rep["counts"]["selected_without_entropy"]), (12, 16))
+            self.assertEqual(rep["heads_selected"], list(range(16)) + list(range(100, 112)))
+            self.assertEqual([h["flat_head"] for h in rep["selected"]][11:14], [100, 0, 1])
+            self.assertIsNone(rep["selected"][12]["cal_entropy_mean"])
+            with open(os.path.join(out, "entropy25_heads.csv")) as f:
+                heads = list(csv.DictReader(f))
+            self.assertEqual((heads[12]["cal_entropy_mean"], heads[12]["cal_entropy_n_defined"]), ("", "0"))
 
     def _assert_rejected(self, d, argv, *messages):
         err = io.StringIO()
@@ -304,70 +341,64 @@ class TestAggregateAndAssign(unittest.TestCase):
                 headmix_aggregate.main(["--sens_dir", d])
 
     def test_entropy_invalidates_stale_assignment(self):
-        """A shortfall or a failure leaves no earlier headmix_entropy25.json behind; a successful run's report binds
-        the assignment (status ok, rule, settings, source table and assignment sha256)"""
+        """A failure leaves no earlier headmix_entropy25.json / entropy25_heads.csv behind; a successful run's report
+        binds the assignment (status ok, rule, settings, source table and assignment sha256)"""
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             _fake_shards(d, ["v0", "v1", "v2"])
             headmix_aggregate.main(["--sens_dir", d])
             table = os.path.join(d, "sensitivity_table.csv")
             out = os.path.join(d, "assign")
             path, report = os.path.join(out, "headmix_entropy25.json"), os.path.join(out, "entropy25_report.json")
+            heads = os.path.join(out, "entropy25_heads.csv")
             common = ["--table", table, "--out_dir", out, "--rule", "entropy", "--num_videos", "3"]
-            # The reviewer's case: a mean-rule assignment, then the default all rule with no candidate
-            self.assertEqual(headmix_assign.main(common + ["--vis_share_rule", "mean"]), 0)
+            self.assertEqual(headmix_assign.main(common), 0)
             self.assertEqual(headmix_assign.check_report(report, path), "")
-            with open(report) as f:
-                rep = json.load(f)
-            self.assertEqual((rep["status"], rep["rule"], rep["vis_share_rule"], rep["source_table_sha256"],
-                              rep["assignment_sha256"]),
-                             ("ok", "entropy", "mean", headmix_assign.sha256(table), headmix_assign.sha256(path)))
             with open(path) as f:
-                mean_assignment = f.read()
-            self.assertEqual(headmix_assign.main(common + ["--vis_share_min", "0.5"]), headmix_assign.EXIT_SHORTFALL)
-            self.assertFalse(os.path.exists(path))
-            self.assertTrue(os.path.exists(path + ".stale"))
-            with open(report) as f:
-                rep = json.load(f)
-            self.assertEqual((rep["status"], rep["invalidated"]), ("shortfall", path + ".stale"))
-            self.assertIn("no assignment", headmix_assign.check_report(report, path))
-            # The stale file put back next to the shortfall report: not accepted
-            with open(path, "w") as f:
-                f.write(mean_assignment)
-            self.assertIn("status shortfall", headmix_assign.check_report(report, path))
-            # A later successful run with another rule: the old file does not match its report
-            os.remove(path)
-            self.assertEqual(headmix_assign.main(common), 0)
-            self.assertEqual(headmix_assign.check_report(report, path), "")
-            with open(path, "w") as f:
-                f.write(mean_assignment)
-            reason = headmix_assign.check_report(report, path)
-            self.assertIn("assignment_sha256", reason)
-            self.assertIn("vis_share_rule", reason)
-            # Any failure invalidates too, with an error report
-            self.assertEqual(headmix_assign.main(common), 0)
+                first = json.loads(f.read())
+            # Any failure invalidates, with an error report
             with self.assertRaises(SystemExit):
                 headmix_assign.main(["--table", table, "--out_dir", out, "--rule", "entropy"])  # 3 of 8 videos
             self.assertFalse(os.path.exists(path))
+            self.assertFalse(os.path.exists(heads))
+            self.assertTrue(os.path.exists(path + ".stale"))
+            self.assertTrue(os.path.exists(heads + ".stale"))
             with open(report) as f:
                 rep = json.load(f)
-            self.assertEqual(rep["status"], "error")
+            self.assertEqual((rep["status"], rep["invalidated"]), ("error", [path + ".stale", heads + ".stale"]))
             self.assertIn("3 of 8 videos", rep["message"])
+            # The stale file put back next to the error report: not accepted
+            os.replace(path + ".stale", path)
+            self.assertIn("status error", headmix_assign.check_report(report, path))
+            os.remove(path)
             self.assertEqual(headmix_assign.main(common), 0)
             with self.assertRaises(FileNotFoundError):
                 headmix_assign.main(common[:1] + [os.path.join(d, "nope.csv")] + common[2:])
             self.assertFalse(os.path.exists(path))
             with open(report) as f:
                 self.assertIn("FileNotFoundError", json.load(f)["message"])
+            # A successful report does not accept an edited or differently-ruled file
+            self.assertEqual(headmix_assign.main(common), 0)
+            with open(path, "w") as f:
+                json.dump({**first, "rule": "entropy", "heads_4bit": first["heads_4bit"][::-1]}, f)
+            reason = headmix_assign.check_report(report, path)
+            self.assertIn("assignment_sha256", reason)
+            self.assertIn("rule: 'entropy' in the assignment, 'entropy_nofilter' in the report", reason)
+            # An old-format (filtered rule) report is not accepted for a new assignment either
+            self.assertEqual(headmix_assign.main(common), 0)
+            with open(report) as f:
+                rep = json.load(f)
+            with open(report, "w") as f:
+                json.dump({**rep, "rule": "entropy"}, f)
+            self.assertIn("rule:", headmix_assign.check_report(report, path))
             # --selected_bits 2 has its own file and report
             self.assertEqual(headmix_assign.main(common + ["--selected_bits", "2"]), 0)
             self.assertEqual(headmix_assign.check_report(os.path.join(out, "entropy25_sel2bit_report.json"),
                                                          os.path.join(out, "headmix_entropy25_sel2bit.json")), "")
-            self.assertIn("status error", headmix_assign.check_report(report, path))
             # Command-line form used by scripts/submit_headmix_eval.sh
             res = subprocess.run([sys.executable, os.path.join(SCRIPTS, "headmix_assign.py"), "--check_report",
                                   report, "--assignment", path], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)
-            self.assertIn("status error", res.stdout)
+            self.assertIn("rule:", res.stdout)
 
     def test_missing_pairs(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
