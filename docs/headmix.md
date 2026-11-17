@@ -340,7 +340,17 @@ aggregator does not modify the shard (the resuming task repairs it), so it is sa
   `rng.choice(112, n, replace=False)` for 25, 50, 75 % in that order. One generator, three draws: the sets are
   reproducible and independent of each other (not nested).
 - Each file: `head_bits` [28][4], `avg_kv_bits` (2.5 / 3.0 / 3.5), `n_heads_4bit`, `n_heads_2bit`, `ratio`,
-  `rule`, `heads_4bit` (flat indices), metric / tiebreak or seed and draw, `source_table` and its sha256.
+  `rule`, `heads_4bit` (flat indices). `topK` files also have metric, tiebreak, `source_table` and its sha256.
+  `randK` files have seed and draw, and since round 5 no table field, because the draw does not use the table.
+  `assign_summary.csv` leaves the source columns of the rand rows empty.
+
+`scripts/headmix_assign.py --rule random --out_dir <ASSIGN_DIR> [--seed 0]` writes only the three `randK` files,
+for 28 x 4 heads (`--num_layers`, `--num_kv_heads`). It needs no stage-1 table, so the random controls can run
+before stage 1 has finished. Both rules write the rand files with one function, so the files are byte-identical
+for the same seed (tested). Neither rule ever rewrites an existing rand file, because queued eval jobs may read it.
+A file with the same heads (`heads_4bit` and `head_bits`) is kept as it is, even if its other fields differ (for
+example the source fields of an older file). A file with different heads makes the script exit before it writes
+anything: the sensitivity rule also leaves the top files unwritten, so the chained assign job fails loudly.
 
 `ASSIGN_DIR` default: `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/assign/`.
 
@@ -385,12 +395,14 @@ python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <OUT_DIR>/s
   (`rule` `entropy`) does not match a new one.
 - `scripts/headmix_assign.sbatch` runs the rule after the six files. With `ENTROPY_ONLY=1` it skips the
   aggregation and the six files and runs only the entropy rule on `$SENS_DIR/sensitivity_table.csv` (CPU only; see
-  "Seraph procedure", case b).
+  "Seraph procedure (round 4, SHARD_MODE=multi)", case b).
 
 ## Stage 3: evaluation in waves
 
 `scripts/submit_headmix_eval.sh` submits `scripts/eval_ovu_slurm.sbatch` once per run with the baselines'
-environment and arguments:
+environment and arguments. The default since round 5 is `SHARD_MODE=single`: each run is 4 single-GPU array tasks
+(see "Seraph procedure (single-GPU backfill)" below). This section describes the earlier `SHARD_MODE=multi`: one
+4-GPU job per run, with the waves chained. Both modes use the same 4 shards, settings and EXP_TAG.
 
 ```
 env PYTHON_BIN=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python \
@@ -477,6 +489,10 @@ wave). It ends with a table: wave, config, dataset, GPUs, shards, EXP_TAG, job.
 
 ## Commands (seraph login node; paths under /data/dlehddnjs245 only)
 
+These are the round 4 commands, which use chained waves. Since round 5 the default is `SHARD_MODE=single`; its
+commands are in "Seraph procedure (single-GPU backfill)". To get the chained behaviour described here, add
+`SHARD_MODE=multi` to the `submit_headmix_eval.sh` lines.
+
 ```
 cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix
 SHA=$(git rev-parse --short HEAD)                 # the commit that runs every stage
@@ -512,10 +528,94 @@ $PY scripts/headmix_check_bytes.py results/ovu/Qwen2-VL-7B-Instruct/headmix_top5
 
 (`results/` and `logs/` are git-ignored, so outputs do not dirty the tree.)
 
-## Seraph procedure
+## Seraph procedure (single-GPU backfill)
+
+This is the procedure from round 5 on. On seraph the GPU queue is full (0 free GPUs). Each user may have at most 32
+submitted jobs, array tasks included, and at most 16 GPUs. A job without a GPU may use only 1 CPU. A 4-GPU job
+(`SHARD_MODE=multi`) waits until 4 GPUs are free at the same time. Under `SHARD_MODE=single` (the default) each run
+is `sbatch --array=0-3 --ntasks=1 --gpus-per-task=1` with `TOTAL_SHARDS=4`. Each of the 4 shards starts as soon as
+one GPU is free. The shards are the same as the baselines', and so are the scale (Video-MME 2,700; MLVU 2,156 with
+`--exclude_calibration_videos 8`) and the EXP_TAG.
+
+How a run behaves:
+- **Sharding.** `eval_ovu_slurm.sbatch` honors a `TOTAL_SHARDS` set by the submitter: array task `i` runs shard
+  `i x workers`. Without `TOTAL_SHARDS` it splits as before, into array tasks x workers.
+- **Merge.** The last shard to finish merges the run (`scripts/merge_shards.py`, guarded by `.merge.lock`). To merge
+  by hand, for example after a resubmitted shard or a failed merge:
+  `$PYTHON_BIN scripts/merge_shards.py results/ovu/Qwen2-VL-7B-Instruct/<EXP_TAG>`.
+- **Failed shards.** Find the shard that has no `shards/shard_0<i>_of_04/results.json` and resubmit only that shard,
+  for example `SHARDS_SUBSET=1,3 CONFIGS=top50 BENCHES=mlvu ASSIGN_JOB=... bash scripts/submit_headmix_eval.sh`. This
+  passes `--array=1,3` and keeps `TOTAL_SHARDS=4`. Do it after the run's other tasks have ended: while any job named
+  `ipv-6k-<EXP_TAG>` is queued, the run is skipped.
+- **Dependencies.**
+  - The `rand*` runs have none. Their files do not depend on stage 1: if they are missing, the submit script writes
+    them first with `scripts/headmix_assign.py --rule random --out_dir $ASSIGN_DIR --seed 0` (< 1 s of CPU on the
+    login node; DRY_RUN / TEST_ONLY only print the command). The assign job later finds identical files and leaves
+    them untouched. If the files differ, the assign job fails.
+  - The `top*` and `entropy25` runs wait with `--dependency=afterok:<assign job>`, so their files need not exist at
+    submit time; the jobs read them when they start. `WAVE=all` therefore includes entropy25. The new entropy rule
+    has no shortfall.
+- **Priority.** Each run gets `--nice = wave index x NICE_STEP` (default 1000). The waves are top50 = 0 (rand50 +
+  top50), top25 = 1, top75 = 2, entropy25 = 3, so a later wave never gets higher scheduler priority than top50.
+  Waves are not chained. `CHAIN=1` also makes each wave wait (`afterany`) for every job of the previous wave.
+- **Queue cap.** The script counts your jobs, array tasks included (`squeue -u $USER -h -r`). It submits a run only
+  if all of the run's tasks fit under `MAX_JOBS` (default 32), and it never splits a run. At the first run that does
+  not fit, it stops and lists the runs it did not submit, in priority order. It skips a run whose `results.json`
+  exists or that has a job named `ipv-6k-<EXP_TAG>` pending or running. So you can repeat the same command, by hand
+  or from cron, to fill the queue as jobs finish.
+- **Assign job.** With `STAGE1_JOB`, a queued `headmix-assign` job is reused, and no assign job is submitted once
+  `assign/assign_summary.csv` exists. If an `ASSIGN_JOB` has ended and wrote `assign_summary.csv`, the runs no longer
+  depend on it. If it ended without writing the file, the script refuses.
+- **Filters.** `CONFIGS=rand50,top50` and `BENCHES=videomme,mlvu` limit the runs.
+
+All commands run from `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix`, at the new commit:
+
+```
+cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix
+# 1) the new commit (only while none of this worktree's jobs is queued or running, see below)
+git fetch origin && git checkout --detach <sha>
+SHA=$(git rev-parse --short HEAD); git status --porcelain -uno     # must print nothing
+PY=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python
+# 2) the random controls: nothing to do, step 4 writes headmix_rand{25,50,75}.json if missing (by hand:
+#    $PY scripts/headmix_assign.py --rule random --out_dir results/headmix_20261117/assign)
+# 3) stage 1: 16 single-GPU array tasks
+EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA bash scripts/submit_headmix_sensitivity.sh                   # -> STAGE1_JOB=<S1>
+# 4) assign job (afterok S1) + as many eval runs as fit under 32, in priority order
+EXPECTED_SHA=$SHA STAGE1_JOB=<S1> WAVE=all DRY_RUN=1 bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA STAGE1_JOB=<S1> WAVE=all bash scripts/submit_headmix_eval.sh     # prints ASSIGN_JOB=<A>
+# 5) whenever jobs have finished: the same with ASSIGN_JOB, which submits only the missing runs
+EXPECTED_SHA=$SHA ASSIGN_JOB=<A> WAVE=all bash scripts/submit_headmix_eval.sh
+```
+
+Job budget at the first submit (step 4): 16 stage-1 tasks + 1 assign job = 17 leave 15 of the 32 slots. Runs are
+whole (4 tasks each), so 3 runs fit: rand50 Video-MME, rand50 MLVU and top50 Video-MME (12 tasks; 29 of 32). The rand
+runs can start at once, and top50 waits for the assign job. The other 11 runs are listed as not submitted.
+- When stage 1 ends, 16 slots free up. Step 5 then adds top50 MLVU, rand25 x2 and top25 Video-MME (16 tasks).
+- Each finished run frees 4 slots for the next run in priority order: top25 MLVU, rand75 x2, top75 x2,
+  entropy25 x2.
+- Pending jobs count toward the 32, including jobs that wait on a dependency.
+- If the assign job fails, its `afterok` runs stay pending (`DependencyNeverSatisfied`) and hold slots. `scancel`
+  them, fix stage 2, and repeat step 4 with `STAGE1_JOB` (or step 5 once `assign_summary.csv` exists).
+
+The assign job (`scripts/headmix_assign.sbatch`) asks for `--ntasks=1 --cpus-per-task=1 --mem-per-cpu=4G` (seraph
+limits jobs without a GPU to 1 CPU and rejected `--cpus-per-task=2`). It sets
+`OMP_NUM_THREADS=OPENBLAS_NUM_THREADS=MKL_NUM_THREADS=1` and has a 20-minute limit.
+
+Stage 1 at this commit records the per-run wall time and peak memory: `prefill_s`, `total_s`,
+`peak_mem_alloc_bytes` and `peak_mem_reserved_bytes` in every JSONL row, baseline and variant. The aggregator carries
+them into `sensitivity_table.csv` as `variant_{prefill_s,total_s,peak_mem_alloc,peak_mem_reserved}_mean`, and the
+baseline into `meta.baseline_cost` (see "Stage 1").
+
+Do not check out another commit in this worktree while any of its jobs is queued or running. Jobs read the code when
+they start, not when they were submitted. A later commit belongs in a second worktree (case (b) below).
+
+## Seraph procedure (round 4, SHARD_MODE=multi)
 
 Which case applies depends on whether stage 1 was already submitted from `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix`
-at a517597 (the commit before round 4: share-filtered entropy rule, no latency / memory fields).
+at a517597 (the commit before round 4: share-filtered entropy rule, no latency / memory fields). These are the round
+4 commands. At round 5 and later, `submit_headmix_eval.sh` defaults to `SHARD_MODE=single`: prefix the eval commands
+below with `SHARD_MODE=multi` to get the behaviour described here, or use the single-GPU procedure above.
 
 ### (a) Stage 1 not submitted yet: everything at the new commit
 
@@ -565,9 +665,10 @@ WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/submit
 - If the old assignment job fails, the ENTROPY_ONLY job never starts (`DependencyNeverSatisfied`): `scancel` it
   and fix stage 2 first.
 - The entropy25 runs are tagged `headmix_entropy25_<bench>_6k_pool_<new sha>` and write to `$E/results/ovu/...`;
-  their random control `rand25` ran at a517597. The evaluation code (`qwen_inference_ovu.py`, `quant_kv.py`,
-  `scripts/eval_ovu_slurm.sbatch`) is identical between a517597 and the new commit (round 4 changed only the
-  headmix scripts, tests and docs), so the two are comparable.
+  their random control `rand25` ran at a517597. The evaluation code (`qwen_inference_ovu.py`, `quant_kv.py`) is
+  identical between a517597 and the new commit. Round 4 changed only the headmix scripts, tests and docs. Round 5
+  changed `scripts/eval_ovu_slurm.sbatch`, but only in how shards are numbered when the submitter sets
+  `TOTAL_SHARDS`; the shards and arguments are unchanged. So the two runs are comparable.
 - Stage-1 latency / memory (`total_s`, `peak_mem_*`) are **not recorded** in this case: the shards were produced by
   the a517597 code (only `prefill_s`). Do not retrofit them (no rerun or edit of those shards to add them); the
   `variant_*_mean` / `baseline_cost` fields of the table stay empty / null.
