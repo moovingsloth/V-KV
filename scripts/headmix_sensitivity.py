@@ -40,12 +40,18 @@ Computed in the attention call of each layer from the question queries (two pass
 then weights binned per frame); no attention matrix is stored.
 
 Outputs (resume-safe: finished (video, head) pairs are skipped; the baseline is recomputed per task, it is
-deterministic): <out_dir>/shards/<tag>.jsonl (one row per baseline and variant) and <tag>.json (meta);
+deterministic): <out_dir>/shards/<tag>.jsonl (one row per baseline and variant) and <tag>.json (meta).
+Provenance: the meta is written before the first row with the experiment fingerprint (experiment_fingerprint:
+settings incl. git commit, OSCAR rotation file hashes, model, video and question identities; plus the head range)
+and every row carries its sha256. A resume with another fingerprint is refused (exit 1, the differing fields
+listed); the stored meta is never replaced, only finished_pairs and runs (one entry per run) are updated. A record
+cut off by a killed task (incomplete last line) is dropped before appending again.
 --dump_evict_scores (baseline pass only, once per video): <out_dir>/evict_dump/<video>.npz (EvictionRecorder).
 Merge with scripts/headmix_aggregate.py.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -61,7 +67,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from dataset_utils import format_question  # noqa: E402
-from headmix_aggregate import read_jsonl  # noqa: E402
+from headmix_aggregate import canonical_sha256, read_jsonl  # noqa: E402
 from qwen_inference_ovu import OfflineVideoEval, git_repo_state, read_video_list  # noqa: E402
 from quant_kv import MixedKVLayer, QuantKVLayer  # noqa: E402
 
@@ -461,15 +467,16 @@ def run_video(ev, item: dict, inputs, heads: list, letter_ids: list, done: set, 
 
 
 class JsonlWriter:
-    """emit(row): append one JSON line and flush it to disk (resume-safe)"""
+    """emit(row): append one JSON line (plus the `extra` fields) and flush it to disk (resume-safe)"""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, extra: Optional[dict] = None):
         self.path = path
+        self.extra = extra or {}
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
     def __call__(self, row: dict):
         with open(self.path, "a") as f:
-            f.write(json.dumps(row) + "\n")
+            f.write(json.dumps({**row, **self.extra}) + "\n")
             f.flush()
             os.fsync(f.fileno())
 
@@ -479,6 +486,101 @@ def finished_pairs(path: str) -> set:
     if not os.path.exists(path):
         return set()
     return {(row["video"], row["flat_head"]) for row in read_jsonl(path) if row.get("kind") == "variant"}
+
+
+# ---------------------------------------------------------------------------
+# Provenance of a shard: experiment fingerprint
+# ---------------------------------------------------------------------------
+
+def file_sha256(path: str) -> Optional[str]:
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def experiment_fingerprint(ev, args, videos: list, source: str) -> dict:
+    """
+    Everything a stage-1 measurement depends on except the head range: the evaluator's settings (model path, block,
+    compress, max frames, pixels, ratios, pooling, KIVI group / residual, OSCAR rotation dir and options, git
+    commit and dirty flag), the sha256 of the OSCAR rotation files and calibration.json, the model shape, and the
+    identity of every (video, question)
+    """
+    from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
+    num_layers, num_kv_heads, head_dim = ev._kv_shape()
+    rot = args.oscar_rotation_dir
+    return {
+        "settings": ev.experiment_config(args.dataset),
+        "oscar_rotation_sha256": {name: file_sha256(os.path.join(rot, name))
+                                  for name in (OSCAR_K_ROTATION, OSCAR_V_ROTATION, "calibration.json")},
+        "model": {"path": args.model_path, "num_layers": num_layers, "num_kv_heads": num_kv_heads,
+                  "head_dim": head_dim},
+        "video_source": source,
+        "videos": [{"video": str(v["video_name"]), "video_path": v.get("video"), "task_type": v.get("task_type"),
+                    "question_id": v.get("question_id"), "answer": v.get("answer"),
+                    "question_sha256": hashlib.sha256(format_question(v, args.dataset).encode()).hexdigest()}
+                   for v in videos],
+    }
+
+
+def _differences(stored, current, prefix: str = "") -> list:
+    """Dotted paths where two JSON values differ"""
+    if isinstance(stored, dict) and isinstance(current, dict):
+        out = []
+        for k in sorted(set(stored) | set(current), key=str):
+            out += _differences(stored.get(k), current.get(k), f"{prefix}{k}.")
+        return out
+    if isinstance(stored, list) and isinstance(current, list) and len(stored) == len(current):
+        out = []
+        for i, (a, b) in enumerate(zip(stored, current)):
+            out += _differences(a, b, f"{prefix.rstrip('.')}[{i}].")
+        return out
+    if stored != current:
+        return [f"{prefix.rstrip('.')}: {json.dumps(stored)[:80]} (stored) != {json.dumps(current)[:80]} (now)"]
+    return []
+
+
+def open_shard(jsonl: str, meta_path: str, meta: dict) -> tuple:
+    """
+    (meta, finished pairs) of a shard for the run described by `meta` (which holds "fingerprint" = {"experiment",
+    "heads"}). First run: the meta, with fingerprint_sha256 and experiment_sha256, is written before any row and
+    is not rewritten later except for the progress fields (finished_pairs, runs). Resume: the stored fingerprint
+    must equal this run's and every row must carry it, otherwise SystemExit naming the differences (the shard was
+    measured with other settings, code, rotations, videos or heads: move it away or use another OUT_DIR); an
+    incomplete last record is dropped first (read_jsonl repair).
+    """
+    fp_sha = canonical_sha256(meta["fingerprint"])
+    rows = read_jsonl(jsonl, repair=True) if os.path.exists(jsonl) else []
+    if os.path.exists(meta_path):
+        with open(meta_path) as f:
+            stored = json.load(f)
+        if "fingerprint" not in stored:
+            raise SystemExit(f"refusing to resume {jsonl}: {meta_path} has no experiment fingerprint (written by an "
+                             f"older headmix_sensitivity.py); move the shard away or use another OUT_DIR")
+        if canonical_sha256(stored["fingerprint"]) != fp_sha:
+            diff = _differences(stored["fingerprint"], meta["fingerprint"])
+            raise SystemExit(f"refusing to resume {jsonl}: it was measured with another experiment fingerprint "
+                             f"({len(diff)} differences; move the shard away or use another OUT_DIR):\n  " +
+                             "\n  ".join(diff[:20]))
+        meta = stored
+    elif rows:
+        raise SystemExit(f"refusing to resume {jsonl}: {len(rows)} rows but no {meta_path}, so their settings are "
+                         f"unknown; move the shard away or use another OUT_DIR")
+    else:
+        meta = {**meta, "fingerprint_sha256": fp_sha,
+                "experiment_sha256": canonical_sha256(meta["fingerprint"]["experiment"]), "runs": []}
+    foreign = sum(row.get("fingerprint") != fp_sha for row in rows)
+    if foreign:
+        raise SystemExit(f"refusing to resume {jsonl}: {foreign} of {len(rows)} rows carry another fingerprint than "
+                         f"{meta_path} ({fp_sha[:12]})")
+    write_meta(meta_path, meta)
+    return meta, {(r["video"], r["flat_head"]) for r in rows if r.get("kind") == "variant"}
+
+
+def write_meta(path: str, meta: dict):
+    with open(path + ".tmp", "w") as f:
+        json.dump(meta, f, indent=2)
+    os.replace(path + ".tmp", path)
 
 
 def build_parser():
@@ -541,16 +643,21 @@ def main():
     ev._load_oscar_rotations()  # fail before the first video if the rotations are unusable
     dataset = ev.load_dataset(args.dataset, args.data_path)
     videos, source = select_videos(dataset, args.oscar_rotation_dir, args.video_list, args.num_videos)
-    if os.path.exists(jsonl):
-        read_jsonl(jsonl, repair=True)  # a record cut off by a kill: dropped before appending again
-    done = finished_pairs(jsonl)
-    emit = JsonlWriter(jsonl)
+    os.makedirs(os.path.dirname(jsonl), exist_ok=True)
+    fingerprint = {"experiment": experiment_fingerprint(ev, args, videos, source), "heads": heads}
     meta = {"tag": tag, "heads": heads, "videos": [str(v["video_name"]) for v in videos],
             "video_tasks": [v["task_type"] for v in videos], "video_source": source, "args": vars(args),
             "out_dir": out_dir, "num_layers": num_layers, "num_kv_heads": num_kv_heads, "metrics": list(METRICS),
-            "git": git_repo_state(), "settings": ev.experiment_config(args.dataset), "started": time.time()}
+            "git": git_repo_state(), "settings": ev.experiment_config(args.dataset), "started": time.time(),
+            "fingerprint": fingerprint}
+    # Refuses a shard measured with another fingerprint; on resume the stored meta is kept, only progress changes
+    meta, done = open_shard(jsonl, meta_path, meta)
+    emit = JsonlWriter(jsonl, extra={"fingerprint": meta["fingerprint_sha256"]})
+    run = {"started": time.time(), "pairs_at_start": len(done), "git": git_repo_state(),
+           "dump_evict_scores": args.dump_evict_scores}
+    meta["runs"].append(run)
     print(f"{tag}: heads {heads[0]}..{heads[-1]}, {len(videos)} videos ({source}), {len(done)} pairs done, "
-          f"out {out_dir}", flush=True)
+          f"fingerprint {meta['fingerprint_sha256'][:12]}, out {out_dir}", flush=True)
     t0 = time.time()
     for i, item in enumerate(videos):
         dump_path = (os.path.join(out_dir, "evict_dump", f"{str(item['video_name']).replace(os.sep, '_')}.npz")
@@ -566,14 +673,12 @@ def main():
         print(f"[{i + 1}/{len(videos)}] {item['task_type']} {item['video_name']}: {n} variants in "
               f"{time.time() - start:.0f}s", flush=True)
         del inputs
-        meta.update(finished_pairs=len(finished_pairs(jsonl)), elapsed_s=time.time() - t0)
-        with open(meta_path + ".tmp", "w") as f:
-            json.dump(meta, f, indent=2)
-        os.replace(meta_path + ".tmp", meta_path)
-    meta.update(finished_pairs=len(finished_pairs(jsonl)), elapsed_s=time.time() - t0, finished=time.time())
-    with open(meta_path + ".tmp", "w") as f:
-        json.dump(meta, f, indent=2)
-    os.replace(meta_path + ".tmp", meta_path)
+        meta["finished_pairs"] = len(finished_pairs(jsonl))
+        run["elapsed_s"] = time.time() - t0
+        write_meta(meta_path, meta)
+    meta["finished_pairs"] = len(finished_pairs(jsonl))
+    run.update(elapsed_s=time.time() - t0, finished=time.time())
+    write_meta(meta_path, meta)
     expected = len(heads) * len(videos)
     print(f"{tag}: {meta['finished_pairs']}/{expected} (video, head) pairs in {jsonl}", flush=True)
     if meta["finished_pairs"] < expected:

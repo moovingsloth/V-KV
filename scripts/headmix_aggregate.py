@@ -19,6 +19,12 @@ Reads <sens_dir>/shards/*.jsonl (and the shards' .json meta for the video list a
                          calibration attention and how much the shards' copies differ
 All num_layers x num_kv_heads heads x all videos must be present: missing pairs are listed and the exit code is 1
 (the tables are still written; --allow_missing exits 0).
+Shards must be consistent, otherwise the exit code is 2 (EXIT_REJECTED), no table is written and this script's
+earlier outputs in --out_dir are removed: every shard has a meta with an intact experiment fingerprint
+(headmix_sensitivity.py), every row carries its shard's fingerprint, and all shards share one experiment (settings,
+code, OSCAR rotations, videos and questions; only the head range differs).
+A shard whose last record is incomplete (task killed during an append) is read without it, with a warning; the file
+is not modified here (the resuming task repairs it). An invalid record elsewhere is an error.
 """
 
 import argparse
@@ -47,6 +53,11 @@ ATTN_DEFINITION = ("stage-1 baseline (all 4-bit KIVI g64, compressed cache), que
 def sha256(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def canonical_sha256(obj) -> str:
+    """sha256 of a JSON value with sorted keys and no whitespace (stage-1 experiment fingerprints)"""
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
 def read_jsonl(path: str, repair: bool = False) -> list:
@@ -82,25 +93,47 @@ def read_jsonl(path: str, repair: bool = False) -> list:
 
 
 def read_shards(sens_dir: str):
-    """(variant rows deduplicated by (video, flat_head), baseline rows, shard metas)"""
+    """
+    (variant rows deduplicated by (video, flat_head), baseline rows, shard metas, provenance errors). Provenance:
+    every shard has a meta whose experiment fingerprint (headmix_sensitivity.open_shard) is intact, every row carries
+    its shard's fingerprint, and all shards share one experiment (settings, code, rotations, videos; heads aside)
+    """
     paths = sorted(glob.glob(os.path.join(sens_dir, "shards", "*.jsonl")))
     if not paths:
         sys.exit(f"No shard results under {sens_dir}/shards")
-    variants, baselines, metas = {}, [], []
+    variants, baselines, metas, errors = {}, [], [], []
+    experiments = {}
     for path in paths:
+        name = os.path.basename(path)
+        meta_path = path[:-len(".jsonl")] + ".json"
+        meta = None
+        if os.path.exists(meta_path):
+            with open(meta_path) as f:
+                meta = json.load(f)
+            metas.append(meta)
+        fp = (meta or {}).get("fingerprint_sha256")
+        if meta is None:
+            errors.append(f"{name}: no {os.path.basename(meta_path)}, settings unknown")
+        elif "fingerprint" not in meta or fp != canonical_sha256(meta["fingerprint"]):
+            errors.append(f"{name}: meta without an intact experiment fingerprint (older headmix_sensitivity.py?)")
+        else:
+            experiments.setdefault(meta.get("experiment_sha256"), []).append(name)
         # Read only: an incomplete last record is skipped here (its pair counts as missing) but the shard is left
         # to the task that wrote it, which repairs it when it resumes
+        foreign = 0
         for row in read_jsonl(path):
-            row["_shard"] = os.path.basename(path)
+            row["_shard"] = name
+            foreign += fp is not None and row.get("fingerprint") != fp
             if row.get("kind") == "variant":
                 variants[(row["video"], int(row["flat_head"]))] = row
             elif row.get("kind") == "baseline":
                 baselines.append(row)
-        meta_path = path[:-len(".jsonl")] + ".json"
-        if os.path.exists(meta_path):
-            with open(meta_path) as f:
-                metas.append(json.load(f))
-    return variants, baselines, metas
+        if foreign:
+            errors.append(f"{name}: {foreign} rows with another fingerprint than its meta ({fp[:12]})")
+    if len(experiments) > 1:
+        errors.append("shards measured in different experiments (settings, code, rotations or videos): " +
+                      "; ".join(f"{(sha or '?')[:12]}: {', '.join(names)}" for sha, names in experiments.items()))
+    return variants, baselines, metas, errors
 
 
 def read_vis_share(path: str) -> dict:
@@ -219,6 +252,23 @@ def write_csv(path: str, rows: list, fields=None):
         w.writerows(rows)
 
 
+OUTPUTS = ("sensitivity_table.csv", "sensitivity_table.json", "sensitivity_long.csv")
+EXIT_REJECTED = 2  # inconsistent shards: no table written (exit 1 = pairs missing, tables written)
+
+
+def reject(out_dir: str, errors: list) -> int:
+    """No table from inconsistent shards: print why, remove this script's earlier outputs so none is used"""
+    for e in errors:
+        print(f"REJECTED: {e}", file=sys.stderr)
+    for name in OUTPUTS:
+        path = os.path.join(out_dir, name)
+        if os.path.exists(path):
+            os.remove(path)
+            print(f"removed the earlier {path}", file=sys.stderr)
+    print(f"no sensitivity table written ({len(errors)} problems)", file=sys.stderr)
+    return EXIT_REJECTED
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--sens_dir", required=True, help="stage-1 output directory (holds shards/)")
@@ -231,7 +281,9 @@ def main(argv=None):
     out_dir = args.out_dir or args.sens_dir
     os.makedirs(out_dir, exist_ok=True)
 
-    variants, baselines, metas = read_shards(args.sens_dir)
+    variants, baselines, metas, errors = read_shards(args.sens_dir)
+    if errors:
+        return reject(out_dir, errors)
     num_layers = args.num_layers or next((m["num_layers"] for m in metas if "num_layers" in m), 28)
     num_kv_heads = args.num_kv_heads or next((m["num_kv_heads"] for m in metas if "num_kv_heads" in m), 4)
     vis_share = read_vis_share(args.vis_share)

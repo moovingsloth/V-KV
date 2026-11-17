@@ -7,7 +7,9 @@ Merging synthetic stage-1 shards (all pairs, missing pairs, vis_share join) and 
 (counts, ranking and tie-breaks, reproducible random draw, files loadable as --head_bits). CPU only.
 """
 
+import contextlib
 import csv
+import io
 import json
 import os
 import sys
@@ -52,20 +54,27 @@ def _fake_attention(vi, num_layers=28, num_kv_heads=4):
             "n_undefined_kv": sum(e is None for row in ent for e in row)}
 
 
-def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16, skip=(), attention=True):
-    """Stage-1 shard outputs with synthetic metrics: kl_full = flat / 100 + video index / 1000"""
+def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16, skip=(), attention=True,
+                 experiment=None):
+    """
+    Stage-1 shard outputs with synthetic metrics: kl_full = flat / 100 + video index / 1000. experiment(s) -> the
+    experiment fingerprint of shard s (default: the same for all)
+    """
     n = num_layers * num_kv_heads
     shards = os.path.join(sens_dir, "shards")
     os.makedirs(shards, exist_ok=True)
     for s in range(num_shards):
         heads = sens.head_range(n, shard_index=s, num_shards=num_shards)
         tag = f"shard_{s:02d}_of_{num_shards:02d}"
+        exp = experiment(s) if experiment else {"settings": {"block_size": 46}, "videos": videos}
+        fingerprint = {"experiment": exp, "heads": heads}
+        fp = headmix_aggregate.canonical_sha256(fingerprint)
         with open(os.path.join(shards, tag + ".jsonl"), "w") as f:
             for vi, v in enumerate(videos):
                 base = {"kind": "baseline", "video": v, "answer": "A", "ground_truth": "A"}
                 if attention:
                     base["video_attention"] = _fake_attention(vi, num_layers, num_kv_heads)
-                f.write(json.dumps(base) + "\n")
+                f.write(json.dumps({**base, "fingerprint": fp}) + "\n")
                 for h in heads:
                     if (v, h) in skip:
                         continue
@@ -76,10 +85,11 @@ def _fake_shards(sens_dir, videos, num_layers=28, num_kv_heads=4, num_shards=16,
                         "attn_out_mse": float(h % 3), "attn_out_rel": 0.1, "attn_head_mse": 0.2,
                         "last_hidden_mse": 0.3, "argmax_changed": vi == 0, "answer_changed": False,
                         "kept_tokens_head": 200, "kept_tokens_base": 100, "kv_bytes": 10, "kv_bytes_base": 10,
-                        "answer_base": "A", "answer_var": "A"}) + "\n")
+                        "answer_base": "A", "answer_var": "A", "fingerprint": fp}) + "\n")
         with open(os.path.join(shards, tag + ".json"), "w") as f:
             json.dump({"videos": videos, "num_layers": num_layers, "num_kv_heads": num_kv_heads,
-                       "video_source": "test", "git": {"commit": "abc"}}, f)
+                       "video_source": "test", "git": {"commit": "abc"}, "fingerprint": fingerprint,
+                       "fingerprint_sha256": fp, "experiment_sha256": headmix_aggregate.canonical_sha256(exp)}, f)
 
 
 class TestAggregateAndAssign(unittest.TestCase):
@@ -192,6 +202,45 @@ class TestAggregateAndAssign(unittest.TestCase):
             out2 = os.path.join(d, "assign2")
             self.assertEqual(headmix_assign.main(["--table", table, "--out_dir", out2]), 0)
             self.assertEqual(len([f for f in os.listdir(out2) if f.startswith("headmix_")]), 6)
+
+    def _assert_rejected(self, d, argv, *messages):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(headmix_aggregate.main(argv), headmix_aggregate.EXIT_REJECTED)
+        for m in messages:
+            self.assertIn(m, err.getvalue())
+        for name in headmix_aggregate.OUTPUTS:
+            self.assertFalse(os.path.exists(os.path.join(d, name)), name)
+        return err.getvalue()
+
+    def test_provenance(self):
+        """Shards of different experiments, foreign rows, missing or old metas: no table (earlier ones removed)"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1"])
+            self.assertEqual(headmix_aggregate.main(["--sens_dir", d]), 0)
+            self.assertTrue(os.path.exists(os.path.join(d, "sensitivity_table.csv")))
+            # Shard 5 resumed with block 99 into the same directory
+            _fake_shards(d, ["v0", "v1"], experiment=lambda s: {"settings": {"block_size": 99 if s == 5 else 46},
+                                                                 "videos": ["v0", "v1"]})
+            self._assert_rejected(d, ["--sens_dir", d], "different experiments", "shard_05_of_16.jsonl")
+            _fake_shards(d, ["v0", "v1"])
+            path = os.path.join(d, "shards", "shard_02_of_16.jsonl")
+            with open(path) as f:
+                rows = [json.loads(line) for line in f]
+            rows[3]["fingerprint"] = "f" * 64
+            with open(path, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in rows)
+            self._assert_rejected(d, ["--sens_dir", d], "shard_02_of_16.jsonl: 1 rows with another fingerprint")
+            _fake_shards(d, ["v0", "v1"])
+            meta = os.path.join(d, "shards", "shard_07_of_16.json")
+            with open(meta) as f:
+                m = json.load(f)
+            m["fingerprint"]["experiment"]["settings"]["block_size"] = 99  # edited by hand: hash no longer matches
+            with open(meta, "w") as f:
+                json.dump(m, f)
+            self._assert_rejected(d, ["--sens_dir", d], "shard_07_of_16.jsonl: meta without an intact")
+            os.remove(meta)
+            self._assert_rejected(d, ["--sens_dir", d], "shard_07_of_16.jsonl: no shard_07_of_16.json")
 
     def test_truncated_shard(self):
         """An incomplete last record is dropped with a warning (that pair counts as missing); a corrupt record

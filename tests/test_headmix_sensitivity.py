@@ -9,6 +9,7 @@ variant rows, the baseline's eviction-score dump, resume. CPU only.
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import types
@@ -24,6 +25,7 @@ sys.path.insert(0, SCRIPTS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import headmix_sensitivity as sens  # noqa: E402
+from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION  # noqa: E402
 from test_headmix import TEST_TMP, write_rotation_dir  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -144,6 +146,134 @@ class TestJsonlResume(unittest.TestCase):
                 sens.read_jsonl(path, repair=True)
             with open(path) as f:
                 self.assertEqual(len(f.readlines()), 2)  # left as it is
+
+
+class TestShardProvenance(unittest.TestCase):
+    """
+    main() on the tiny model (evaluator, dataset and video loading patched): a shard is resumed only with the
+    experiment fingerprint it was measured with, and its stored meta is never replaced
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
+        cls.rot = write_rotation_dir(os.path.join(cls.tmp.name, "rot"), 2, 64)
+        cls.model = tiny_qwen25vl()
+        cls.inputs = tiny_inputs(frames=24, grid_h=8, grid_w=12)[0]
+        cls.video_list = os.path.join(cls.tmp.name, "videos.txt")
+        with open(cls.video_list, "w") as f:
+            f.write("vid.mp4\n")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    ITEM = {"video_name": "vid.mp4", "video": "/data/video/t/vid.mp4", "task_type": "t", "question_id": 3,
+            "answer": "B", "prompt": "Which one?", "choices": ["(A) a", "(B) b", "(C) c", "(D) d"]}
+
+    def _main(self, out, *extra, item=None, rot=None):
+        from unittest import mock
+
+        from qwen_inference_ovu import OfflineVideoEval
+        tokenizer = types.SimpleNamespace(encode=lambda s, add_special_tokens=False: [10 + ord(s) - ord("A")])
+        dataset = types.SimpleNamespace(data=[item or self.ITEM])
+
+        def make(**kw):
+            ev = OfflineVideoEval(**kw, model=self.model, processor=types.SimpleNamespace(tokenizer=tokenizer))
+            ev.load_dataset = lambda *a: dataset
+            ev.prepare_video_input = lambda *a: self.inputs
+            return ev
+        argv = ["headmix_sensitivity.py", "--model_path", "tiny/Qwen2.5-VL-tiny", "--oscar_rotation_dir", rot or self.rot,
+                "--out_dir", out, "--video_list", self.video_list, "--head_start", "0", "--head_end", "4",
+                "--block_size", "12", "--compress_frame_num", "8", "--query_ratio", "0.25", *extra]
+        with mock.patch.object(sens, "OfflineVideoEval", make), mock.patch.object(sys, "argv", argv), \
+                mock.patch("transformers.AutoConfig.from_pretrained", return_value=self.model.config):
+            sens.main()
+
+    def _files(self, out):
+        shards = os.path.join(out, "shards")
+        out = {}
+        for name in ("heads_000_004.jsonl", "heads_000_004.json"):
+            with open(os.path.join(shards, name)) as f:
+                out[name] = f.read()
+        return out
+
+    def test_resume_refuses_other_settings(self):
+        out = os.path.join(self.tmp.name, "out1")
+        rot = write_rotation_dir(os.path.join(self.tmp.name, "rot1"), 2, 64)
+        self._main(out, rot=rot)
+        first = self._files(out)
+        meta = json.loads(first["heads_000_004.json"])
+        rows = [json.loads(line) for line in first["heads_000_004.jsonl"].splitlines()]
+        self.assertEqual(len(rows), 5)
+        self.assertTrue(all(r["fingerprint"] == meta["fingerprint_sha256"] for r in rows))
+        exp = meta["fingerprint"]["experiment"]
+        self.assertEqual((exp["settings"]["block_size"], exp["settings"]["kivi_group_size"]), (12, 64))
+        self.assertEqual(exp["oscar_rotation_sha256"]["calibration.json"], None)  # not in this rotation dir
+        self.assertEqual(exp["oscar_rotation_sha256"][OSCAR_K_ROTATION], sens.file_sha256(
+            os.path.join(rot, OSCAR_K_ROTATION)))
+        self.assertEqual(exp["videos"][0]["question_id"], 3)
+        self.assertEqual(meta["fingerprint"]["heads"], [0, 1, 2, 3])
+        self.assertEqual(exp["settings"]["git_commit"], meta["git"]["commit"])
+        # The reviewer's case: every pair done with block 8, rerun with block 99 -> refused, nothing rewritten
+        for extra, item, what in ((["--block_size", "99"], None, "settings.block_size"),
+                                  (["--kivi_group_size", "32"], None, "settings.kivi_group_size"),
+                                  (["--tar_ratio", "0.4"], None, "settings.tar_ratio"),
+                                  ([], {**self.ITEM, "question_id": 4}, "videos"),
+                                  ([], {**self.ITEM, "prompt": "Another?"}, "question_sha256")):
+            with self.subTest(what):
+                with self.assertRaises(SystemExit) as cm:
+                    self._main(out, *extra, item=item, rot=rot)
+                self.assertIn("refusing to resume", str(cm.exception.code))
+                self.assertIn(what, str(cm.exception.code))
+                self.assertEqual(self._files(out), first)
+        # Same settings: nothing rerun, the stored meta kept (only the progress fields change)
+        self._main(out, rot=rot)
+        again = self._files(out)
+        self.assertEqual(again["heads_000_004.jsonl"], first["heads_000_004.jsonl"])
+        meta2 = json.loads(again["heads_000_004.json"])
+        for key in ("fingerprint", "fingerprint_sha256", "started", "git", "settings", "args"):
+            self.assertEqual(meta2[key], meta[key], key)
+        self.assertEqual([r["pairs_at_start"] for r in meta2["runs"]], [0, 4])
+        # Other rotation files at the same path: refused
+        shutil.copyfile(os.path.join(rot, OSCAR_V_ROTATION), os.path.join(rot, OSCAR_K_ROTATION))
+        with self.assertRaises(SystemExit) as cm:
+            self._main(out, rot=rot)
+        self.assertIn(f"oscar_rotation_sha256.{OSCAR_K_ROTATION}", str(cm.exception.code))
+        self.assertEqual(self._files(out), again)
+
+    def test_partial_resume_and_foreign_rows(self):
+        out = os.path.join(self.tmp.name, "out2")
+        self._main(out)
+        jsonl = os.path.join(out, "shards", "heads_000_004.jsonl")
+        with open(jsonl) as f:
+            lines = f.readlines()
+        # A partial shard (heads 2, 3 not done) resumes only the missing pairs, with the same fingerprint
+        with open(jsonl, "w") as f:
+            f.writelines(lines[:3])
+        with self.assertRaises(SystemExit):
+            self._main(out, "--block_size", "9")
+        with open(jsonl) as f:
+            self.assertEqual(f.readlines(), lines[:3])
+        self._main(out)
+        with open(jsonl) as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual([r.get("flat_head") for r in rows], [None, 0, 1, None, 2, 3])
+        self.assertEqual(len({r["fingerprint"] for r in rows}), 1)
+        # A row with another fingerprint in the shard: refused
+        rows[1]["fingerprint"] = "0" * 64
+        with open(jsonl, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        with self.assertRaisesRegex(SystemExit, "another fingerprint"):
+            self._main(out)
+        # Rows without a meta, or a meta without a fingerprint (older script): refused
+        os.remove(os.path.join(out, "shards", "heads_000_004.json"))
+        with self.assertRaisesRegex(SystemExit, "settings are unknown"):
+            self._main(out)
+        with open(os.path.join(out, "shards", "heads_000_004.json"), "w") as f:
+            json.dump({"videos": ["vid.mp4"]}, f)
+        with self.assertRaisesRegex(SystemExit, "no experiment fingerprint"):
+            self._main(out)
 
 
 class TestVideoAttention(unittest.TestCase):
