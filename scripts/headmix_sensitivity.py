@@ -55,6 +55,7 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 from typing import Callable, Optional
@@ -505,6 +506,13 @@ def file_sha256(path: str) -> Optional[str]:
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def tracked_dirty(path: Optional[str] = None) -> bool:
+    """True if a tracked file of this repo is modified (untracked files are ignored, like `git status -uno`)"""
+    root = path or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run(["git", "-C", root, "status", "--porcelain", "-uno"], capture_output=True, text=True)
+    return bool(r.stdout.strip()) if r.returncode == 0 else False
+
+
 def experiment_fingerprint(ev, args, videos: list, source: str) -> dict:
     """
     Everything a stage-1 measurement depends on except the head range: the evaluator's settings (model path, block,
@@ -515,8 +523,13 @@ def experiment_fingerprint(ev, args, videos: list, source: str) -> dict:
     from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
     num_layers, num_kv_heads, head_dim = ev._kv_shape()
     rot = args.oscar_rotation_dir
+    settings = dict(ev.experiment_config(args.dataset))
+    if "git_dirty" in settings:
+        # Only modified tracked files change what runs; untracked files (logs, notes) must not block a resume or give
+        # concurrent shards different experiment hashes (review 2, Codex). Same rule as the submit wrappers (-uno).
+        settings["git_dirty"] = tracked_dirty()
     return {
-        "settings": ev.experiment_config(args.dataset),
+        "settings": settings,
         "oscar_rotation_sha256": {name: file_sha256(os.path.join(rot, name))
                                   for name in (OSCAR_K_ROTATION, OSCAR_V_ROTATION, "calibration.json")},
         "model": {"path": args.model_path, "num_layers": num_layers, "num_kv_heads": num_kv_heads,

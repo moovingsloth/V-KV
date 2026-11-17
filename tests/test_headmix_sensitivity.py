@@ -470,3 +470,28 @@ class TestSensitivityRun(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTrackedDirtyFingerprint(unittest.TestCase):
+    def test_untracked_file_does_not_mark_dirty(self):
+        """review 2 (Codex): an untracked file must not change the fingerprint's dirty flag; a modified tracked file does"""
+        import subprocess
+        import tempfile
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        import headmix_sensitivity as hs
+        with tempfile.TemporaryDirectory() as d:
+            run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)
+            run("init", "-q")
+            run("config", "user.email", "t@t")
+            run("config", "user.name", "t")
+            with open(os.path.join(d, "a.txt"), "w") as f:
+                f.write("x")
+            run("add", "a.txt")
+            run("commit", "-q", "-m", "init")
+            self.assertFalse(hs.tracked_dirty(d))
+            with open(os.path.join(d, "untracked.md"), "w") as f:
+                f.write("note")
+            self.assertFalse(hs.tracked_dirty(d))
+            with open(os.path.join(d, "a.txt"), "w") as f:
+                f.write("changed")
+            self.assertTrue(hs.tracked_dirty(d))
