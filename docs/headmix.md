@@ -170,8 +170,8 @@ Metrics per (video, head), baseline vs variant:
 | `kl_full` | KL(p_base ‖ p_var) over the full vocabulary at the first answer position (float64 log-softmax) |
 | `kl_options` | the same over the option letters A, B, ... of the question only (softmax of their logits) |
 | `argmax_changed`, `answer_changed` | the full-vocabulary argmax changed; the best option letter changed (`answer_base`, `answer_var`) |
-| `kept_tokens_head`, `kept_tokens_base`, `kept_tokens_layer_others_mean` | retained vision tokens of head `h` in the variant and in the baseline; mean of the other 3 heads of its layer in the variant |
-| `kv_bytes`, `kv_bytes_2bit`, `kv_bytes_base` | cache bytes after the prefill |
+| `kept_tokens_head`, `kept_tokens_base`, `kept_tokens_layer_others_mean` | retained vision tokens of head `h` in the variant and in the baseline; mean of the other 3 heads of its layer in the variant. Taken from the cache right after the prefill, before the answer-prefix forward appends the question tokens (which `cache.stats()` would count as vision) |
+| `kv_bytes`, `kv_bytes_2bit`, `kv_bytes_base` | cache bytes after the prefill (also before the answer-prefix forward) |
 
 Layers before `h // 4` see identical caches in both runs (same inputs, same compressions), so `attn_out_mse` is
 the effect of head `h`'s cache alone; later layers also see the changed hidden states.
@@ -199,10 +199,27 @@ evaluated cache (6K, INT4 KIVI after InfiniPot-V selection).
 
 Sharding and resume: `--shard_index i --num_shards 16` takes heads `7i .. 7i + 6` (`--head_start/--head_end`
 also works). Every task recomputes the all-4 baseline of each video (deterministic; the baselines of the 16 tasks
-should agree, which `headmix_aggregate.py` checks), so the tasks are independent. Rows go to
-`<OUT_DIR>/shards/shard_XX_of_16.jsonl` (one JSON line per baseline and per variant, flushed) and
+must agree, which `headmix_aggregate.py` checks), so the tasks are independent. The baseline row records the
+option-letter probabilities (`option_probs`) and the full-vocabulary top-10 (`topk_ids`, `topk_probs`) for that
+check. Rows go to `<OUT_DIR>/shards/shard_XX_of_16.jsonl` (one JSON line per baseline and per variant, flushed) and
 `shard_XX_of_16.json` (heads, videos and their source, settings, git commit, progress); a rerun skips finished
 (video, head) pairs and videos whose pairs are all done.
+
+Provenance of a resume. Before its first row, a task writes the meta with an **experiment fingerprint**: the
+evaluator settings (model path, block size, compress frames, max frames, pixels, query / TaR ratios, pooling, KIVI
+group and residual, OSCAR rotation dir, clips and key centering, git commit and dirty flag), the sha256 of the OSCAR
+rotation files and `calibration.json`, the model shape, every video and question (name, path, task, question id,
+answer, sha256 of the prompt), plus the head range. Every row carries the fingerprint's sha256
+(`fingerprint`). A rerun computes the fingerprint again and:
+
+- resumes only if it equals the stored one; otherwise it exits 1 before any prefill and lists the differing fields
+  (e.g. `experiment.settings.block_size: 46 (stored) != 99 (now)`). Use another `OUT_DIR` or move the shard away;
+- refuses rows without a meta, a meta without a fingerprint (older script) and rows with another fingerprint;
+- never rewrites the stored meta: only `finished_pairs` and `runs` (start, pairs at start, git state, elapsed per
+  run) are updated.
+
+A task killed while appending leaves an incomplete last line. The next run drops it with a warning and rewrites the
+file without it (and with a final newline) before appending; an invalid line anywhere else is an error.
 
 `<OUT_DIR>` = `$OUT_DIR` or `--out_dir`, default
 `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/sensitivity/`.
@@ -270,11 +287,28 @@ size of each dump and stores them in the baseline row (`evict_dump_raw_bytes`, `
   `cal_entropy_n_defined`, `cal_n_videos`, and per video `cal_vis_share_<video>`, `cal_entropy_<video>` (empty =
   undefined). `sensitivity_long.csv` has them per (video, head) as `cal_vis_share`, `cal_entropy`.
 - `sensitivity_table.json`: the rows plus meta: shards, videos, expected / found / missing pairs, the vis_share
-  path and sha256, baseline answer per video and whether all shards agreed, git commits, and
+  path and sha256, baseline answer per video with the largest difference between the shards' copies of its option
+  and top-10 probabilities (`max_option_prob_diff`, `max_topk_prob_diff`), `baseline_tolerance`, git commits, and
   `calibration_video_attention` (definition, videos with / without it, frames, question tokens, the largest
   difference between the shards' copies, which should be 0).
 
-It exits 1 if any of the 112 x 8 pairs is missing (`--allow_missing` to inspect anyway).
+It exits 1 if any of the 112 x 8 pairs is missing (`--allow_missing` to inspect anyway); the tables are written.
+It exits **2 without writing a table** (and removes its earlier `sensitivity_table.csv/.json`,
+`sensitivity_long.csv`, so a stale table cannot be used) when the shards are inconsistent:
+
+- provenance: a shard without a meta or with a meta whose fingerprint is missing or edited, rows whose fingerprint
+  is not their shard's, or shards of different experiments (any difference in the fingerprint except the heads);
+- baseline: for some video two shards' baselines differ in the answer letter, or in an option probability or a
+  full-vocabulary top-10 probability by more than `--baseline_tol` (default **1e-3**, max absolute difference to the
+  first shard's copy; a token in only one top-10 list counts with the lower bound p − the other list's smallest p).
+
+Tolerance: the copies are the same computation, bit-identical on the CPU (tested), so 1e-3 only leaves room for
+GPU kernel nondeterminism; a material difference such as (0.9, 0.1) vs (0.6, 0.4) is rejected. If a real run is
+rejected by differences just above 1e-3 that are explained by the GPU (e.g. tasks on different GPU models), inspect
+the listed values and rerun with an explicit `--baseline_tol`, recording why.
+
+A shard whose last record is incomplete is read without it (that pair counts as missing) with a warning; the
+aggregator does not modify the shard (the resuming task repairs it), so it is safe to run while tasks still append.
 
 `scripts/headmix_assign.py --table <OUT_DIR>/sensitivity_table.csv --out_dir <ASSIGN_DIR>` writes
 `headmix_{top,rand}{25,50,75}.json` and `assign_summary.csv`:
@@ -308,11 +342,20 @@ python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <OUT_DIR>/s
   control). `--selected_bits 2` instead gives the selected heads 2-bit (more tokens) and the rest 4-bit
   (`headmix_entropy25_sel2bit.json`); which direction the entropy heads should go is open (see the report).
 - Output: `headmix_entropy25.json` (as the other files, plus `heads_selected`, `selected_bits`,
-  `random_control`) and `entropy25_report.json` (candidates with their entropy and share, exclusion counts).
+  `random_control`) and `entropy25_report.json` (candidates with their entropy and share, exclusion counts; with
+  `--selected_bits 2` the names are `headmix_entropy25_sel2bit.json` / `entropy25_sel2bit_report.json`). On success
+  the report has `"status": "ok"`, the rule settings (`rule`, `ratio`, `vis_share_min`, `vis_share_rule`,
+  `selected_bits`), `source_table_sha256` and the assignment's path and `assignment_sha256`.
+- **No stale file.** A run first renames an earlier `headmix_entropy25.json` to `headmix_entropy25.json.stale`, so
+  only a successful run leaves an assignment. Any failure writes the report with `"status": "error"` and the message
+  and exits non-zero.
 - **No padding.** With fewer than 28 candidates only the report is written, with `"status": "shortfall"` and the
   reason, and the exit code is 3. (The 11/16 dump had 18 heads with share ≥ 0.20 on all of its 4 videos, so a
   shortfall on 8 videos is possible.) `scripts/headmix_assign.sbatch` runs this after the six files and treats exit 3
   as success; `submit_headmix_eval.sh` then skips the entropy25 wave and says why.
+- `headmix_assign.py --check_report <ASSIGN_DIR>/entropy25_report.json --assignment <ASSIGN_DIR>/headmix_entropy25.json`
+  exits 0 only if the report says ok and matches the file (sha256, rule settings, source table sha256), else 1
+  with the reason.
 
 ## Stage 3: evaluation in waves
 
@@ -354,7 +397,10 @@ and a failed run does not hold back the next wave. All waves: 14 jobs + 1 assign
 the 16 stage-1 array tasks still queued 31 ≤ 32, so nothing else of the user may be queued then. entropy25 is
 skipped with the reason if `entropy25_report.json` reports a shortfall, and under `WAVE=all` also if its file does
 not exist yet (always the case when chained on stage 1: submit `WAVE=entropy25` after the assignment job).
-`WAVE=entropy25` alone fails if neither the file nor a shortfall report exists.
+`WAVE=entropy25` alone fails if neither the file nor a shortfall report exists. An existing `headmix_entropy25.json`
+is submitted only if `headmix_assign.py --check_report` accepts it against `entropy25_report.json` (status ok, same
+file sha256, rule settings and source table); otherwise the script refuses (`WAVE=entropy25` or `all`) before
+submitting anything.
 
 Expected elapsed (estimate, not measured for mixed runs): the 4 runs of a wave run in parallel, so a wave takes
 about one 4-shard run. Reference elapsed of the 6K pooling-on runs (from the 6K scheduler log, 5-minute resolution,
