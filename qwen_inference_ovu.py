@@ -8,6 +8,7 @@ This module integrates vision encoding and LLM block processing:
 
 import os
 import json
+import functools
 from collections import Counter
 import torch
 import time
@@ -17,13 +18,16 @@ from transformers import DynamicCache
 from transformers.generation.streamers import BaseStreamer
 from qwen_vl_utils import process_vision_info
 import argparse
+import hashlib
 import subprocess
 
 # Import utilities
 from kvcache_utils import process_kv_cache
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
-                      OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
+                      OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL,
+                      HeadMixKVCache, EvictionRecorder, HEADMIX_QUANTIZER, head_bits_summary, load_head_bits,
+                      validate_head_bits)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -204,6 +208,11 @@ def save_results(final_results, dataset_name, output_path):
     else:
         simple_results = {"acc": stats["overall_accuracy"]}
 
+    config = final_results.get("experiment_config", {})
+    if config.get("kv_bits") == "mixed":
+        # Head-wise mixed precision: which heads were 4 / 2 bit (the matrix itself is in results.json)
+        for key in ("avg_kv_bits", "n_heads_4bit", "n_heads_2bit", "head_bits_path", "head_bits_sha256"):
+            simple_results[key] = config.get(key)
     repo = git_repo_state()
     simple_results["git_commit"] = repo["commit"]
     simple_results["git_dirty"] = repo["dirty"]
@@ -301,7 +310,7 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False):
+                 compress_timer=True, equal_bytes=False, head_bits=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -319,7 +328,8 @@ class OfflineVideoEval:
             per_frame: Whether to select complete frames (for val_norm method)
             kv_bits: 16 = FP16 eviction (original); 4 / 2 = keep selected past tokens in INT4 / INT2.
                 With 4 / 2, block_size and compress_frame_num are FP16-equivalent byte budgets before / after
-                compression.
+                compression. "mixed" = the INT path with a bit width per KV head from head_bits
+                (quant_kv.HeadMixKVCache; docs/headmix.md)
             recent_fp16_frames: Most recent frames kept in FP16 (and used as TaR queries) when kv_bits < 16.
                 Default: int(query_ratio * block_size), the query frames the original always keeps.
             low_mem_prefill: "on" keeps the video pixels on CPU and uploads them block by block
@@ -365,15 +375,32 @@ class OfflineVideoEval:
                 instead of below it. Changes no selection: it only applies where nothing is evicted
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
+            head_bits: kv_bits "mixed" only: path of a .json / .npy file or a [layers][kv heads] matrix of 4 / 2.
+                4-bit heads are KIVI (kivi_group_size, kivi_residual), 2-bit heads OSCAR (oscar_rotation_dir and
+                the oscar_* options); kv_quantizer must be left at its default
         """
-        if kv_bits not in (16, 4, 2):
-            raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
+        if kv_bits not in (16, 4, 2, "mixed"):
+            raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
+        if kv_bits == "mixed":
+            if head_bits is None:
+                raise ValueError("kv_bits mixed needs head_bits (a bit width per KV head)")
+            if kv_quantizer not in ("minmax", HEADMIX_QUANTIZER):
+                raise ValueError(f"kv_bits mixed fixes the quantizer per head (4: kivi, 2: oscar); leave kv_quantizer "
+                                 f"at its default, got {kv_quantizer}")
+            if equal_bytes or dump_positions:
+                raise NotImplementedError("equal_bytes and dump_positions are not supported with kv_bits mixed")
+            kv_quantizer = HEADMIX_QUANTIZER
+        elif head_bits is not None:
+            raise ValueError("head_bits needs kv_bits mixed")
+        elif kv_quantizer == HEADMIX_QUANTIZER:
+            raise ValueError(f"kv_quantizer {HEADMIX_QUANTIZER} is set by kv_bits mixed")
+        int_kv = kv_bits != 16  # the INT KV storage path (QuantizedKVCache / HeadMixKVCache)
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
         if equal_bytes and kv_bits == 16:
             raise ValueError("equal_bytes fills the INT KV path's byte budget; use it with kv_bits 4 or 2")
         self.equal_bytes = equal_bytes
-        if kv_bits < 16 and kv_budget:
+        if int_kv and kv_budget:
             raise NotImplementedError("kv_budget sets block_size per video; it is not supported with kv_bits < 16")
         if kv_bits == 16 and (compression_method in CORE_METHODS or dump_positions):
             raise NotImplementedError(f"{compression_method} and dump_positions need kv_bits 4 or 2")
@@ -384,19 +411,19 @@ class OfflineVideoEval:
         self.last_positions = None
         if kept_kv_bits not in (16, 4, 2):
             raise ValueError(f"kept_kv_bits must be 16, 4 or 2, got {kept_kv_bits}")
-        if kept_kv_bits < 16 and kv_bits < 16:
+        if kept_kv_bits < 16 and int_kv:
             raise ValueError("kept_kv_bits quantizes the FP16 eviction path; use it with kv_bits 16")
         if fake_quant_bits not in (0, 2, 4):
             raise ValueError(f"fake_quant_bits must be 0, 2 or 4, got {fake_quant_bits}")
-        if fake_quant_bits and kv_bits < 16:
+        if fake_quant_bits and int_kv:
             raise ValueError("fake_quant_bits simulates quantization in the FP16 path; use it with kv_bits 16")
         if fake_quant_bits and kept_kv_bits < 16:
             raise ValueError("fake_quant_bits and kept_kv_bits both quantize the FP16 eviction path; use one")
-        if kv_quantizer not in QUANTIZERS:
+        if kv_quantizer not in QUANTIZERS + (HEADMIX_QUANTIZER,):
             raise ValueError(f"kv_quantizer must be one of {', '.join(QUANTIZERS)}, got {kv_quantizer}")
         if kv_quantizer == "kivi" and (kept_kv_bits < 16 or fake_quant_bits):
             raise NotImplementedError("kv_quantizer kivi supports the INT storage (kv_bits 4 / 2) only")
-        if kivi_group_size != KIVI_GROUP and kv_quantizer != "kivi":
+        if kivi_group_size != KIVI_GROUP and kv_quantizer not in ("kivi", HEADMIX_QUANTIZER):
             raise ValueError(f"kivi_group_size applies to kv_quantizer kivi only, got {kv_quantizer}")
         if kivi_group_size < 1:
             raise ValueError(f"kivi_group_size must be positive, got {kivi_group_size}")
@@ -416,10 +443,16 @@ class OfflineVideoEval:
             if uniform_select and not (tar and van):
                 raise ValueError("uniform_select does not score tokens; leave tar and van on with it")
         self.tar, self.van, self.uniform_select = tar, van, uniform_select
-        if adaptive_pooling and kv_bits < 16 and (not van or uniform_select):
+        if adaptive_pooling and int_kv and (not van or uniform_select):
             print("Note: adaptive pooling pools the VaN scores; with van off / uniform_select it has no effect")
         self.kept_kv_bits = kept_kv_bits
         self.kv_bits = kv_bits
+        self.int_kv = int_kv
+        # kv_bits mixed: [layers, kv heads] bits (set_head_bits), its file and sha256
+        self.head_bits = self.head_bits_path = self.head_bits_sha256 = None
+        # Set dump_evict to record every vision token's eviction score in the next INT prefill (last_evict_dump)
+        self.dump_evict = False
+        self.last_evict_dump = None
         self.fake_quant_bits = fake_quant_bits
         self.kv_quantizer = kv_quantizer
         self.oscar_rotation_dir = oscar_rotation_dir
@@ -429,7 +462,7 @@ class OfflineVideoEval:
         self.kivi_group_size = kivi_group_size
         self.recent_fp16_frames = (int(query_ratio * block_size) if recent_fp16_frames is None
                                    else recent_fp16_frames)
-        self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and kv_bits < 16)
+        self.low_mem = low_mem_prefill == "on" or (low_mem_prefill == "auto" and int_kv)
         self.key_channel_norm = key_channel_norm
         self.attn_q_chunk = attn_q_chunk
         self.attn_k_tile = attn_k_tile
@@ -458,17 +491,51 @@ class OfflineVideoEval:
         # Initialize model
         if self.model is None:
             self._initialize_model()
-        if self.kv_bits < 16:
+        if self.int_kv:
             install_quant_attention()
         self.oscar_rot_k = self.oscar_rot_v = None
         if self.kv_quantizer == "oscar":
-            num_layers, _, head_dim = self._kv_shape()
-            self.oscar_rot_k = load_oscar_rotations(os.path.join(oscar_rotation_dir, OSCAR_K_ROTATION),
-                                                    num_layers, head_dim)
-            self.oscar_rot_v = load_oscar_rotations(os.path.join(oscar_rotation_dir, OSCAR_V_ROTATION),
-                                                    num_layers, head_dim)
+            self._load_oscar_rotations()
+        if kv_bits == "mixed":
+            self.set_head_bits(head_bits)
         self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
+    def _load_oscar_rotations(self):
+        num_layers, _, head_dim = self._kv_shape()
+        self.oscar_rot_k = load_oscar_rotations(os.path.join(self.oscar_rotation_dir, OSCAR_K_ROTATION),
+                                                num_layers, head_dim)
+        self.oscar_rot_v = load_oscar_rotations(os.path.join(self.oscar_rotation_dir, OSCAR_V_ROTATION),
+                                                num_layers, head_dim)
+
+    def set_head_bits(self, head_bits):
+        """
+        kv_bits mixed: bit width per KV head for the next prefills, from a .json / .npy path or a [layers][kv heads]
+        matrix of 4 / 2 (validated against the model). Loads the OSCAR rotations the first time a head is 2-bit.
+        """
+        if self.kv_bits != "mixed":
+            raise ValueError("set_head_bits needs kv_bits mixed")
+        num_layers, num_kv_heads, _ = self._kv_shape()
+        if isinstance(head_bits, (str, os.PathLike)):
+            path = os.fspath(head_bits)
+            bits = load_head_bits(path, num_layers, num_kv_heads)
+            with open(path, "rb") as f:
+                self.head_bits_sha256 = hashlib.sha256(f.read()).hexdigest()
+            self.head_bits_path = os.path.abspath(path)
+        else:
+            bits = validate_head_bits(head_bits, num_layers, num_kv_heads)
+            self.head_bits_path = self.head_bits_sha256 = None
+        if bool((bits == 2).any()) and self.oscar_rot_k is None:
+            if not self.oscar_rotation_dir:
+                raise ValueError("2-bit heads use OSCAR: kv_bits mixed with a 2-bit head needs oscar_rotation_dir")
+            self._load_oscar_rotations()
+        self.head_bits = bits
+
+    def uses_quantizer(self, name):
+        """Whether the INT storage (or fake quantization) uses quantizer `name` for some head"""
+        if self.kv_bits == "mixed":
+            return {"kivi": 4, "oscar": 2}.get(name) in set(self.head_bits.flatten().tolist())
+        return self.kv_quantizer == name
+
     def _print(self, message):
         if self.verbose:
             print(f">>> {message}", flush=True)
@@ -867,6 +934,29 @@ class OfflineVideoEval:
 
     def _new_quant_cache(self, system_size, bits=None):
         num_layers, num_kv_heads, head_dim = self._kv_shape()
+        if self.kv_bits == "mixed" and bits is None:
+            return HeadMixKVCache(
+                num_layers=num_layers,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                head_bits=self.head_bits,
+                sys_len=system_size,
+                q_chunk=self.attn_q_chunk,
+                k_tile=self.attn_k_tile,
+                fp_elem_bytes=torch.finfo(self.model.dtype).bits // 8,
+                coverage_time_bin=self.coverage_time_bin,
+                coverage_space_block=self.coverage_space_block,
+                oscar_rot_k=self.oscar_rot_k,
+                oscar_rot_v=self.oscar_rot_v,
+                oscar_clip_k=self.oscar_clip_k,
+                oscar_clip_v=self.oscar_clip_v,
+                oscar_center_keys=self.oscar_center_keys,
+                adaptive_pooling=self.adaptive_pooling,
+                kivi_residual=self.kivi_residual,
+                kivi_group_size=self.kivi_group_size,
+                tar=self.tar,
+                van=self.van,
+            )
         return QuantizedKVCache(
             num_layers=num_layers,
             num_kv_heads=num_kv_heads,
@@ -921,6 +1011,12 @@ class OfflineVideoEval:
         if rows * cols != T:
             raise ValueError(f"frame grid {rows} x {cols} does not match {T} tokens per frame")
         cache.frame_grid = (rows, cols)
+        recorder = None
+        self.last_evict_dump = None
+        if self.dump_evict:
+            recorder = EvictionRecorder(len(cache.layers), cache.num_kv_heads, total_frames * T, system_size, T,
+                                        (rows, cols))
+            cache.set_evict_recorder(recorder)
         # Recent frames the compressions keep FP16 and take TaR queries from (kivi: raised to cover its residual);
         # the TaR allocation uses the same count
         R_fp16 = cache.fp16_recent_frames(T, R)
@@ -959,13 +1055,17 @@ class OfflineVideoEval:
                         # Room the final block leaves: only a compression right before it can fill (<= target)
                         recent = cache.fill_recent_frames(budget_pre - remaining * frame_bytes, T, R)
                         entry["fp16_fill_frames"] = recent - R_fp16 if recent != R else 0
+                    tar_share = tar_share_of_past(self.tar_ratio, target_frames, R_fp16)
+                    if isinstance(cache, HeadMixKVCache):
+                        # Each head group from its own recent FP16 frames (KIVI's residual may raise them)
+                        tar_share = functools.partial(tar_share_of_past, self.tar_ratio, target_frames)
                     entry["compressed"] = self._timed_compress(
                         cache.compress,
                         target_bytes=target,
                         token_per_frame=T,
                         recent_frames=recent,
                         method="uniform" if self.uniform_select else self.compression_method,
-                        tar_share=tar_share_of_past(self.tar_ratio, target_frames, R_fp16),
+                        tar_share=tar_share,
                     )
                     used = cache.nbytes()
                     if entry["compressed"] and used > target:
@@ -1010,6 +1110,9 @@ class OfflineVideoEval:
                 self.last_block_log.append(entry)
                 cur_frame = frame_end
 
+        if recorder is not None:
+            self.last_evict_dump = recorder.finalize(cache)
+            cache.set_evict_recorder(None)
         return cache, position_ids_full
 
     def _generation_stage(self, inputs, past_key_values, position_ids_full):
@@ -1157,7 +1260,7 @@ class OfflineVideoEval:
                 compress_time_s=self.compress_time_s,
                 compress_overhead_pct=self.compress_time_s / self.last_stats["prefill_time"] * 100,
             )
-        if self.kv_bits < 16:
+        if self.int_kv:
             log = self.last_block_log
             self.last_stats.update(
                 num_blocks=len(log),
@@ -1256,7 +1359,8 @@ class OfflineVideoEval:
         os.replace(tmp_path, path)
 
     def experiment_config(self, dataset_name):
-        quantized = min(self.kv_bits, self.kept_kv_bits) < 16 or bool(self.fake_quant_bits)
+        quantized = self.int_kv or self.kept_kv_bits < 16 or bool(self.fake_quant_bits)
+        oscar = self.uses_quantizer("oscar")
         return {
             "dataset": dataset_name,
             "model_path": self.model_path,
@@ -1268,14 +1372,14 @@ class OfflineVideoEval:
             "per_frame": self.per_frame,
             "kv_bits": self.kv_bits,
             "fake_quant_bits": self.fake_quant_bits,
-            "recent_fp16_frames": self.recent_fp16_frames if self.kv_bits < 16 or self.fake_quant_bits else None,
+            "recent_fp16_frames": self.recent_fp16_frames if self.int_kv or self.fake_quant_bits else None,
             "low_mem_prefill": self.low_mem,
             "kv_quantizer": self.kv_quantizer if quantized else None,
             "key_channel_norm": self.key_channel_norm and self.kv_quantizer == "minmax" if quantized else None,
-            "oscar_rotation_dir": self.oscar_rotation_dir if self.kv_quantizer == "oscar" else None,
-            "oscar_clip_k": self.oscar_clip_k if self.kv_quantizer == "oscar" else None,
-            "oscar_clip_v": self.oscar_clip_v if self.kv_quantizer == "oscar" else None,
-            "oscar_center_keys": self.oscar_center_keys if self.kv_quantizer == "oscar" else None,
+            "oscar_rotation_dir": self.oscar_rotation_dir if oscar else None,
+            "oscar_clip_k": self.oscar_clip_k if oscar else None,
+            "oscar_clip_v": self.oscar_clip_v if oscar else None,
+            "oscar_center_keys": self.oscar_center_keys if oscar else None,
             "kept_kv_bits": self.kept_kv_bits,
             "tar_ratio": self.tar_ratio,
             "query_ratio": self.query_ratio,
@@ -1288,14 +1392,18 @@ class OfflineVideoEval:
             "coverage_space_block": self.coverage_space_block if self.compression_method in CORE_METHODS else None,
             # Only with kivi, so that the minmax / oscar configs stay as before
             **({"kivi_group_size": self.kivi_group_size, "kivi_residual": self.kivi_residual}
-               if quantized and self.kv_quantizer == "kivi" else {}),
+               if quantized and self.uses_quantizer("kivi") else {}),
             # INT KV selection ablations (ABLATION_NOTES.md); kv_bits 4 / 2 only, so FP16 configs stay as before
             **({"tar": "on" if self.tar else "off", "van": "on" if self.van else "off",
                 "uniform_select": self.uniform_select, "selection": self.selection_label(),
                 "adaptive_pooling_effective": self.adaptive_pooling and self.van and not self.uniform_select}
-               if self.kv_bits < 16 else {}),
+               if self.int_kv else {}),
             # Only when on, so that the configs without it stay as before
             **({"equal_bytes": True} if self.equal_bytes else {}),
+            # Head-wise mixed precision only (kv_bits mixed)
+            **({"head_bits": self.head_bits.tolist(), "head_bits_path": self.head_bits_path,
+                "head_bits_sha256": self.head_bits_sha256, **head_bits_summary(self.head_bits)}
+               if self.kv_bits == "mixed" else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -1423,6 +1531,31 @@ class OfflineVideoEval:
         return final_results
 
 
+def kv_bits_arg(value):
+    """--kv_bits value: 16, 4 or 2 (int) or the string mixed"""
+    if value == "mixed":
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--kv_bits must be 16, 4, 2 or mixed, got {value!r}") from None
+
+
+def resolve_kv_args(parser, args):
+    """--kv_bits mixed needs --head_bits and no --kv_quantizer (fixed per head); --kv_quantizer defaults to minmax
+    (kivi+oscar with mixed). parser.error on a contradiction"""
+    if args.kv_bits == "mixed":
+        if args.head_bits is None:
+            parser.error("--kv_bits mixed needs --head_bits")
+        if args.kv_quantizer is not None:
+            parser.error("--kv_bits mixed fixes the quantizer per head (4: kivi, 2: oscar); do not pass --kv_quantizer")
+    elif args.head_bits is not None:
+        parser.error("--head_bits needs --kv_bits mixed")
+    if args.kv_quantizer is None:
+        args.kv_quantizer = HEADMIX_QUANTIZER if args.kv_bits == "mixed" else "minmax"
+    return args
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Offline Video Understanding Evaluation")
     parser.add_argument("--model_path", type=str, default="Qwen/Qwen2-VL-7B-Instruct",
@@ -1465,18 +1598,23 @@ def build_parser():
                         help="Verbose output")
 
     # Mixed-precision KV storage
-    parser.add_argument("--kv_bits", type=int, default=16, choices=[16, 4, 2],
+    parser.add_argument("--kv_bits", type=kv_bits_arg, default=16, choices=[16, 4, 2, "mixed"],
                         help="16: FP16 eviction (original). 4 / 2: keep the selected past tokens in INT4 / INT2 and "
                              "the recent frames in FP16; block_size / compress_frame_num become FP16-equivalent "
-                             "byte budgets before / after compression")
+                             "byte budgets before / after compression. mixed: INT path with a bit width per KV "
+                             "head from --head_bits (4: KIVI, 2: OSCAR; docs/headmix.md)")
+    parser.add_argument("--head_bits", type=str, default=None,
+                        help="With --kv_bits mixed: .json ([layers][kv heads] list, or {\"head_bits\": ...}) or .npy "
+                             "with 4 (KIVI, --kivi_group_size / --kivi_residual) or 2 (OSCAR, --oscar_rotation_dir) "
+                             "per KV head. Do not pass --kv_quantizer with it")
     parser.add_argument("--kept_kv_bits", type=int, default=16, choices=[16, 4, 2],
                         help="16: FP16 (original). 4 / 2: InfiniPot-V's FP16 eviction keeps the same tokens, but "
                              "they are stored in INT4 / INT2 (the last block too, before the question); "
                              "use with --kv_bits 16")
-    parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=list(QUANTIZERS),
-                        help="INT format: minmax (groups of 64, key channel norm), oscar (OSCAR rotation + clip) or "
-                             "kivi (KIVI: K per channel / V per token, groups of --kivi_group_size, "
-                             ">= --kivi_residual recent tokens FP16)")
+    parser.add_argument("--kv_quantizer", type=str, default=None, choices=list(QUANTIZERS),
+                        help="INT format: minmax (default; groups of 64, key channel norm), oscar (OSCAR rotation "
+                             "+ clip) or kivi (KIVI: K per channel / V per token, groups of --kivi_group_size, "
+                             ">= --kivi_residual recent tokens FP16). Not with --kv_bits mixed (fixed per head)")
     parser.add_argument("--oscar_rotation_dir", type=str, default=None,
                         help=f"Directory with {OSCAR_K_ROTATION} / {OSCAR_V_ROTATION} (scripts/oscar_calibrate.py)")
     parser.add_argument("--oscar_clip_k", type=float, default=OSCAR_CLIP_K, help="OSCAR key clip ratio (0: off)")
@@ -1564,6 +1702,7 @@ def main():
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
     if args.max_samples < 0:
         parser.error("--max_samples must be >= 0")
+    resolve_kv_args(parser, args)
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1605,6 +1744,7 @@ def main():
         uniform_select=args.uniform_select,
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
+        head_bits=args.head_bits,
     )
 
     # Load dataset
