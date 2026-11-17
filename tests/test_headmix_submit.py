@@ -7,6 +7,7 @@ syntax of the head-wise mixed-precision sbatch files (docs/headmix.md)
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,7 @@ class TestSubmitScripts(unittest.TestCase):
             f.write('parser.add_argument("--head_bits")\nparser.add_argument("--exclude_calibration_videos")\n')
         for name in ("eval_ovu_slurm.sbatch", "headmix_assign.sbatch", "headmix_sensitivity.sbatch"):
             open(os.path.join(repo, "scripts", name), "w").close()
+        shutil.copy(os.path.join(SCRIPTS, "headmix_assign.py"), os.path.join(repo, "scripts"))  # --check_report
         git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", repo], check=True)
         subprocess.run(git + ["add", "."], check=True)
@@ -91,7 +93,7 @@ class TestSubmitScripts(unittest.TestCase):
 
     def _submit(self, **env):
         return subprocess.run(["bash", os.path.join(SCRIPTS, "submit_headmix_eval.sh")], capture_output=True,
-                              text=True, check=False, env={**os.environ, "PYTHON_BIN": "/bin/true", **env})
+                              text=True, check=False, env={**os.environ, "PYTHON_BIN": sys.executable, **env})
 
     def _cmds(self, stdout):
         return [line for line in stdout.splitlines() if " sbatch " in line]
@@ -168,8 +170,15 @@ class TestSubmitScripts(unittest.TestCase):
             os.remove(os.path.join(assign, "entropy25_report.json"))
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
             self.assertNotEqual(res.returncode, 0)  # neither file nor report: an error when asked for
-            # With the assignment: 2 runs (its random control is the top25 wave's rand25)
+            # An assignment without a successful report: refused, under WAVE=all too, before anything is submitted
             open(os.path.join(assign, "headmix_entropy25.json"), "w").close()
+            for wave in ("entropy25", "all"):
+                res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE=wave)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("entropy25: invalid assignment: no report", res.stderr)
+                self.assertEqual(self._cmds(res.stdout), [])
+            # With a verified assignment: 2 runs (its random control is the top25 wave's rand25)
+            self._entropy_assignment(d, assign)
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
             cmds = self._cmds(res.stdout)
             self.assertEqual(len(cmds), 2)
@@ -178,6 +187,44 @@ class TestSubmitScripts(unittest.TestCase):
             cmds = self._cmds(res.stdout)
             self.assertEqual(len(cmds), 14)
             self.assertIn("--dependency=afterany:<headmix_top75_videomme", cmds[12])
+
+    def _entropy_assignment(self, d, assign, *extra):
+        """headmix_assign.py --rule entropy on a synthetic stage-1 table (3 videos) -> its exit code"""
+        import headmix_aggregate
+        import headmix_assign
+        from test_headmix_assign import _fake_shards
+        sens = os.path.join(d, "sens")
+        if not os.path.exists(os.path.join(sens, "sensitivity_table.csv")):
+            _fake_shards(sens, ["v0", "v1", "v2"])
+            headmix_aggregate.main(["--sens_dir", sens])
+        return headmix_assign.main(["--table", os.path.join(sens, "sensitivity_table.csv"), "--out_dir", assign,
+                                    "--rule", "entropy", "--num_videos", "3", *extra])
+
+    def test_entropy_stale_assignment(self):
+        """The reviewer's case: a successful mean-rule assignment, then the default all rule falls short. The
+        entropy25 wave must not run the old selection"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            repo, sha, assign = self._repo(d)
+            self.assertEqual(self._entropy_assignment(d, assign, "--vis_share_rule", "mean"), 0)
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(len(self._cmds(res.stdout)), 2)
+            with open(os.path.join(assign, "headmix_entropy25.json")) as f:
+                mean_assignment = f.read()
+            self.assertEqual(self._entropy_assignment(d, assign, "--vis_share_min", "0.5"), 3)  # zero candidates
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(self._cmds(res.stdout), [])
+            self.assertIn("wave skipped: fewer candidate heads", res.stdout)
+            # The old file restored next to a later successful report of another rule: refused
+            self.assertEqual(self._entropy_assignment(d, assign), 0)
+            with open(os.path.join(assign, "headmix_entropy25.json"), "w") as f:
+                f.write(mean_assignment)
+            res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="entropy25")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("invalid assignment", res.stderr)
+            self.assertIn("vis_share_rule", res.stderr)
+            self.assertEqual(self._cmds(res.stdout), [])
 
     def test_chain_with_job_ids(self):
         """Real submission path with a fake sbatch: job ids parsed, each wave waits for all jobs of the previous

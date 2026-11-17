@@ -11,7 +11,8 @@
 # shards (scripts/headmix_aggregate.py, fails if a (video, head) pair is missing) and write the six --head_bits
 # files (scripts/headmix_assign.py), then the entropy-rule file headmix_entropy25.json (--rule entropy --ratio 0.25).
 # An entropy shortfall (exit 3: fewer candidate heads than 28, entropy25_report.json says why) is not a failure of
-# this job: the top / rand waves still run, scripts/submit_headmix_eval.sh skips the entropy25 wave.
+# this job: the top / rand waves still run, scripts/submit_headmix_eval.sh skips the entropy25 wave. A
+# headmix_entropy25.json of an earlier run is renamed .stale first, so only this run's result can be submitted.
 # Chained by scripts/submit_headmix_eval.sh with STAGE1_JOB=<array job id>.
 #   sbatch --dependency=afterok:<stage-1 job> scripts/headmix_assign.sbatch
 # Environment: PYTHON_BIN, VIRTUAL_ENV, SENS_DIR, ASSIGN_DIR, METRIC (default kl_full_mean), TIEBREAK, SEED,

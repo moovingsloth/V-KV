@@ -17,7 +17,10 @@
 #   top75      headmix_top75 + headmix_rand75, x {Video-MME, MLVU}
 #   entropy25  headmix_entropy25 x {Video-MME, MLVU} (scripts/headmix_assign.py --rule entropy). Its random control is
 #              headmix_rand25 of the top25 wave (same count, same file and EXP_TAG), not run twice. Skipped, with
-#              the reason, if entropy25_report.json says "shortfall" or (WAVE=all) if the file does not exist yet
+#              the reason, if entropy25_report.json says "shortfall" or (WAVE=all) if the file does not exist yet.
+#              The file is used only if entropy25_report.json has status "ok" and matches it (headmix_assign.py
+#              --check_report: file sha256, rule settings, source table sha256); otherwise the script refuses
+#              before submitting anything
 # One run = one job with --array=0 --ntasks=4 --gpus-per-task=1 (eval_ovu_slurm.sbatch's worker mode:
 # TOTAL_SHARDS = 1 array task x 4 workers = the baselines' 4 non-overlapping video shards), so a 4-run wave takes
 # 16 GPUs (the per-user limit) and 4 of the 32 jobs a user may have submitted (array tasks count). WAVE=all submits
@@ -69,15 +72,17 @@ wave_configs() {
     esac
 }
 
-# entropy_skip_reason: why the entropy25 wave cannot run now (empty if it can)
+# entropy_skip_reason: why the entropy25 wave cannot run now (empty if it can); "invalid assignment: ..." if the file
+# is not the one a successful entropy25_report.json describes (a leftover of an earlier run)
 entropy_skip_reason() {
-    local report="$ASSIGN_DIR/entropy25_report.json"
-    if [[ -f "$ASSIGN_DIR/headmix_entropy25.json" ]]; then
-        return 0
-    elif [[ -f "$report" ]] && grep -q '"status": "shortfall"' "$report"; then
+    local report="$ASSIGN_DIR/entropy25_report.json" file="$ASSIGN_DIR/headmix_entropy25.json" why
+    if [[ -f "$report" ]] && grep -q '"status": "shortfall"' "$report"; then
         echo "fewer candidate heads than needed (not padded): $report"
+    elif [[ -f "$file" ]]; then
+        why=$("$PYTHON_BIN" scripts/headmix_assign.py --check_report "$report" --assignment "$file" 2>&1) \
+            || echo "invalid assignment: ${why:-headmix_assign.py --check_report failed}"
     else
-        echo "no $ASSIGN_DIR/headmix_entropy25.json yet (submit WAVE=entropy25 once scripts/headmix_assign.sbatch has run)"
+        echo "no $file yet (submit WAVE=entropy25 once scripts/headmix_assign.sbatch has run)"
     fi
 }
 
@@ -122,21 +127,27 @@ else
     done
 fi
 
+# The entropy25 wave's fate, decided before anything is submitted
+entropy_reason=""
+if [[ " ${WAVES[*]} " == *" entropy25 "* ]]; then
+    if [[ -n "${STAGE1_JOB:-}" ]]; then
+        entropy_reason="assignment is written by the chained job (submit WAVE=entropy25 after it)"
+    else
+        entropy_reason=$(entropy_skip_reason)
+        [[ "$entropy_reason" == invalid* ]] && die "entropy25: $entropy_reason"
+        [[ "$WAVE" == entropy25 && -n "$entropy_reason" && "$entropy_reason" != fewer* ]] \
+            && die "entropy25: $entropy_reason"
+    fi
+fi
+
 echo "commit: $(git log --oneline -1)  PYTHON_BIN=$PYTHON_BIN  ASSIGN_DIR=$ASSIGN_DIR  WAVE=$WAVE"
 ((dry)) || mkdir -p logs
 manifest="$RESULTS/submitted_eval_jobs.tsv"
 table=()
 for wave in "${WAVES[@]}"; do
     if [[ "$wave" == entropy25 ]]; then
-        reason=""
-        if [[ -n "${STAGE1_JOB:-}" ]]; then
-            reason="assignment is written by the chained job (submit WAVE=entropy25 after it)"
-        else
-            reason=$(entropy_skip_reason)
-        fi
-        if [[ -n "$reason" ]]; then
-            [[ "$WAVE" == entropy25 && "$reason" != fewer* ]] && die "entropy25: $reason"
-            echo "(entropy25) wave skipped: $reason"
+        if [[ -n "$entropy_reason" ]]; then
+            echo "(entropy25) wave skipped: $entropy_reason"
             table+=("$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' entropy25 entropy25 - 0 0 - "skipped")")
             continue
         fi

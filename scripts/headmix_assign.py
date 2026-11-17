@@ -21,10 +21,18 @@ candidates = KV heads whose video attention share is >= --vis_share_min (0.20) o
 defined on every video; ranked by the mean entropy over the videos, descending (ties: flat index ascending). The
 first round(ratio x heads) candidates (28 of 112 at 0.25) are the selected heads: 4-bit, the rest 2-bit
 (--selected_bits 2: the selected heads 2-bit, i.e. more tokens, the rest 4-bit). The random control is
-headmix_rand<pct>.json of the default rule (same count, seed 0). Writes headmix_entropy<pct>.json (_sel2bit with
---selected_bits 2) and entropy<pct>_report.json (candidates, exclusions). With fewer candidates than needed nothing
-is padded: only the report is written (status "shortfall") and the exit code is 3 (EXIT_SHORTFALL); a table without
-the calibration columns for all --num_videos videos exits 1.
+headmix_rand<pct>.json of the default rule (same count, seed 0). Writes headmix_<name>.json and <name>_report.json,
+name = entropy<pct> (entropy<pct>_sel2bit with --selected_bits 2); the report lists candidates and exclusions and,
+with status "ok", the rule settings, source table sha256 and the assignment's sha256. An earlier headmix_<name>.json
+is first renamed to .stale, so a run that does not succeed leaves none: with fewer candidates than needed nothing is
+padded, only the report is written (status "shortfall") and the exit code is 3 (EXIT_SHORTFALL); any failure (e.g. a
+table without the calibration columns for all --num_videos videos: exit 1) writes a report with status "error".
+
+    python scripts/headmix_assign.py --check_report <dir>/entropy25_report.json \
+        --assignment <dir>/headmix_entropy25.json
+
+exits 0 if the assignment may be used (status ok, same file sha256, rule settings and source table), else 1 with the
+reason; scripts/submit_headmix_eval.sh runs it before the entropy25 wave.
 """
 
 import argparse
@@ -147,19 +155,46 @@ def entropy_candidates(rows: list, vis_share_min: float, vis_share_rule: str, nu
     return candidates, excluded
 
 
-def entropy_main(args, rows: list, num_layers: int, num_kv_heads: int) -> int:
-    n = num_layers * num_kv_heads
-    k = round(n * args.ratio)
+def write_json(path: str, obj: dict):
+    with open(path + ".tmp", "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+# Fields that a successful report and its assignment must share (check_report)
+REPORT_BINDING = ("rule", "ratio", "vis_share_min", "vis_share_rule", "selected_bits", "source_table_sha256")
+
+
+def entropy_main(args) -> int:
+    """
+    --rule entropy. Before anything else an earlier headmix_<name>.json is renamed to .stale, so that only this run's
+    result can be used: on success it writes the assignment and <name>_report.json with status "ok"; on a
+    shortfall (EXIT_SHORTFALL) or any failure (re-raised) only the report, with status "shortfall" / "error"
+    """
     pct = round(args.ratio * 100)
     name = f"entropy{pct}" + ("" if args.selected_bits == 4 else "_sel2bit")
-    candidates, excluded = entropy_candidates(rows, args.vis_share_min, args.vis_share_rule, args.num_videos)
-    source = {"source_table": os.path.abspath(args.table), "source_table_sha256": sha256(args.table)}
-    report = {"rule": "entropy", "ratio": args.ratio, "needed": k, "num_heads": n, "n_candidates": len(candidates),
-              "vis_share_min": args.vis_share_min, "vis_share_rule": args.vis_share_rule,
-              "num_videos": args.num_videos, "selected_bits": args.selected_bits, "excluded": excluded,
-              "candidates": candidates, **source}
     os.makedirs(args.out_dir, exist_ok=True)
-    report_path = os.path.join(args.out_dir, f"entropy{pct}_report.json")
+    path = os.path.join(args.out_dir, f"headmix_{name}.json")
+    report_path = os.path.join(args.out_dir, f"{name}_report.json")
+    report = {"rule": "entropy", "name": name, "ratio": args.ratio, "vis_share_min": args.vis_share_min,
+              "vis_share_rule": args.vis_share_rule, "num_videos": args.num_videos,
+              "selected_bits": args.selected_bits, "source_table": os.path.abspath(args.table)}
+    if os.path.exists(path):
+        os.replace(path, path + ".stale")
+        report["invalidated"] = path + ".stale"
+        print(f"{name}: earlier {path} moved to {path}.stale")
+    try:
+        rows, num_layers, num_kv_heads = read_table(args.table)
+        report["source_table_sha256"] = sha256(args.table)
+        n = num_layers * num_kv_heads
+        k = round(n * args.ratio)
+        candidates, excluded = entropy_candidates(rows, args.vis_share_min, args.vis_share_rule, args.num_videos)
+    except (Exception, SystemExit) as e:
+        message = str(e.code) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}"
+        write_json(report_path, {**report, "status": "error", "message": message})
+        print(f"{name}: ERROR, no assignment -> {report_path}")
+        raise
+    report.update(needed=k, num_heads=n, n_candidates=len(candidates), excluded=excluded, candidates=candidates)
     if len(candidates) < k:
         report.update(status="shortfall", message=(
             f"only {len(candidates)} KV heads have video share >= {args.vis_share_min} "
@@ -167,8 +202,7 @@ def entropy_main(args, rows: list, num_layers: int, num_kv_heads: int) -> int:
             f"videos) and a defined entropy on all of them; {k} needed for ratio {args.ratio}. Not padded: no "
             f"assignment written ({excluded['vis_share']} heads below the share, {excluded['entropy_undefined']} "
             f"with undefined entropy)"))
-        with open(report_path, "w") as f:
-            json.dump(report, f, indent=1)
+        write_json(report_path, report)
         print(f"{name}: SHORTFALL {report['message']} -> {report_path}")
         return EXIT_SHORTFALL
     selected = sorted(c["flat_head"] for c in candidates[:k])
@@ -177,23 +211,53 @@ def entropy_main(args, rows: list, num_layers: int, num_kv_heads: int) -> int:
          "selected_bits": args.selected_bits, "heads_4bit": heads_4bit,
          "head_bits": bits_matrix(heads_4bit, num_layers, num_kv_heads), "n_heads_4bit": len(heads_4bit),
          "n_heads_2bit": n - len(heads_4bit), "vis_share_min": args.vis_share_min,
-         "vis_share_rule": args.vis_share_rule, "random_control": f"headmix_rand{pct}.json", **source}
+         "vis_share_rule": args.vis_share_rule, "random_control": f"headmix_rand{pct}.json",
+         "source_table": report["source_table"], "source_table_sha256": report["source_table_sha256"]}
     a["avg_kv_bits"] = (4 * a["n_heads_4bit"] + 2 * a["n_heads_2bit"]) / n
-    path = os.path.join(args.out_dir, f"headmix_{name}.json")
-    with open(path, "w") as f:
-        json.dump(a, f, indent=1)
-    report.update(status="ok", assignment=path, heads_selected=selected)
-    with open(report_path, "w") as f:
-        json.dump(report, f, indent=1)
+    write_json(path, a)
+    report.update(status="ok", assignment=path, assignment_sha256=sha256(path), heads_selected=selected)
+    write_json(report_path, report)
     print(f"{name}: {len(candidates)} candidates, {k} selected ({args.selected_bits}-bit), avg "
           f"{a['avg_kv_bits']:.2f} bits -> {path}")
     return 0
 
 
+def check_report(report_path: str, assignment_path: str) -> str:
+    """
+    Why the entropy-rule assignment must not be used ("" if it may): its report must say status "ok", name this
+    file with its sha256, and agree with it on REPORT_BINDING (rule, ratio, share threshold / rule, selected bits,
+    source table sha256)
+    """
+    if not os.path.exists(report_path):
+        return f"no report {report_path}"
+    try:
+        with open(report_path) as f:
+            report = json.load(f)
+    except (OSError, ValueError) as e:
+        return f"unreadable report {report_path}: {e}"
+    if report.get("status") != "ok":
+        return f"report {report_path} has status {report.get('status')}, no assignment is valid"
+    if not os.path.exists(assignment_path):
+        return f"no {assignment_path}"
+    try:
+        with open(assignment_path) as f:
+            a = json.load(f)
+    except (OSError, ValueError) as e:
+        return f"unreadable assignment {assignment_path}: {e}"
+    problems = []
+    if os.path.basename(report.get("assignment", "")) != os.path.basename(assignment_path):
+        problems.append(f"the report is about {report.get('assignment')}")
+    if report.get("assignment_sha256") != sha256(assignment_path):
+        problems.append("assignment_sha256 of the report != the file's")
+    problems += [f"{k}: {a.get(k)!r} in the assignment, {report.get(k)!r} in the report" for k in REPORT_BINDING
+                 if a.get(k) != report.get(k)]
+    return "; ".join(problems)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--table", required=True, help="sensitivity_table.csv of scripts/headmix_aggregate.py")
-    p.add_argument("--out_dir", required=True)
+    p.add_argument("--table", help="sensitivity_table.csv of scripts/headmix_aggregate.py (required)")
+    p.add_argument("--out_dir", help="(required)")
     p.add_argument("--metric", default="kl_full_mean")
     p.add_argument("--tiebreak", default="attn_out_mse_mean")
     p.add_argument("--seed", type=int, default=0)
@@ -206,12 +270,26 @@ def main(argv=None):
     p.add_argument("--num_videos", type=int, default=8, help="--rule entropy: calibration videos required")
     p.add_argument("--selected_bits", type=int, default=4, choices=[4, 2],
                    help="--rule entropy: bit width of the selected heads (the others get the other one)")
+    p.add_argument("--check_report", metavar="REPORT",
+                   help="only check that --assignment may be used: REPORT (<name>_report.json of --rule entropy) "
+                        "has status ok and matches it; exit 0, or 1 with the reason")
+    p.add_argument("--assignment", help="--check_report: the headmix_<name>.json to check")
     args = p.parse_args(argv)
-    rows, num_layers, num_kv_heads = read_table(args.table)
+    if args.check_report:
+        if not args.assignment:
+            p.error("--check_report needs --assignment")
+        reason = check_report(args.check_report, args.assignment)
+        if reason:
+            print(reason)
+            return 1
+        return 0
+    if not args.table or not args.out_dir:
+        p.error("--table and --out_dir are required")
     if args.rule == "entropy":
         if not 0 < args.ratio < 1:
             p.error("--ratio must be in (0, 1)")
-        return entropy_main(args, rows, num_layers, num_kv_heads)
+        return entropy_main(args)
+    rows, num_layers, num_kv_heads = read_table(args.table)
     if any(math.isnan(_value(r, args.metric)) for r in rows):
         sys.exit(f"{args.table}: NaN in {args.metric}")
     os.makedirs(args.out_dir, exist_ok=True)

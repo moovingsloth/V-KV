@@ -12,6 +12,7 @@ import csv
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -301,6 +302,72 @@ class TestAggregateAndAssign(unittest.TestCase):
                 f.writelines(lines[2:])
             with self.assertRaisesRegex(ValueError, "line 1"):
                 headmix_aggregate.main(["--sens_dir", d])
+
+    def test_entropy_invalidates_stale_assignment(self):
+        """A shortfall or a failure leaves no earlier headmix_entropy25.json behind; a successful run's report binds
+        the assignment (status ok, rule, settings, source table and assignment sha256)"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1", "v2"])
+            headmix_aggregate.main(["--sens_dir", d])
+            table = os.path.join(d, "sensitivity_table.csv")
+            out = os.path.join(d, "assign")
+            path, report = os.path.join(out, "headmix_entropy25.json"), os.path.join(out, "entropy25_report.json")
+            common = ["--table", table, "--out_dir", out, "--rule", "entropy", "--num_videos", "3"]
+            # The reviewer's case: a mean-rule assignment, then the default all rule with no candidate
+            self.assertEqual(headmix_assign.main(common + ["--vis_share_rule", "mean"]), 0)
+            self.assertEqual(headmix_assign.check_report(report, path), "")
+            with open(report) as f:
+                rep = json.load(f)
+            self.assertEqual((rep["status"], rep["rule"], rep["vis_share_rule"], rep["source_table_sha256"],
+                              rep["assignment_sha256"]),
+                             ("ok", "entropy", "mean", headmix_assign.sha256(table), headmix_assign.sha256(path)))
+            with open(path) as f:
+                mean_assignment = f.read()
+            self.assertEqual(headmix_assign.main(common + ["--vis_share_min", "0.5"]), headmix_assign.EXIT_SHORTFALL)
+            self.assertFalse(os.path.exists(path))
+            self.assertTrue(os.path.exists(path + ".stale"))
+            with open(report) as f:
+                rep = json.load(f)
+            self.assertEqual((rep["status"], rep["invalidated"]), ("shortfall", path + ".stale"))
+            self.assertIn("no assignment", headmix_assign.check_report(report, path))
+            # The stale file put back next to the shortfall report: not accepted
+            with open(path, "w") as f:
+                f.write(mean_assignment)
+            self.assertIn("status shortfall", headmix_assign.check_report(report, path))
+            # A later successful run with another rule: the old file does not match its report
+            os.remove(path)
+            self.assertEqual(headmix_assign.main(common), 0)
+            self.assertEqual(headmix_assign.check_report(report, path), "")
+            with open(path, "w") as f:
+                f.write(mean_assignment)
+            reason = headmix_assign.check_report(report, path)
+            self.assertIn("assignment_sha256", reason)
+            self.assertIn("vis_share_rule", reason)
+            # Any failure invalidates too, with an error report
+            self.assertEqual(headmix_assign.main(common), 0)
+            with self.assertRaises(SystemExit):
+                headmix_assign.main(["--table", table, "--out_dir", out, "--rule", "entropy"])  # 3 of 8 videos
+            self.assertFalse(os.path.exists(path))
+            with open(report) as f:
+                rep = json.load(f)
+            self.assertEqual(rep["status"], "error")
+            self.assertIn("3 of 8 videos", rep["message"])
+            self.assertEqual(headmix_assign.main(common), 0)
+            with self.assertRaises(FileNotFoundError):
+                headmix_assign.main(common[:1] + [os.path.join(d, "nope.csv")] + common[2:])
+            self.assertFalse(os.path.exists(path))
+            with open(report) as f:
+                self.assertIn("FileNotFoundError", json.load(f)["message"])
+            # --selected_bits 2 has its own file and report
+            self.assertEqual(headmix_assign.main(common + ["--selected_bits", "2"]), 0)
+            self.assertEqual(headmix_assign.check_report(os.path.join(out, "entropy25_sel2bit_report.json"),
+                                                         os.path.join(out, "headmix_entropy25_sel2bit.json")), "")
+            self.assertIn("status error", headmix_assign.check_report(report, path))
+            # Command-line form used by scripts/submit_headmix_eval.sh
+            res = subprocess.run([sys.executable, os.path.join(SCRIPTS, "headmix_assign.py"), "--check_report",
+                                  report, "--assignment", path], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("status error", res.stdout)
 
     def test_missing_pairs(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
