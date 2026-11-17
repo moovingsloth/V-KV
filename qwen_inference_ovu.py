@@ -508,8 +508,9 @@ class OfflineVideoEval:
                 compression step (force_keep.py), the reference for force_keep_indices_from
             force_keep_indices_from: Directory of the retained_tokens npz of a reference run with dump_keep_steps:
                 every compression keeps exactly the reference's tokens per layer and head (no TaR / VaN / pooling)
-                and kv_bits 4 / 2 quantize them (QuantKVLayer.compress_forced). Same blocks as the FP16 path; a
-                missing question or any difference from the reference raises
+                and kv_bits 4 / 2 quantize them (QuantKVLayer.compress_forced); kv_bits mixed per head group in
+                the head's format (HeadMixKVCache.compress_forced). Same blocks as the FP16 path; a missing
+                question or any difference from the reference raises
         """
         if kv_bits not in (16, 4, 2, "mixed"):
             raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
@@ -593,8 +594,9 @@ class OfflineVideoEval:
             raise ValueError("dump_keep_steps records the FP16 path's compression steps; use it with "
                              "dump_retained_tokens and kv_bits 16")
         self.dump_keep_steps = dump_keep_steps
-        if kv_bits == "mixed" and (dump_retained_tokens or force_keep_indices_from is not None):
-            raise NotImplementedError("dump_retained_tokens / force_keep_indices_from with kv_bits mixed")
+        if kv_bits == "mixed" and dump_retained_tokens:
+            raise NotImplementedError("dump_retained_tokens with kv_bits mixed (heads hold different FP16 / INT "
+                                      "splits); force_keep_indices_from checks the kept tokens itself")
         if force_keep_indices_from is not None:
             if kept_kv_bits < 16 or fake_quant_bits:
                 raise NotImplementedError("force_keep_indices_from with kept_kv_bits / fake_quant_bits")
@@ -1025,10 +1027,11 @@ class OfflineVideoEval:
                                              self.recent_fp16_frames) if self.fake_quant_bits else None)
         # dump_retained_tokens / force_keep_indices_from (FP16 cache): global positions [KV heads, cached vision
         # tokens] of the dumped (forced: all) layers' cache, in cache order (process_kv_cache's kept_indices index the
-        # same vision part). A QuantizedKVCache (forced INT run) knows its positions itself.
+        # same vision part). A QuantizedKVCache / HeadMixKVCache (forced INT run) knows its positions itself.
         replay = self.force_replay
         track = None
-        if (self.dump_retained_tokens or replay is not None) and not isinstance(past_key_values, QuantizedKVCache):
+        if (self.dump_retained_tokens or replay is not None) and not isinstance(past_key_values,
+                                                                                (QuantizedKVCache, HeadMixKVCache)):
             num_layers, num_kv_heads, _ = self._kv_shape()
             track = {l: torch.empty(num_kv_heads, 0, dtype=torch.long, device=position_ids_full.device)
                      for l in self._dump_layers(num_layers)}
@@ -1185,14 +1188,15 @@ class OfflineVideoEval:
     def _force_compress(self, past_key_values, track, frame_end, system_size, token_per_frame):
         """
         A compression step of force_keep_indices_from after the block ending at frame_end: the reference's kept
-        tokens (FP16: gathered like process_kv_cache; INT: QuantizedKVCache.compress_forced). Returns the per-layer
-        [H, k] indices into the vision tokens before the step, or None if the reference did not compress here.
+        tokens (FP16: gathered like process_kv_cache; INT: QuantizedKVCache / HeadMixKVCache.compress_forced).
+        Returns the per-layer [H, k] indices into the vision tokens before the step, or None if the reference did
+        not compress here.
         """
         out = self.force_replay.step(frame_end, self._force_positions(past_key_values, track))
         if out is None:
             return None
         keep, idx = out
-        if isinstance(past_key_values, QuantizedKVCache):
+        if isinstance(past_key_values, (QuantizedKVCache, HeadMixKVCache)):
             past_key_values.compress_forced(list(keep), token_per_frame, self.recent_fp16_frames)
         else:
             apply_kept_indices(past_key_values, system_size, idx)
@@ -2173,7 +2177,8 @@ def build_parser():
     parser.add_argument("--force_keep_indices_from", type=str, default=None,
                         help="Directory of the retained_tokens npz (or the run directory) of a --dump_keep_steps "
                              "reference run: every compression keeps exactly its tokens per layer and head (no TaR / "
-                             "VaN / pooling); with --kv_bits 4 / 2 they are stored INT. A missing question or any "
+                             "VaN / pooling); with --kv_bits 4 / 2 / mixed they are stored INT (mixed: each head in "
+                             "its own format). A missing question or any "
                              "difference raises. Per question force_keep_ok and counts in the results")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "

@@ -57,6 +57,8 @@ HeadMixKVCache (--kv_bits mixed --head_bits, docs/headmix.md) gives every KV hea
 KIVI format, 2-bit heads in OSCAR format, both real packed storage. A layer with both widths keeps one QuantKVLayer
 per width (MixedKVLayer) with the width's share of the layer's bytes and its own selection; attention runs per
 group with the group's query heads. EvictionRecorder records the InfiniPot-V score and fate of every vision token.
+compress_forced (--force_keep_indices_from) works the same way: each head group replays the reference's tokens with
+its own format's QuantKVLayer.compress_forced (docs/quantonly.md).
 """
 
 import json
@@ -1622,6 +1624,34 @@ class MixedKVLayer:
             if layer.cache.quantizer == "kivi":
                 layer.kivi_plan(target, token_per_frame, recent_frames)
 
+    def kept_positions(self) -> torch.Tensor:
+        """
+        Global positions [num_kv_heads, n] of the kept vision tokens (stored and FP16), sorted per head, in head
+        order (QuantKVLayer.kept_positions of each group). ForceKeepMismatch if the groups keep different counts
+        """
+        parts = [(heads, layer.kept_positions()) for _, heads, layer in self.groups]
+        counts = sorted({p.shape[1] for _, p in parts})
+        if len(counts) != 1:
+            raise ForceKeepMismatch(f"layer {self.layer_idx}: the head groups keep {counts} vision tokens")
+        out = parts[0][1].new_empty(self.num_kv_heads, counts[0])
+        for heads, pos in parts:
+            out[heads.to(out.device)] = pos
+        return out
+
+    def compress_forced(self, keep_pos: torch.Tensor, token_per_frame: int, recent_frames: int) -> bool:
+        """
+        --force_keep_indices_from: QuantKVLayer.compress_forced of each group with its heads' rows of keep_pos
+        [num_kv_heads, n]. Every group keeps its own format's recent FP16 frames (KIVI: raised to cover its
+        residual), exactly as a uniform cache of that format would
+        """
+        keep_pos = keep_pos.long()
+        if keep_pos.dim() != 2 or keep_pos.shape[0] != self.num_kv_heads:
+            raise ForceKeepMismatch(f"layer {self.layer_idx}: kept positions {tuple(keep_pos.shape)} for "
+                                    f"{self.num_kv_heads} heads")
+        done = [layer.compress_forced(keep_pos[heads.to(keep_pos.device)], token_per_frame, recent_frames)
+                for _, heads, layer in self.groups]
+        return any(done)
+
     def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str, tar_share) -> bool:
         """QuantKVLayer.compress per group with its byte share; tar_share: float or f(recent FP16 frames)"""
         done = []
@@ -1756,6 +1786,18 @@ class HeadMixKVCache:
             share = tar_share(layer.cache.fp16_recent_frames(token_per_frame, recent_frames)) if callable(
                 tar_share) else tar_share
             done.append(layer.compress(per_layer, token_per_frame, recent_frames, method, share))
+        return any(done)
+
+    def compress_forced(self, keep_pos, token_per_frame: int, recent_frames: int) -> bool:
+        """
+        --force_keep_indices_from with a bit width per head: keep_pos per layer [num_kv_heads, n] global positions.
+        A layer whose heads all have one bit width is that format's QuantKVLayer.compress_forced, unchanged (so
+        all-4 / all-2 give exactly the uniform KIVI / OSCAR replay); a mixed layer runs it per head group
+        (MixedKVLayer.compress_forced). Same ForceKeepMismatch checks as QuantizedKVCache.compress_forced
+        """
+        if len(keep_pos) != len(self.layers):
+            raise ForceKeepMismatch(f"kept positions for {len(keep_pos)} layers, the cache has {len(self.layers)}")
+        done = [layer.compress_forced(pos, token_per_frame, recent_frames) for layer, pos in zip(self.layers, keep_pos)]
         return any(done)
 
     def fill_recent_frames(self, *args, **kwargs):
