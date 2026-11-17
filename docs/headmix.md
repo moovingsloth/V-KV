@@ -15,12 +15,18 @@ The experiment has three stages:
 
 1. **Sensitivity** (`scripts/headmix_sensitivity.py`, 16 GPU tasks): for each KV head `h`, how much the answer
    changes when only `h` is 2-bit OSCAR and the other 111 heads are 4-bit KIVI, on the 8 MLVU OSCAR calibration
-   videos. Also dumps the InfiniPot-V eviction score of every video token for all 28 layers (baseline pass).
+   videos. The baseline pass also measures every head's video attention share and temporal entropy on those videos
+   and dumps the InfiniPot-V eviction score of every video token for all 28 layers.
 2. **Assignment** (`scripts/headmix_aggregate.py`, `scripts/headmix_assign.py`, CPU): one row per head, then
    six `--head_bits` files: the 25 / 50 / 75 % most sensitive heads 4-bit (`top25/50/75`) and the same counts
-   at random (`rand25/50/75`).
-3. **Evaluation** (`scripts/submit_headmix_eval.sh`): the six files on Video-MME and MLVU with the baseline
-   arguments plus `--kv_bits mixed --head_bits <file>` (12 runs).
+   at random (`rand25/50/75`); for the next step also `entropy25` (video heads ranked by temporal entropy).
+3. **Evaluation** (`scripts/submit_headmix_eval.sh`) in three 16-GPU waves, top50 → top25 → top75, each the
+   selected file and its random control on Video-MME (2,700 questions) and MLVU (2,156 = 2,174 without the 8
+   calibration videos), with the baseline arguments plus `--kv_bits mixed --head_bits <file>`; then entropy25.
+
+Comparisons are at the **same stored KV bytes** as the uniform 6K runs (not the same average bits): every run's
+cache is capped at the FP16 bytes of system + 46 frames, and the mixed runs fill that cap with more tokens in their
+2-bit heads (see "Same memory").
 
 ## CLI
 
@@ -43,6 +49,15 @@ python qwen_inference_ovu.py ... --kv_bits mixed --head_bits headmix_top50.json 
   coverage methods) works per head group.
 - Without `--kv_bits mixed` every flag combination behaves and writes exactly as before (the existing tests,
   including the bit-for-bit comparisons with `main`, pass unchanged).
+- `--exclude_calibration_videos N` (default 0 = off; any `--kv_bits`) leaves out the questions of the first `N`
+  OSCAR calibration videos: `oscar_calibrate.pick_videos(dataset, N)` over the whole dataset (one video per MLVU
+  task in turn, tasks sorted by name; the code now lives in `qwen_inference_ovu.calibration_items`), checked against
+  `calibration.json` of `--oscar_rotation_dir` if it lists videos (an error if they differ). Videos are matched by
+  `<task dir>/<file name>`, so data roots may differ. It is applied **after** `--num_shards` sharding, so every
+  other video stays in the shard and order it had in the baselines. MLVU with `N = 8`: 2,174 → 2,156 questions
+  (18 questions on the videos `1_plotQA/movie101_66.mp4`, `2_needle/needle_32.mp4`, `3_ego/ego_35.mp4`,
+  `4_count/count_126.mp4`, `5_order/order_126.mp4`, `6_anomaly_reco/surveil_20.mp4`,
+  `6_anomaly_reco/surveil_24.mp4`, `7_topic_reasoning/AWA-6.mp4`, the set the 11/13 aggregation excluded).
 
 Recorded outputs (with `mixed` only, so other configs are unchanged):
 
@@ -50,7 +65,12 @@ Recorded outputs (with `mixed` only, so other configs are unchanged):
 | --- | --- |
 | `results.json` `experiment_config` (kept by `merge_shards.py`) | `kv_bits: "mixed"`, `kv_quantizer: "kivi+oscar"`, `head_bits` (the matrix), `head_bits_path`, `head_bits_sha256`, `avg_kv_bits` (mean over the 112 heads), `n_heads_4bit`, `n_heads_2bit`, the KIVI fields (`kivi_group_size`, `kivi_residual`) if a head is 4-bit and the OSCAR fields if a head is 2-bit |
 | `accuracy.json` | `avg_kv_bits`, `n_heads_4bit`, `n_heads_2bit`, `head_bits_path`, `head_bits_sha256` |
-| every result row (`partial.jsonl`, `results.json`) | `kv_bytes` (all heads), `kv_bytes_4bit`, `kv_bytes_2bit`; `retained_vision_tokens_per_head`, `quant_tokens_per_head`, `fp16_tokens` as means over the 112 heads; `retained_vision_tokens_per_head_4bit` / `_2bit` (mean over the heads of that width); `retained_vision_tokens_per_kv_head` (`[28][4]`); peak memory, `inference_time`, `prefill_time`, `decode_tok_per_s` as for every run |
+| every result row (`partial.jsonl`, `results.json`) | `kv_bytes` (all heads), `kv_bytes_4bit`, `kv_bytes_2bit`; `effective_kv_bits` (and `_4bit` / `_2bit`, see "Same memory"); `retained_vision_tokens_per_head`, `quant_tokens_per_head`, `fp16_tokens` as means over the 112 heads; `retained_vision_tokens_per_head_4bit` / `_2bit` (mean over the heads of that width); `retained_vision_tokens_per_kv_head` (`[28][4]`); `max_kv_bytes_before_compress`, `kv_budget_before_compress` (the cap), `kv_budget_ok`; peak memory, `inference_time`, `prefill_time`, `decode_tok_per_s` as for every run |
+| `results.json` / `efficiency.json` `efficiency.overall` (per duration for Video-MME) | means over the questions of `effective_kv_bits(_4bit/_2bit)`, `kv_bytes_4bit/_2bit`, `retained_vision_tokens_per_head_4bit/_2bit`, `max_kv_bytes_before_compress`, `kv_budget_before_compress`; `max_kv_bytes_over_budget` (max over questions of the largest cache / cap, ≤ 1), `kv_budget_ok_all`, `retained_vision_tokens_per_kv_head` (`[28][4]`, mean kept tokens per KV head), next to the usual `kv_bytes` mean |
+
+With `--exclude_calibration_videos` (any `--kv_bits`), `experiment_config` and `accuracy.json` also hold
+`exclude_calibration_videos` (N), `excluded_videos` (sorted `<task dir>/<file>` keys) and `excluded_questions`
+(questions on them in the whole dataset; the same in every shard, so `merge_shards.py` accepts the shards).
 
 ## Storage design: what is real INT and what is not
 
@@ -92,6 +112,34 @@ What is not a single fused path, and why:
 - `equal_bytes` (`fill_recent_frames`) and `dump_positions` (`positions()`) assume one token count per layer and
   are not implemented for mixed caches.
 
+## Same memory = same stored bytes
+
+The cap of every INT run (uniform or mixed) is the FP16 cache of the original setting right before a compression:
+
+    cap = (system tokens + block_size x tokens per frame) x 28 layers x 2 (K, V) x 4 KV heads x 128 x 2 bytes
+
+`_block_wise_prefill_quant` computes it as `(system_size + block_size x T) x cache.fp16_token_bytes`, and
+`HeadMixKVCache.fp16_token_bytes` equals `QuantizedKVCache`'s, so a mixed run has exactly the cap of the INT4 / INT2 /
+FP16 6K runs (FP16 keeps at most that many tokens). The prefill raises if the cache ever exceeds it, and every
+compression must end at or below its target. The bytes compared with the cap are the real tensor sizes of
+everything the cache stores: 2- / 4-bit codes, scales and zeros (per token, per KIVI key group), the OSCAR key
+means (key centering), the KIVI live key-group ids, int32 positions, and the FP16 system, recent and KIVI-carry
+tokens. Not counted, in mixed and uniform runs alike: the OSCAR rotation matrices (model constants), selection
+bookkeeping of the last compression, and in mixed layers the constant head map (int64 head ids and their device
+copies: 4 x 8 B x (4 + 7) per mixed layer, at most 9.6 KiB per run next to ~300 MiB of KV).
+`tests/test_headmix_bytes.py` checks the cap against uniform INT4 / INT2 runs and that every tensor attribute of a
+mixed cache is either counted or in that list.
+
+`effective_kv_bits` = 8 x stored bytes / (2 x 128 x tokens stored, summed over layers and KV heads): the byte-weighted
+bits per K / V element, statistics and FP16 part included (FP16 = 16; uniform INT4 KIVI g64 and INT2 OSCAR come out
+above 4 and 2). `avg_kv_bits` is only the mean nominal width over the 112 heads.
+
+`scripts/headmix_check_bytes.py <run dir | results.json> [--baseline <run>]` recomputes the cap of every question
+from the model shape and the run's `block_size`, and exits 1 if the recorded cap differs, the largest prefill cache
+(`max_kv_bytes_before_compress`) or the final cache exceeds it, `kv_budget_ok` is false, 4-bit + 2-bit bytes ≠ total,
+a `--baseline` run (uniform INT, or FP16 through the same formula) has another cap for the same question, or there
+is nothing to check. Run it on every mixed run against its INT4 baseline (commands below).
+
 ## Stage 1: sensitivity
 
 `scripts/headmix_sensitivity.py` (CPU test: `tests/test_headmix_sensitivity.py`).
@@ -128,6 +176,27 @@ Metrics per (video, head), baseline vs variant:
 Layers before `h // 4` see identical caches in both runs (same inputs, same compressions), so `attn_out_mse` is
 the effect of head `h`'s cache alone; later layers also see the changed hidden states.
 
+### Video attention share and temporal entropy (baseline pass)
+
+In the baseline (all-4-bit) answer-prefix forward, the compressed cache of each layer is read once more for the
+question tokens (`VideoAttention`, `frame_attention_mass`), with the definitions of the 11/16 full-KV dump
+(`scripts/dump_attn_kv_maps.py` at attn-kv-maps `b9040df`, `attn.npz` `query_mean`, used for
+`data/headmix/vis_share_kvhead_1116.csv` and the 11/17 offline analysis):
+
+| quantity | definition |
+| --- | --- |
+| question tokens | every token after the last video token: `<|vision_end|>`, the question with options, the assistant prefix (the tokens of the answer-prefix forward) |
+| weights | per query head, softmax(q kᵀ x scaling) of each question token over the whole cache after that forward (system, kept video tokens dequantized, question tokens), **without a causal mask** as in the dump; mean over the question tokens, rounded to float16 per key as `query_mean` is stored |
+| video share | sum of the weights over the video tokens |
+| normalized temporal entropy | entropy in bits of the per-frame video weight divided by the video share, / log2(frames of the video) (every temporal frame of the input, 384 for 768 sampled frames, also frames the cache no longer holds); undefined if the video share is 0 |
+| KV head | mean of its 7 query heads; the entropy is undefined (None) if any of them is |
+
+Cost: two passes over the key tiles per layer (log-sum-exp, then the weights binned per frame) for the few dozen
+question tokens, a few dequantizations of a cache that already sits on the GPU; no attention matrix is kept. The
+baseline row of each video stores `video_attention`: `vis_share_kv`, `entropy_kv` ([28][4]), the same per query head
+([28][28]), `frames`, `question_tokens`, undefined counts. Unlike the 11/16 numbers (full KV, FP16) these are on the
+evaluated cache (6K, INT4 KIVI after InfiniPot-V selection).
+
 Sharding and resume: `--shard_index i --num_shards 16` takes heads `7i .. 7i + 6` (`--head_start/--head_end`
 also works). Every task recomputes the all-4 baseline of each video (deterministic; the baselines of the 16 tasks
 should agree, which `headmix_aggregate.py` checks), so the tasks are independent. Rows go to
@@ -137,6 +206,22 @@ should agree, which `headmix_aggregate.py` checks), so the tasks are independent
 
 `<OUT_DIR>` = `$OUT_DIR` or `--out_dir`, default
 `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/sensitivity/`.
+
+### Submission, log and time limit
+
+`scripts/submit_headmix_sensitivity.sh` (`EXPECTED_SHA`, `DRY_RUN`, `TEST_ONLY` as the eval submitter) creates
+`logs/` in the worktree and submits `scripts/headmix_sensitivity.sbatch`; it prints the job id for `STAGE1_JOB`. The
+log is `logs/headmix-sens-<job>_<task>.out`, relative to the submit directory as in `eval_ovu_slurm.sbatch`. SLURM
+opens it before the script runs, and `logs/` is gitignored (a fresh checkout has none), hence the `mkdir -p logs` in
+the wrapper; submitting the sbatch by hand needs the same `mkdir -p logs` first.
+
+Time limit `-t 02:00:00`, from a measured rate: each task runs 64 prefills (8 videos x (1 baseline + 7 variants)).
+The MLVU INT4 KIVI 6K pooling-on run 117403 averaged 26.33 s per question (`inference_time`, from
+`eqtok_agg_6k_pool_1113.md`), which covers the block-wise prefill (vision encoding included) and the generation but
+not the video load. Stage 1 needs only one answer-prefix forward per prefill, so 26.33 s per prefill is an upper
+bound: 64 x 26.33 s = 28 min, plus ~10 min for the model load, 8 video loads, the video-attention pass and task 0's
+eight eviction dumps ≈ 38 min. 2 h is a 3.2x margin, which also covers calibration videos up to ~1.5x slower than the MLVU mean. The 16
+tasks run in parallel (16 GPUs), so stage 1 takes ~40 min wall time once it starts.
 
 ### Eviction-score dump (`--dump_evict_scores`)
 
@@ -180,8 +265,14 @@ size of each dump and stores them in the baseline row (`evict_dump_raw_bytes`, `
   `vis_share_slot02_videomme`, `vis_share_slot03_videomme` from `data/headmix/vis_share_kvhead_1116.csv` (Qwen2-VL-7B,
   4 videos; mean of the 7 query heads of each KV head of `attn.npz` `query_mean`, from
   `/workspace/infinipot-v/figures/headbudget_20261117/scores_kvhead.csv`).
+  Then the same measured in stage 1 on the 8 calibration videos (baseline `video_attention`): `cal_vis_share_mean`,
+  `cal_vis_share_min` (over the videos), `cal_entropy_mean` (over the videos where it is defined),
+  `cal_entropy_n_defined`, `cal_n_videos`, and per video `cal_vis_share_<video>`, `cal_entropy_<video>` (empty =
+  undefined). `sensitivity_long.csv` has them per (video, head) as `cal_vis_share`, `cal_entropy`.
 - `sensitivity_table.json`: the rows plus meta: shards, videos, expected / found / missing pairs, the vis_share
-  path and sha256, baseline answer per video and whether all shards agreed, git commits.
+  path and sha256, baseline answer per video and whether all shards agreed, git commits, and
+  `calibration_video_attention` (definition, videos with / without it, frames, question tokens, the largest
+  difference between the shards' copies, which should be 0).
 
 It exits 1 if any of the 112 x 8 pairs is missing (`--allow_missing` to inspect anyway).
 
@@ -198,47 +289,106 @@ It exits 1 if any of the 112 x 8 pairs is missing (`--allow_missing` to inspect 
 
 `ASSIGN_DIR` default: `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/assign/`.
 
-## Stage 3: evaluation
+### Entropy selection (next step): `--rule entropy --ratio 0.25`
 
-`scripts/submit_headmix_eval.sh` submits `scripts/eval_ovu_slurm.sbatch` 12 times (6 files x {videomme, mlvu}) with
-the baselines' environment and arguments:
+The 11/17 offline analysis found that, among heads that look at the video, the rank of the normalized temporal
+entropy is stable across videos (Spearman 0.55–0.84 after the 0.20 share filter, 0.838 between the MLVU and Video-MME
+means), while the share itself and the middle-80 % mass are not. So:
+
+```
+python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <OUT_DIR>/sensitivity_table.csv --out_dir <ASSIGN_DIR>
+```
+
+- Candidates: KV heads whose calibration video share is ≥ 0.20 (`--vis_share_min`) on **all** 8 videos
+  (`cal_vis_share_min`) and whose entropy is defined on all 8. `--vis_share_rule mean` uses the mean share over
+  the videos instead (documented alternative, not the default). A table without the calibration columns for all
+  `--num_videos` (8) videos is an error (exit 1).
+- Ranked by `cal_entropy_mean`, descending (ties: flat index). The first round(0.25 x 112) = 28 are the selected
+  heads: **4-bit**, the other 84 2-bit (avg 2.5 bits, the same as top25 / rand25, so `rand25` is its random
+  control). `--selected_bits 2` instead gives the selected heads 2-bit (more tokens) and the rest 4-bit
+  (`headmix_entropy25_sel2bit.json`); which direction the entropy heads should go is open (see the report).
+- Output: `headmix_entropy25.json` (as the other files, plus `heads_selected`, `selected_bits`,
+  `random_control`) and `entropy25_report.json` (candidates with their entropy and share, exclusion counts).
+- **No padding.** With fewer than 28 candidates only the report is written, with `"status": "shortfall"` and the
+  reason, and the exit code is 3. (The 11/16 dump had 18 heads with share ≥ 0.20 on all of its 4 videos, so a
+  shortfall on 8 videos is possible.) `scripts/headmix_assign.sbatch` runs this after the six files and treats exit 3
+  as success; `submit_headmix_eval.sh` then skips the entropy25 wave and says why.
+
+## Stage 3: evaluation in waves
+
+`scripts/submit_headmix_eval.sh` submits `scripts/eval_ovu_slurm.sbatch` once per run with the baselines'
+environment and arguments:
 
 ```
 env PYTHON_BIN=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python \
     VIRTUAL_ENV=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv \
     MODEL=Qwen/Qwen2-VL-7B-Instruct DATASET=<videomme|mlvu> METHOD=infinipot-v BLOCK_SIZE=46 COMPRESS_FRAMES=34 \
-    MAX_FRAMES=768 EXP_TAG=headmix_<cfg>_<videomme|mlvu>_6k_pool_<shortsha> \
+    MAX_FRAMES=768 EXP_TAG=headmix_<cfg>_<videomme|mlvu2156>_6k_pool_<shortsha> \
   sbatch --parsable --export=ALL --array=0 --ntasks=4 --gpus-per-task=1 -t 30:00:00 -J ipv-6k-<tag> \
+    [--dependency=afterany:<previous wave's jobs>] \
     scripts/eval_ovu_slurm.sbatch --kv_bits mixed --head_bits <ASSIGN_DIR>/headmix_<cfg>.json --kivi_group_size 64 \
     --oscar_rotation_dir <mlvu_v8_t4096> --adaptive_pooling --video_max_pixels 0 --video_total_pixels 19267584 \
-    --query_ratio 0.125 --tar_ratio 0.5
+    --query_ratio 0.125 --tar_ratio 0.5 [--exclude_calibration_videos 8   (MLVU only)]
 ```
 
 `<mlvu_v8_t4096>` = `/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/2bit-quantization-submodule-7fe1cc/results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096`
 (the INT2 baselines' rotations). Results: `<worktree>/results/ovu/Qwen2-VL-7B-Instruct/<EXP_TAG>/`.
 
-GPU plan. Per-user limits: 16 GPUs, 32 submitted jobs (array tasks count). One job per run with `--array=0
---ntasks=4 --gpus-per-task=1` uses `eval_ovu_slurm.sbatch`'s worker mode: TOTAL_SHARDS = 1 array task x 4 workers
-= 4 shards, the same video split as the baselines' 4 array tasks x 1 worker (shard count does not change results).
-12 jobs = 12 submitted jobs and 48 GPU-shards; 4 runs (16 GPUs) run at a time. Submission order: configs `top50
-rand50 top25 rand25 top75 rand75` (the 3-bit pair first, the most informative comparison), each as Video-MME then
-MLVU, so the two benchmarks progress together and Video-MME is never behind. Chained with stage 1 the queue holds at
-most 16 + 1 + 12 = 29 jobs, under 32 if nothing else of the user is queued.
+One run = one job with `--array=0 --ntasks=4 --gpus-per-task=1`: `eval_ovu_slurm.sbatch`'s worker mode,
+TOTAL_SHARDS = 1 array task x 4 workers = 4 non-overlapping video shards, the same split as the baselines' 4 array
+tasks x 1 worker (shard count does not change results). Per-user limits are 16 GPUs and 32 submitted jobs (array
+tasks count); a run is 4 GPUs and 1 job.
+
+`WAVE=top50|top25|top75|entropy25|all` (default `all`) selects the runs:
+
+| order | wave | runs (config x dataset) | GPUs | jobs | starts | expected elapsed |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | top50 | {top50, rand50} x {Video-MME 2,700, MLVU 2,156} = 4 | 16 | 4 | at once (or afterok the assignment job) | ~4.2–4.5 h |
+| 2 | top25 | {top25, rand25} x {Video-MME, MLVU} = 4 | 16 | 4 | afterany: all 4 jobs of wave 1 | ~4.2–4.5 h |
+| 3 | top75 | {top75, rand75} x {Video-MME, MLVU} = 4 | 16 | 4 | afterany: all 4 jobs of wave 2 | ~4.2–4.5 h |
+| 4 | entropy25 | {entropy25} x {Video-MME, MLVU} = 2 (random control: rand25 of wave 2) | 8 | 2 | afterany: wave 3 | ~4.2–4.5 h |
+
+The random control of a wave has the same number of 4-bit heads, drawn with numpy seed 0 (stage 2). With
+`WAVE=all` each wave waits (`afterany`) for every job of the previous one, so at most 16 GPUs are requested at once
+and a failed run does not hold back the next wave. All waves: 14 jobs + 1 assignment job (`STAGE1_JOB`) = 15; with
+the 16 stage-1 array tasks still queued 31 ≤ 32, so nothing else of the user may be queued then. entropy25 is
+skipped with the reason if `entropy25_report.json` reports a shortfall, and under `WAVE=all` also if its file does
+not exist yet (always the case when chained on stage 1: submit `WAVE=entropy25` after the assignment job).
+`WAVE=entropy25` alone fails if neither the file nor a shortfall report exists.
+
+Expected elapsed (estimate, not measured for mixed runs): the 4 runs of a wave run in parallel, so a wave takes
+about one 4-shard run. Reference elapsed of the 6K pooling-on runs (from the 6K scheduler log, 5-minute resolution,
+including queue wait):
+
+| job | run | shards | elapsed |
+| --- | --- | --- | --- |
+| 117397 | Video-MME INT4 KIVI g64 | 4 | ~4 h 10 m |
+| 117433 | Video-MME INT2 OSCAR | 2 | ~8 h 10 m (≈ 4 h 05 m per 4 shards) |
+| 117403 | MLVU INT4 KIVI g64 | 4 | ~4 h 15 m |
+| 117348 | Video-MME FP16 | 4 | ~3 h |
+| 117383 | MLVU FP16 | 4 | ~3 h 15 m |
+| 121810–121813 | same-token-count replays (MLVU / Video-MME, INT4 / INT2) | 4 | 3 h 11 m – 3 h 24 m |
+
+A mixed run stores the INT4 / INT2 formats in the same bytes, so its prefill and attention cost should be close to
+the INT4 / INT2 runs (~4 h 05 m – 4 h 15 m), plus the per-group launch, gather and scatter overhead of the mixed
+layers (unmeasured; hence the upper end ~4.5 h). The three waves then take ~12.5–13.5 h plus queue waits, entropy25
+~4.5 h more; the 30 h limit per run is the baselines'. These are to be replaced by the measured elapsed of wave 1.
 
 The script refuses unless the worktree is at `EXPECTED_SHA`, no tracked file is modified
-(`git status --porcelain -uno`) and `PYTHON_BIN` is executable; `DRY_RUN=1` prints the commands, `TEST_ONLY=1`
-runs `sbatch --test-only`, a run whose merged `results.json` exists is skipped, submitted job ids go to
-`results/headmix_20261117/submitted_eval_jobs.tsv`.
+(`git status --porcelain -uno`) and `PYTHON_BIN` is executable; `DRY_RUN=1` prints the commands, `TEST_ONLY=1` runs
+`sbatch --test-only` without the dependencies (there are no job ids), a run whose merged `results.json` exists is
+skipped, submitted job ids go to `results/headmix_20261117/submitted_eval_jobs.tsv` (job, EXP_TAG, commit, time,
+wave). It ends with a table: wave, config, dataset, GPUs, shards, EXP_TAG, job.
 
-### Runtime (placeholders)
+### Runtime summary
 
 | stage | estimate | basis |
 | --- | --- | --- |
-| stage 1, per task | 8 videos x 8 prefills (1 baseline + 7 variants) = 64 prefills of a 768-frame MLVU video + 8 video loads | TBD: per-question `prefill_time` of the INT4 MLVU baseline 117403 x 64 (+ 8 x load). The 3 h limit assumes < 2.5 min per prefill; raise `-t` if 117403's `prefill_time` is above that |
-| stage 1, wall | 16 tasks in parallel (16 GPUs) | = one task |
+| stage 1, per task | ~38 min (limit 2 h) | 64 prefills x 26.33 s (117403 mean per-question latency) + ~10 min loads and dumps |
+| stage 1, wall | ~40 min, 16 GPUs | 16 tasks in parallel |
 | assignment | < 1 min CPU | |
-| stage 3, per run | ≈ the INT4 / INT2 baseline run time with 4 shards (≤ 30 h limit as the baselines) | TBD from 117397 / 117433 / 117403 / 117443 elapsed |
-| stage 3, wall | 12 runs, 4 at a time | ≈ 3 x one run |
+| stage 3, per wave | ~4.2–4.5 h, 16 GPUs | one 4-shard run (117397 / 117403 / 117433 elapsed above) |
+| stage 3, all waves | ~12.5–13.5 h + queue (+ ~4.5 h entropy25) | waves in sequence |
 
 ## Commands (seraph login node; paths under /data/dlehddnjs245 only)
 
@@ -247,26 +397,34 @@ cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix
 SHA=$(git rev-parse --short HEAD)                 # the commit that runs every stage
 git status --porcelain -uno                       # must print nothing
 
-# Stage 1
-mkdir -p results/headmix_20261117/sensitivity/logs
-sbatch --test-only scripts/headmix_sensitivity.sbatch
-STAGE1=$(sbatch --parsable scripts/headmix_sensitivity.sbatch)
+# Stage 1 (creates logs/, prints the job id)
+EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA TEST_ONLY=1 bash scripts/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA bash scripts/submit_headmix_sensitivity.sh          # -> STAGE1_JOB=<id>
 
-# Stages 2 + 3 chained on stage 1 (assignment job afterok stage 1, evals afterok assignment)
-EXPECTED_SHA=$SHA STAGE1_JOB=$STAGE1 DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA STAGE1_JOB=$STAGE1 bash scripts/submit_headmix_eval.sh
+# Stages 2 + 3 chained on stage 1 (assignment job afterok stage 1, wave 1 afterok assignment, waves afterany)
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> DRY_RUN=1 bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> bash scripts/submit_headmix_eval.sh
+# ... then, once the assignment job has written headmix_entropy25.json (or a shortfall report):
+EXPECTED_SHA=$SHA WAVE=entropy25 bash scripts/submit_headmix_eval.sh
 
 # ... or by hand after stage 1 finished
 PY=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python
 $PY scripts/headmix_aggregate.py --sens_dir results/headmix_20261117/sensitivity
 $PY scripts/headmix_assign.py --table results/headmix_20261117/sensitivity/sensitivity_table.csv \
     --out_dir results/headmix_20261117/assign
-EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA TEST_ONLY=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA bash scripts/submit_headmix_eval.sh
+$PY scripts/headmix_assign.py --rule entropy --ratio 0.25 \
+    --table results/headmix_20261117/sensitivity/sensitivity_table.csv --out_dir results/headmix_20261117/assign
+EXPECTED_SHA=$SHA WAVE=all DRY_RUN=1 bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA WAVE=all TEST_ONLY=1 bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA WAVE=all bash scripts/submit_headmix_eval.sh       # or WAVE=top50, then top25, top75
+
+# Same bytes as the INT4 baseline, question by question (exit 1 on any violation)
+$PY scripts/headmix_check_bytes.py results/ovu/Qwen2-VL-7B-Instruct/headmix_top50_videomme_6k_pool_$SHA \
+    --baseline /data/dlehddnjs245/projects/InfiniPot-V-wt/kivi-layer-stats/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int4_kivi_g64_6k_pool_0923788_m
 ```
 
-(`results/` is git-ignored, so outputs do not dirty the tree.)
+(`results/` and `logs/` are git-ignored, so outputs do not dirty the tree.)
 
 ## Baselines to compare
 
@@ -278,6 +436,10 @@ All Qwen2-VL-7B, 6K pooling on, the arguments above with `--kv_bits 16` / `--kv_
 | --- | --- | --- | --- | --- |
 | Video-MME | 117348 | 117397 | 117433 (2 shards) | 0923788 |
 | MLVU | 117383 | 117403 | 117443 (1 shard) | 50092c4 |
+
+The MLVU baselines ran all 2,174 questions; their 2,156-question scores (the same 8 calibration videos removed, matched
+by `<task dir>/<file>`) are in the 11/13 aggregation (`eqtok_agg_6k_pool_1113.md`, column "MLVU 2,156"), e.g. 117403:
+task mean 66.32, question mean 68.97 (1487/2156). The head-mix MLVU runs evaluate exactly those 2,156 questions.
 
 Commit differences: 50092c4 = 0923788 + per-question decode-speed logging only (no change to selection, storage
 or answers). This branch adds `--kv_bits mixed` on top of 50092c4; without it nothing changes, and all-4 / all-2
