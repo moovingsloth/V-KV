@@ -24,13 +24,14 @@ stdlib + numpy only.
 """
 
 import argparse
+import contextlib
 import csv
 import glob
 import json
 import os
 import re
 import sys
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Iterator, Optional, Tuple
 
 import numpy as np
 
@@ -161,10 +162,11 @@ def condition_rows(condition: str, runs: List[Run], splits: List[str]) -> List[d
 
 
 def sparsity_rows(condition: str, runs: List[Run], splits: List[str],
-                  per_head: bool = False) -> Tuple[List[dict], Optional[List[dict]]]:
-    """(long rows of sparsity_head_mean, per-head rows or None) of every attn_sparsity npz of the runs"""
-    rows: List[dict] = []
-    head_rows: Optional[List[dict]] = [] if per_head else None
+                  per_head: bool = False) -> Iterator[Tuple[dict, List[dict]]]:
+    """Yield (long row of sparsity_head_mean, its per-head rows or []) for every attn_sparsity npz of the runs.
+
+    A generator so millions of decode-step rows are written as they are read instead of held in memory
+    (the buffered version reached >20 GiB RSS on 512-token reason answers and was killed on the login node)."""
     for run in runs:
         duration = {str(r.get("question_id")): r.get("duration") for r in run.rows}
         for path in sorted(glob.glob(os.path.join(run.dir, "attn_sparsity", "**", "*.npz"), recursive=True)):
@@ -177,15 +179,16 @@ def sparsity_rows(condition: str, runs: List[Run], splits: List[str],
                 continue
             for step in range(mean.shape[0]):
                 for layer in range(mean.shape[1]):
-                    rows.append({"condition": condition, "split": split, "video_name": video, "question_id": qid,
-                                 "decode_step": step, "layer": layer,
-                                 "sparsity_head_mean": round(float(mean[step, layer]), 6)})
-                    if head_rows is not None and full is not None:
-                        for head in range(full.shape[2]):
-                            head_rows.append({"condition": condition, "split": split, "video_name": video,
-                                              "question_id": qid, "decode_step": step, "layer": layer,
-                                              "head": head, "sparsity": round(float(full[step, layer, head]), 6)})
-    return rows, head_rows
+                    row = {"condition": condition, "split": split, "video_name": video, "question_id": qid,
+                           "decode_step": step, "layer": layer,
+                           "sparsity_head_mean": round(float(mean[step, layer]), 6)}
+                    heads: List[dict] = []
+                    if full is not None:
+                        heads = [{"condition": condition, "split": split, "video_name": video,
+                                  "question_id": qid, "decode_step": step, "layer": layer,
+                                  "head": head, "sparsity": round(float(full[step, layer, head]), 6)}
+                                 for head in range(full.shape[2])]
+                    yield row, heads
 
 
 def fmt(v) -> str:
@@ -233,17 +236,31 @@ def main(argv=None) -> int:
         return 1
 
     rows: List[dict] = []
-    sp_rows: List[dict] = []
-    head_rows: List[dict] = []
-    for condition, runs in groups.items():
-        rows.extend(condition_rows(condition, runs, splits))
-        s_rows, h_rows = sparsity_rows(condition, runs, splits, per_head=args.sparsity_per_head_out is not None)
-        sp_rows.extend(s_rows)
-        head_rows.extend(h_rows or [])
+    for runs_condition, runs in groups.items():
+        rows.extend(condition_rows(runs_condition, runs, splits))
     write_csv(out, FIELDS, rows)
-    write_csv(sparsity_out, SPARSITY_FIELDS, sp_rows)
-    if args.sparsity_per_head_out:
-        write_csv(args.sparsity_per_head_out, SPARSITY_FIELDS[:-1] + ["head", "sparsity"], head_rows)
+    per_head = args.sparsity_per_head_out is not None
+    n_sp = 0
+    os.makedirs(os.path.dirname(os.path.abspath(sparsity_out)), exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        sp_f = stack.enter_context(open(sparsity_out, "w", newline=""))
+        sp_w = csv.DictWriter(sp_f, fieldnames=SPARSITY_FIELDS)
+        sp_w.writeheader()
+        head_fields = SPARSITY_FIELDS[:-1] + ["head", "sparsity"]
+        head_w = None
+        if per_head:
+            os.makedirs(os.path.dirname(os.path.abspath(args.sparsity_per_head_out)), exist_ok=True)
+            head_f = stack.enter_context(open(args.sparsity_per_head_out, "w", newline=""))
+            head_w = csv.DictWriter(head_f, fieldnames=head_fields)
+            head_w.writeheader()
+        for condition, runs in groups.items():
+            for row, heads in sparsity_rows(condition, runs, splits, per_head=per_head):
+                sp_w.writerow({k: fmt(row.get(k)) for k in SPARSITY_FIELDS})
+                n_sp += 1
+                if head_w is not None:
+                    for h in heads:
+                        head_w.writerow({k: fmt(h.get(k)) for k in head_fields})
+    sp_rows = range(n_sp)
     print(f"{len(rows)} summary rows -> {out}; {len(sp_rows)} sparsity rows -> {sparsity_out}")
     for r in rows:
         print("  ".join(f"{k}={fmt(r.get(k))}" for k in ("condition", "split", "n", "accuracy", "latency_s",
