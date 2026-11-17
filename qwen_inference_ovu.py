@@ -27,7 +27,9 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL,
                       HeadMixKVCache, EvictionRecorder, HEADMIX_QUANTIZER, head_bits_summary, load_head_bits,
-                      validate_head_bits)
+                      validate_head_bits, MIXED_KIVI_QUANTIZER, MIXED_2BIT_QUANTIZERS, mixed_bit_quantizer,
+                      mixed_quantizer_label, load_layer_bits, layer_bits_spec_to_tensor, layer_bits_to_head_bits,
+                      parse_layer_list)
 from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -233,6 +235,16 @@ def save_results(final_results, dataset_name, output_path):
         # Head-wise mixed precision: which heads were 4 / 2 bit (the matrix itself is in results.json)
         for key in ("avg_kv_bits", "n_heads_4bit", "n_heads_2bit", "head_bits_path", "head_bits_sha256"):
             simple_results[key] = config.get(key)
+        # Layer-wise mixed precision (--layer_bits / --high_bit_layers, docs/layermix.md): only when set
+        for key in ("mixed_2bit_quantizer", "high_bit_layers", "layer_bits_path", "layer_bits_sha256"):
+            if key in config:
+                simple_results[key] = config[key]
+    if "durations" in config:
+        # --durations: only the evaluated durations (the others have no question and would read 0)
+        for duration in ("short", "medium", "long"):
+            if duration not in config["durations"]:
+                simple_results.pop(duration, None)
+        simple_results["durations"] = config["durations"]
     if "excluded_videos" in config:
         # --exclude_calibration_videos: the questions left out of these numbers
         for key in ("exclude_calibration_videos", "excluded_videos", "excluded_questions"):
@@ -383,7 +395,8 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False, head_bits=None):
+                 compress_timer=True, equal_bytes=False, head_bits=None, layer_bits=None,
+                 mixed_2bit_quantizer="oscar"):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -451,22 +464,37 @@ class OfflineVideoEval:
             head_bits: kv_bits "mixed" only: path of a .json / .npy file or a [layers][kv heads] matrix of 4 / 2.
                 4-bit heads are KIVI (kivi_group_size, kivi_residual), 2-bit heads OSCAR (oscar_rotation_dir and
                 the oscar_* options); kv_quantizer must be left at its default
+            layer_bits: kv_bits "mixed" only, instead of head_bits: one bit width (4 / 2) per decoder layer, given to
+                every KV head of the layer (docs/layermix.md). A .json path, a [layers] list, or a dict
+                {"layer_bits": [...]} / {"high_bit_layers": [...], "high_bits": 4, "low_bits": 2}
+            mixed_2bit_quantizer: kv_bits "mixed" only: INT format of the 2-bit heads, "oscar" (default, headmix) or
+                "kivi" (every head KIVI with kivi_group_size / kivi_residual; no oscar_rotation_dir needed)
         """
         if kv_bits not in (16, 4, 2, "mixed"):
             raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
+        if mixed_2bit_quantizer not in MIXED_2BIT_QUANTIZERS:
+            raise ValueError(f"mixed_2bit_quantizer must be one of {', '.join(MIXED_2BIT_QUANTIZERS)}, "
+                             f"got {mixed_2bit_quantizer}")
         if kv_bits == "mixed":
-            if head_bits is None:
-                raise ValueError("kv_bits mixed needs head_bits (a bit width per KV head)")
-            if kv_quantizer not in ("minmax", HEADMIX_QUANTIZER):
-                raise ValueError(f"kv_bits mixed fixes the quantizer per head (4: kivi, 2: oscar); leave kv_quantizer "
-                                 f"at its default, got {kv_quantizer}")
+            if head_bits is None and layer_bits is None:
+                raise ValueError("kv_bits mixed needs head_bits (a bit width per KV head) or layer_bits")
+            if head_bits is not None and layer_bits is not None:
+                raise ValueError("head_bits and layer_bits are exclusive; give one")
+            label = mixed_quantizer_label(mixed_2bit_quantizer)
+            if kv_quantizer not in ("minmax", label):
+                raise ValueError(f"kv_bits mixed fixes the quantizer per head (4: kivi, 2: {mixed_2bit_quantizer}); "
+                                 f"leave kv_quantizer at its default, got {kv_quantizer}")
             if equal_bytes or dump_positions:
                 raise NotImplementedError("equal_bytes and dump_positions are not supported with kv_bits mixed")
-            kv_quantizer = HEADMIX_QUANTIZER
+            kv_quantizer = label
         elif head_bits is not None:
             raise ValueError("head_bits needs kv_bits mixed")
-        elif kv_quantizer == HEADMIX_QUANTIZER:
-            raise ValueError(f"kv_quantizer {HEADMIX_QUANTIZER} is set by kv_bits mixed")
+        elif layer_bits is not None:
+            raise ValueError("layer_bits needs kv_bits mixed")
+        elif mixed_2bit_quantizer != "oscar":
+            raise ValueError("mixed_2bit_quantizer needs kv_bits mixed")
+        elif kv_quantizer in (HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER):
+            raise ValueError(f"kv_quantizer {kv_quantizer} is set by kv_bits mixed")
         int_kv = kv_bits != 16  # the INT KV storage path (QuantizedKVCache / HeadMixKVCache)
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
@@ -492,11 +520,11 @@ class OfflineVideoEval:
             raise ValueError("fake_quant_bits simulates quantization in the FP16 path; use it with kv_bits 16")
         if fake_quant_bits and kept_kv_bits < 16:
             raise ValueError("fake_quant_bits and kept_kv_bits both quantize the FP16 eviction path; use one")
-        if kv_quantizer not in QUANTIZERS + (HEADMIX_QUANTIZER,):
+        if kv_quantizer not in QUANTIZERS + (HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER):
             raise ValueError(f"kv_quantizer must be one of {', '.join(QUANTIZERS)}, got {kv_quantizer}")
         if kv_quantizer == "kivi" and (kept_kv_bits < 16 or fake_quant_bits):
             raise NotImplementedError("kv_quantizer kivi supports the INT storage (kv_bits 4 / 2) only")
-        if kivi_group_size != KIVI_GROUP and kv_quantizer not in ("kivi", HEADMIX_QUANTIZER):
+        if kivi_group_size != KIVI_GROUP and kv_quantizer not in ("kivi", HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER):
             raise ValueError(f"kivi_group_size applies to kv_quantizer kivi only, got {kv_quantizer}")
         if kivi_group_size < 1:
             raise ValueError(f"kivi_group_size must be positive, got {kivi_group_size}")
@@ -523,6 +551,11 @@ class OfflineVideoEval:
         self.int_kv = int_kv
         # kv_bits mixed: [layers, kv heads] bits (set_head_bits), its file and sha256
         self.head_bits = self.head_bits_path = self.head_bits_sha256 = None
+        # kv_bits mixed with layer_bits: [layers] bits (set_layer_bits), its file and sha256; 2-bit INT format
+        self.layer_bits = self.layer_bits_path = self.layer_bits_sha256 = None
+        self.mixed_2bit_quantizer = mixed_2bit_quantizer
+        # --durations (Video-MME): the durations kept before sharding, recorded in the config (set by main)
+        self.duration_filter = None
         # --exclude_calibration_videos: {"exclude_calibration_videos", "excluded_videos", "excluded_questions"} of
         # the whole dataset (set by main; the same in every shard), recorded in the config and accuracy.json
         self.excluded = None
@@ -573,7 +606,10 @@ class OfflineVideoEval:
         if self.kv_quantizer == "oscar":
             self._load_oscar_rotations()
         if kv_bits == "mixed":
-            self.set_head_bits(head_bits)
+            if layer_bits is not None:
+                self.set_layer_bits(layer_bits)
+            else:
+                self.set_head_bits(head_bits)
         self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
     def _load_oscar_rotations(self):
@@ -600,16 +636,36 @@ class OfflineVideoEval:
         else:
             bits = validate_head_bits(head_bits, num_layers, num_kv_heads)
             self.head_bits_path = self.head_bits_sha256 = None
-        if bool((bits == 2).any()) and self.oscar_rot_k is None:
+        if self.mixed_2bit_quantizer == "oscar" and bool((bits == 2).any()) and self.oscar_rot_k is None:
             if not self.oscar_rotation_dir:
                 raise ValueError("2-bit heads use OSCAR: kv_bits mixed with a 2-bit head needs oscar_rotation_dir")
             self._load_oscar_rotations()
         self.head_bits = bits
 
+    def set_layer_bits(self, layer_bits):
+        """
+        kv_bits mixed, layer-wise: one bit width per decoder layer (docs/layermix.md) from a .json path, a [layers]
+        list or a {"layer_bits"} / {"high_bit_layers", "high_bits", "low_bits"} dict; every KV head of a layer gets
+        the layer's width (set_head_bits with the expanded [layers, kv heads] matrix)
+        """
+        num_layers, num_kv_heads, _ = self._kv_shape()
+        path = sha = None
+        if isinstance(layer_bits, (str, os.PathLike)):
+            path = os.fspath(layer_bits)
+            bits = load_layer_bits(path, num_layers)
+            with open(path, "rb") as f:
+                sha = hashlib.sha256(f.read()).hexdigest()
+            path = os.path.abspath(path)
+        else:
+            bits = layer_bits_spec_to_tensor(layer_bits, num_layers)
+        self.set_head_bits(layer_bits_to_head_bits(bits, num_kv_heads))
+        self.layer_bits, self.layer_bits_path, self.layer_bits_sha256 = bits, path, sha
+
     def uses_quantizer(self, name):
         """Whether the INT storage (or fake quantization) uses quantizer `name` for some head"""
         if self.kv_bits == "mixed":
-            return {"kivi": 4, "oscar": 2}.get(name) in set(self.head_bits.flatten().tolist())
+            present = set(self.head_bits.flatten().tolist())
+            return any(mixed_bit_quantizer(self.mixed_2bit_quantizer)[b] == name for b in present)
         return self.kv_quantizer == name
 
     def _print(self, message):
@@ -1016,6 +1072,7 @@ class OfflineVideoEval:
                 num_kv_heads=num_kv_heads,
                 head_dim=head_dim,
                 head_bits=self.head_bits,
+                two_bit_quantizer=self.mixed_2bit_quantizer,
                 sys_len=system_size,
                 q_chunk=self.attn_q_chunk,
                 k_tile=self.attn_k_tile,
@@ -1482,6 +1539,15 @@ class OfflineVideoEval:
             **({"head_bits": self.head_bits.tolist(), "head_bits_path": self.head_bits_path,
                 "head_bits_sha256": self.head_bits_sha256, **head_bits_summary(self.head_bits)}
                if self.kv_bits == "mixed" else {}),
+            # Layer-wise mixed precision only (layer_bits), so that the head-wise configs stay as before
+            **({"mixed_2bit_quantizer": self.mixed_2bit_quantizer, "layer_bits": self.layer_bits.tolist(),
+                "high_bit_layers": [i for i, b in enumerate(self.layer_bits.tolist()) if b == 4],
+                "layer_bits_path": self.layer_bits_path, "layer_bits_sha256": self.layer_bits_sha256}
+               if self.layer_bits is not None else {}),
+            **({"mixed_2bit_quantizer": self.mixed_2bit_quantizer}
+               if self.layer_bits is None and self.mixed_2bit_quantizer != "oscar" else {}),
+            # Only with --durations, so that the configs without it stay as before
+            **({"durations": self.duration_filter} if self.duration_filter else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -1620,17 +1686,41 @@ def kv_bits_arg(value):
 
 
 def resolve_kv_args(parser, args):
-    """--kv_bits mixed needs --head_bits and no --kv_quantizer (fixed per head); --kv_quantizer defaults to minmax
-    (kivi+oscar with mixed). parser.error on a contradiction"""
+    """--kv_bits mixed needs one of --head_bits / --layer_bits / --high_bit_layers and no --kv_quantizer (fixed per
+    head); --kv_quantizer defaults to minmax (kivi+oscar, or kivi-mixed with --mixed_2bit_quantizer kivi, with mixed).
+    --high_bit_layers becomes args.layer_bits = {"high_bit_layers", "high_bits", "low_bits"}. parser.error on a
+    contradiction"""
+    sources = [name for name, value in (("--head_bits", args.head_bits), ("--layer_bits", args.layer_bits),
+                                         ("--high_bit_layers", args.high_bit_layers)) if value is not None]
     if args.kv_bits == "mixed":
-        if args.head_bits is None:
-            parser.error("--kv_bits mixed needs --head_bits")
+        if not sources:
+            parser.error("--kv_bits mixed needs --head_bits, --layer_bits or --high_bit_layers")
+        if len(sources) > 1:
+            parser.error(f"give one of {' / '.join(sources)}")
         if args.kv_quantizer is not None:
-            parser.error("--kv_bits mixed fixes the quantizer per head (4: kivi, 2: oscar); do not pass --kv_quantizer")
-    elif args.head_bits is not None:
-        parser.error("--head_bits needs --kv_bits mixed")
+            parser.error("--kv_bits mixed fixes the quantizer per head (4: kivi, 2: --mixed_2bit_quantizer); "
+                         "do not pass --kv_quantizer")
+    else:
+        if sources:
+            parser.error(f"{sources[0]} needs --kv_bits mixed")
+        if args.mixed_2bit_quantizer != "oscar":
+            parser.error("--mixed_2bit_quantizer needs --kv_bits mixed")
+    if args.high_bit_layers is not None:
+        try:
+            layers = parse_layer_list(args.high_bit_layers)
+        except ValueError as e:
+            parser.error(f"--high_bit_layers: {e}")
+        args.layer_bits = {"high_bit_layers": layers, "high_bits": args.high_bits, "low_bits": args.low_bits}
+    if args.durations is not None:
+        if args.dataset != "videomme":
+            parser.error("--durations applies to --dataset videomme")
+        durations = [d.strip() for d in args.durations.split(",") if d.strip()]
+        bad = sorted(set(durations) - {"short", "medium", "long"})
+        if bad or not durations:
+            parser.error(f"--durations must list short / medium / long, got {args.durations!r}")
+        args.durations = sorted(set(durations), key=["short", "medium", "long"].index)
     if args.kv_quantizer is None:
-        args.kv_quantizer = HEADMIX_QUANTIZER if args.kv_bits == "mixed" else "minmax"
+        args.kv_quantizer = mixed_quantizer_label(args.mixed_2bit_quantizer) if args.kv_bits == "mixed" else "minmax"
     return args
 
 
@@ -1685,6 +1775,19 @@ def build_parser():
                         help="With --kv_bits mixed: .json ([layers][kv heads] list, or {\"head_bits\": ...}) or .npy "
                              "with 4 (KIVI, --kivi_group_size / --kivi_residual) or 2 (OSCAR, --oscar_rotation_dir) "
                              "per KV head. Do not pass --kv_quantizer with it")
+    parser.add_argument("--layer_bits", type=str, default=None,
+                        help="With --kv_bits mixed, instead of --head_bits: .json with one bit width (4 / 2) per "
+                             "decoder layer ([layers] list, {\"layer_bits\": [...]} or {\"high_bit_layers\": "
+                             "[...], \"high_bits\": 4, \"low_bits\": 2}); every KV head of a layer gets it "
+                             "(docs/layermix.md, configs/layermix/)")
+    parser.add_argument("--high_bit_layers", type=str, default=None,
+                        help="With --kv_bits mixed: comma-separated layers at --high_bits, the rest at --low_bits "
+                             "(same as a --layer_bits file with high_bit_layers)")
+    parser.add_argument("--high_bits", type=int, default=4, choices=[4, 2], help="Bits of --high_bit_layers")
+    parser.add_argument("--low_bits", type=int, default=2, choices=[4, 2], help="Bits of the other layers")
+    parser.add_argument("--mixed_2bit_quantizer", type=str, default="oscar", choices=list(MIXED_2BIT_QUANTIZERS),
+                        help="With --kv_bits mixed: INT format of the 2-bit heads / layers. oscar (default, "
+                             "headmix; needs --oscar_rotation_dir) or kivi (all heads KIVI, --kivi_group_size)")
     parser.add_argument("--kept_kv_bits", type=int, default=16, choices=[16, 4, 2],
                         help="16: FP16 (original). 4 / 2: InfiniPot-V's FP16 eviction keeps the same tokens, but "
                              "they are stored in INT4 / INT2 (the last block too, before the question); "
@@ -1768,6 +1871,9 @@ def build_parser():
                              "pick_videos over the whole dataset; MLVU 8 videos: 2,174 -> 2,156 questions), checked "
                              "against calibration.json of --oscar_rotation_dir if it has one. Applied after "
                              "sharding, so every other video stays in its shard and order. 0: off")
+    parser.add_argument("--durations", type=str, default=None,
+                        help="Video-MME only: comma-separated durations to keep (short, medium, long), applied "
+                             "before --video_list and sharding (e.g. --durations long --num_shards 4)")
     parser.add_argument("--num_shards", type=int, default=1,
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
@@ -1830,6 +1936,8 @@ def main():
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
         head_bits=args.head_bits,
+        layer_bits=args.layer_bits,
+        mixed_2bit_quantizer=args.mixed_2bit_quantizer,
     )
 
     # Load dataset
@@ -1842,6 +1950,13 @@ def main():
         evaluator.excluded = {"exclude_calibration_videos": args.exclude_calibration_videos,
                               "excluded_videos": excluded, "excluded_questions": n_questions}
         print(f"Excluding {n_questions} questions of the {len(excluded)} calibration videos: {', '.join(excluded)}")
+    if args.durations:
+        total = len(dataset)
+        dataset.data = [item for item in dataset.data if item.get("duration") in args.durations]
+        evaluator.duration_filter = list(args.durations)
+        print(f"Durations {','.join(args.durations)}: {len(dataset)} of {total} samples")
+        if not dataset.data:
+            raise SystemExit(f"--durations {','.join(args.durations)} matches no sample of {args.dataset}")
     if args.video_list:
         total = len(dataset)
         dataset.data, missing = filter_by_video_list(dataset.data, read_video_list(args.video_list))

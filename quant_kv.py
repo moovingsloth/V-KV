@@ -1239,6 +1239,22 @@ def tar_share_of_past(tar_ratio: float, compress_frames: float, recent_frames: i
 
 HEAD_BITS_QUANTIZER = {4: "kivi", 2: "oscar"}  # bit width of a KV head -> its INT format
 HEADMIX_QUANTIZER = "kivi+oscar"  # kv_quantizer label of a head-wise mixed cache
+# --mixed_2bit_quantizer kivi (layer-wise mixed precision, docs/layermix.md): 2-bit heads in KIVI format too
+MIXED_KIVI_QUANTIZER = "kivi-mixed"  # kv_quantizer label of a mixed cache whose 4- and 2-bit heads are all KIVI
+MIXED_2BIT_QUANTIZERS = ("oscar", "kivi")
+
+
+def mixed_bit_quantizer(two_bit: str = "oscar") -> dict:
+    """bit width -> INT format of a mixed cache: 4-bit heads KIVI, 2-bit heads `two_bit` (oscar or kivi)"""
+    if two_bit not in MIXED_2BIT_QUANTIZERS:
+        raise ValueError(f"mixed_2bit_quantizer must be one of {', '.join(MIXED_2BIT_QUANTIZERS)}, got {two_bit}")
+    return {4: "kivi", 2: two_bit}
+
+
+def mixed_quantizer_label(two_bit: str = "oscar") -> str:
+    """kv_quantizer label of a mixed cache: kivi+oscar (head-wise default) or kivi-mixed (all KIVI)"""
+    mixed_bit_quantizer(two_bit)
+    return HEADMIX_QUANTIZER if two_bit == "oscar" else MIXED_KIVI_QUANTIZER
 
 
 def validate_head_bits(raw, num_layers: int, num_kv_heads: int, source: str = "head_bits") -> torch.Tensor:
@@ -1279,6 +1295,83 @@ def load_head_bits(path: str, num_layers: int, num_kv_heads: int) -> torch.Tenso
     else:
         raise ValueError(f"head_bits file must be .json or .npy, got {path}")
     return validate_head_bits(raw, num_layers, num_kv_heads, source=path)
+
+
+def validate_layer_bits(raw, num_layers: int, source: str = "layer_bits") -> torch.Tensor:
+    """[num_layers] bits in {4, 2} (list, array or tensor) -> int64 tensor; ValueError otherwise"""
+    expect = f"a list of {num_layers} bit widths (4 / 2), one per decoder layer"
+    try:
+        bits = torch.as_tensor(raw)
+    except (TypeError, ValueError, RuntimeError) as e:
+        raise ValueError(f"{source}: layer_bits must be {expect} ({e})") from None
+    if bits.dtype == torch.bool or bits.is_complex() or tuple(bits.shape) != (num_layers,):
+        raise ValueError(f"{source}: layer_bits must be {expect}, got shape {list(bits.shape)} dtype {bits.dtype}")
+    if bits.is_floating_point() and not bool((bits == bits.round()).all()):
+        raise ValueError(f"{source}: layer_bits must be integers, got {bits.unique().tolist()}")
+    bits = bits.to(torch.int64)
+    bad = sorted(set(bits.unique().tolist()) - set(HEAD_BITS_QUANTIZER))
+    if bad:
+        raise ValueError(f"{source}: layer_bits values must be 4 or 2, got {bad}")
+    return bits
+
+
+def parse_layer_list(text) -> list:
+    """'1,2,3' / [1, 2, 3] -> sorted unique layer indices; ValueError on a non-integer or a duplicate"""
+    items = [t.strip() for t in text.split(",") if t.strip()] if isinstance(text, str) else list(text)
+    try:
+        layers = [int(t) for t in items]
+    except (TypeError, ValueError):
+        raise ValueError(f"layer list must be integers, got {text!r}") from None
+    if len(set(layers)) != len(layers):
+        raise ValueError(f"layer list has duplicates: {text!r}")
+    return sorted(layers)
+
+
+def layer_bits_from_high_layers(high_layers, num_layers: int, high_bits: int = 4, low_bits: int = 2,
+                                source: str = "high_bit_layers") -> torch.Tensor:
+    """high_bits on the listed layers, low_bits on every other layer -> validated [num_layers] tensor"""
+    layers = parse_layer_list(high_layers)
+    out = [i for i in layers if not 0 <= i < num_layers]
+    if out:
+        raise ValueError(f"{source}: layers {out} out of range 0..{num_layers - 1}")
+    raw = [high_bits if i in set(layers) else low_bits for i in range(num_layers)]
+    return validate_layer_bits(raw, num_layers, source=source)
+
+
+def layer_bits_spec_to_tensor(raw, num_layers: int, source: str = "layer_bits") -> torch.Tensor:
+    """
+    A layer-bit spec -> validated [num_layers] tensor. Spec: a list of num_layers bits, {"layer_bits": [...]} or
+    {"high_bit_layers": [...] or "1,2,..", "high_bits": 4, "low_bits": 2}, or both (they must agree); other keys
+    are metadata and ignored
+    """
+    if isinstance(raw, dict):
+        if "layer_bits" in raw:
+            bits = validate_layer_bits(raw["layer_bits"], num_layers, source=source)
+            if "high_bit_layers" in raw:  # both (configs/layermix/*.json): they must agree
+                other = layer_bits_from_high_layers(raw["high_bit_layers"], num_layers, int(raw.get("high_bits", 4)),
+                                                    int(raw.get("low_bits", 2)), source=source)
+                if not torch.equal(bits, other):
+                    raise ValueError(f"{source}: layer_bits and high_bit_layers disagree")
+            return bits
+        if "high_bit_layers" in raw:
+            return layer_bits_from_high_layers(raw["high_bit_layers"], num_layers, int(raw.get("high_bits", 4)),
+                                               int(raw.get("low_bits", 2)), source=source)
+        raise ValueError(f"{source}: a layer-bit object needs a 'layer_bits' or 'high_bit_layers' key")
+    return validate_layer_bits(raw, num_layers, source=source)
+
+
+def load_layer_bits(path: str, num_layers: int) -> torch.Tensor:
+    """layer_bits from a .json file (see layer_bits_spec_to_tensor) -> validated [num_layers] int64 tensor"""
+    if not path.endswith(".json"):
+        raise ValueError(f"layer_bits file must be .json, got {path}")
+    with open(path) as f:
+        raw = json.load(f)
+    return layer_bits_spec_to_tensor(raw, num_layers, source=path)
+
+
+def layer_bits_to_head_bits(layer_bits: torch.Tensor, num_kv_heads: int) -> torch.Tensor:
+    """[num_layers] -> [num_layers, num_kv_heads]: every KV head of a layer gets the layer's bit width"""
+    return layer_bits.view(-1, 1).expand(-1, num_kv_heads).clone()
 
 
 def effective_kv_bits(kv_bytes: int, stored_tokens: int, head_dim: int) -> Optional[float]:
@@ -1381,18 +1474,23 @@ class HeadMixKVCache:
     is_compileable = False
 
     def __init__(self, num_layers: int, num_kv_heads: int, head_dim: int, head_bits, sys_len: int,
-                 oscar_rot_k: Optional[torch.Tensor] = None, oscar_rot_v: Optional[torch.Tensor] = None, **kwargs):
+                 oscar_rot_k: Optional[torch.Tensor] = None, oscar_rot_v: Optional[torch.Tensor] = None,
+                 two_bit_quantizer: str = "oscar", **kwargs):
         """
         head_bits: [num_layers, num_kv_heads] in {4, 2}. oscar_rot_k / oscar_rot_v: OSCAR rotations, needed if any
         head is 2-bit. kwargs: the other QuantizedKVCache options (kivi_group_size, kivi_residual for the KIVI heads;
         oscar_clip_k / _v, oscar_center_keys for the OSCAR heads; the rest for both). quantizer / bits are fixed by
-        head_bits.
+        head_bits. two_bit_quantizer: INT format of the 2-bit heads, "oscar" (default) or "kivi" (then every head is
+        KIVI and no rotations are needed; layer-wise mixed precision, docs/layermix.md).
         """
         for name in ("quantizer", "bits"):
             if name in kwargs:
                 raise ValueError(f"HeadMixKVCache: {name} is fixed per head by head_bits")
         bits = validate_head_bits(head_bits, num_layers, num_kv_heads)
-        if bool((bits == 2).any()) and (oscar_rot_k is None or oscar_rot_v is None):
+        self.bit_quantizer = mixed_bit_quantizer(two_bit_quantizer)
+        self.quantizer_label = mixed_quantizer_label(two_bit_quantizer)
+        if (two_bit_quantizer == "oscar" and bool((bits == 2).any())
+                and (oscar_rot_k is None or oscar_rot_v is None)):
             raise ValueError("2-bit heads use OSCAR: HeadMixKVCache needs oscar_rot_k and oscar_rot_v")
         self.head_bits = bits
         self.num_kv_heads, self.head_dim, self.sys_len = num_kv_heads, head_dim, sys_len
@@ -1401,7 +1499,7 @@ class HeadMixKVCache:
 
         def group_cache(b: int, n_heads: int) -> QuantizedKVCache:
             if (b, n_heads) not in self.group_caches:
-                quantizer = HEAD_BITS_QUANTIZER[b]
+                quantizer = self.bit_quantizer[b]
                 rot = {"oscar_rot_k": oscar_rot_k, "oscar_rot_v": oscar_rot_v} if quantizer == "oscar" else {}
                 self.group_caches[(b, n_heads)] = QuantizedKVCache(num_layers, n_heads, head_dim, b, sys_len,
                                                                    quantizer=quantizer, **rot, **kwargs)
@@ -1518,7 +1616,7 @@ class HeadMixKVCache:
         stored = n_fp + n_quant
         stats = {
             "kv_bits": "mixed",
-            "kv_quantizer": HEADMIX_QUANTIZER,
+            "kv_quantizer": self.quantizer_label,
             **head_bits_summary(self.head_bits),
             "system_tokens": int(n_sys[0, 0]),
             "fp16_tokens": float(n_fp.double().mean()),
