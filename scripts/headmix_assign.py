@@ -11,7 +11,16 @@ Writes six --head_bits files and assign_summary.csv:
                                default 0), then rng.choice(num_heads, n, replace=False) for 25, 50, 75 % in that
                                order. One generator, three draws: the three sets are independent (not nested)
 Each file: head_bits [layers][kv heads], avg_kv_bits, n_heads_4bit, n_heads_2bit, ratio, rule, heads_4bit (flat
-indices = layer * num_kv_heads + kv_head), metric / tiebreak or seed, source table path and sha256.
+indices = layer * num_kv_heads + kv_head), metric / tiebreak and the source table path and sha256 (top), or seed and
+draw (rand: no table field, the draw does not depend on the table). A rand file that already exists is not rewritten
+(queued eval jobs may read it): it is kept if it has the same heads, otherwise the script exits before writing
+anything.
+
+    python scripts/headmix_assign.py --rule random --out_dir <assign_dir> [--seed 0]
+
+Writes only headmix_rand{25,50,75}.json, byte-identical to the files of the default rule with the same seed (one
+function writes both), for a 28 x 4 model (--num_layers / --num_kv_heads). Needs no stage-1 table, so the random
+controls can be evaluated before stage 1 has finished.
 
     python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <...>/sensitivity_table.csv --out_dir <...>
 
@@ -98,31 +107,71 @@ def bits_matrix(heads_4bit, num_layers: int, num_kv_heads: int) -> list:
     return bits.tolist()
 
 
+def _finish(a: dict, name: str, num_layers: int, num_kv_heads: int) -> dict:
+    n = num_layers * num_kv_heads
+    a["ratio"] = len(a["heads_4bit"]) / n
+    a["head_bits"] = bits_matrix(a["heads_4bit"], num_layers, num_kv_heads)
+    a["n_heads_4bit"] = len(a["heads_4bit"])
+    a["n_heads_2bit"] = n - a["n_heads_4bit"]
+    a["avg_kv_bits"] = (4 * a["n_heads_4bit"] + 2 * a["n_heads_2bit"]) / n
+    a["name"] = name
+    return a
+
+
+def random_assignments(num_layers: int, num_kv_heads: int, seed: int) -> dict:
+    """rand25 / rand50 / rand75: one default_rng(seed), drawn in RATIOS order. Independent of the sensitivity table"""
+    n = num_layers * num_kv_heads
+    rng = np.random.default_rng(seed)
+    out = {}
+    for i, ratio in enumerate(RATIOS):
+        k = round(n * ratio)
+        pick = sorted(int(h) for h in rng.choice(n, size=k, replace=False))
+        a = {"rule": "random", "seed": seed, "draw": f"default_rng({seed}).choice({n}, {k}, replace=False), "
+             f"draw {i + 1} of 3", "heads_4bit": pick}
+        out[f"rand{round(ratio * 100)}"] = _finish(a, f"rand{round(ratio * 100)}", num_layers, num_kv_heads)
+    return out
+
+
 def assignments(rows: list, num_layers: int, num_kv_heads: int, metric: str, tiebreak: str, seed: int) -> dict:
-    """name -> assignment dict (without the source fields)"""
+    """name -> assignment dict (without the source fields): top25/50/75, then random_assignments"""
     n = num_layers * num_kv_heads
     order = rank_heads(rows, metric, tiebreak)
-    rng = np.random.default_rng(seed)
     out = {}
     for ratio in RATIOS:
         k = round(n * ratio)
-        pct = round(ratio * 100)
-        top = sorted(order[:k])
-        out[f"top{pct}"] = {"rule": "top", "metric": metric, "tiebreak": tiebreak, "heads_4bit": top}
-    for ratio in RATIOS:  # one generator, drawn in this order
-        k = round(n * ratio)
-        pct = round(ratio * 100)
-        pick = sorted(int(h) for h in rng.choice(n, size=k, replace=False))
-        out[f"rand{pct}"] = {"rule": "random", "seed": seed, "draw": f"default_rng({seed}).choice({n}, {k}, "
-                             f"replace=False), draw {RATIOS.index(ratio) + 1} of 3", "heads_4bit": pick}
-    for name, a in out.items():
-        a["ratio"] = len(a["heads_4bit"]) / n
-        a["head_bits"] = bits_matrix(a["heads_4bit"], num_layers, num_kv_heads)
-        a["n_heads_4bit"] = len(a["heads_4bit"])
-        a["n_heads_2bit"] = n - a["n_heads_4bit"]
-        a["avg_kv_bits"] = (4 * a["n_heads_4bit"] + 2 * a["n_heads_2bit"]) / n
-        a["name"] = name
+        name = f"top{round(ratio * 100)}"
+        a = {"rule": "top", "metric": metric, "tiebreak": tiebreak, "heads_4bit": sorted(order[:k])}
+        out[name] = _finish(a, name, num_layers, num_kv_heads)
+    out.update(random_assignments(num_layers, num_kv_heads, seed))
     return out
+
+
+def write_random(out_dir: str, assigns: dict) -> dict:
+    """
+    Writes each rand assignment to <out_dir>/headmix_<name>.json (the same bytes from --rule random and --rule
+    sensitivity: no table-dependent field). A file that already exists is never rewritten (queued eval jobs may read
+    it): it is kept if it has the same heads (heads_4bit and head_bits), otherwise exits with the difference.
+    Returns name -> "written" | "kept"
+    """
+    status = {}
+    for name, a in assigns.items():
+        path = os.path.join(out_dir, f"headmix_{name}.json")
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    old = json.load(f)
+            except (OSError, ValueError) as e:
+                sys.exit(f"{path} exists but is unreadable ({e}); not overwritten")
+            diff = [k for k in ("heads_4bit", "head_bits") if old.get(k) != a[k]]
+            if diff:
+                sys.exit(f"{path} exists with other {' / '.join(diff)} than seed {a['seed']} gives; not overwritten "
+                         "(queued eval jobs may read it). Move it away or use the seed it was made with")
+            status[name] = "kept"
+        else:
+            write_json(path, a)
+            status[name] = "written"
+        print(f"{name}: {a['n_heads_4bit']} heads 4-bit, avg {a['avg_kv_bits']:.2f} bits -> {path} ({status[name]})")
+    return status
 
 
 def _optional(row: dict, column: str):
@@ -280,8 +329,11 @@ def main(argv=None):
     p.add_argument("--metric", default="kl_full_mean")
     p.add_argument("--tiebreak", default="attn_out_mse_mean")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--rule", default="sensitivity", choices=["sensitivity", "entropy"],
-                   help="sensitivity: the six top / rand files (default); entropy: one file at --ratio")
+    p.add_argument("--rule", default="sensitivity", choices=["sensitivity", "entropy", "random"],
+                   help="sensitivity: the six top / rand files (default); entropy: one file at --ratio; random: only "
+                        "the three rand files, no table needed")
+    p.add_argument("--num_layers", type=int, default=28, help="--rule random: layers (Qwen2-VL-7B: 28)")
+    p.add_argument("--num_kv_heads", type=int, default=4, help="--rule random: KV heads per layer (Qwen2-VL-7B: 4)")
     p.add_argument("--ratio", type=float, default=0.25, help="--rule entropy: fraction of the heads selected")
     p.add_argument("--num_videos", type=int, default=8, help="--rule entropy: calibration videos required")
     p.add_argument("--selected_bits", type=int, default=4, choices=[4, 2],
@@ -299,6 +351,12 @@ def main(argv=None):
             print(reason)
             return 1
         return 0
+    if args.rule == "random":
+        if not args.out_dir:
+            p.error("--rule random needs --out_dir")
+        os.makedirs(args.out_dir, exist_ok=True)
+        write_random(args.out_dir, random_assignments(args.num_layers, args.num_kv_heads, args.seed))
+        return 0
     if not args.table or not args.out_dir:
         p.error("--table and --out_dir are required")
     if args.rule == "entropy":
@@ -310,24 +368,26 @@ def main(argv=None):
         sys.exit(f"{args.table}: NaN in {args.metric}")
     os.makedirs(args.out_dir, exist_ok=True)
     source = {"source_table": os.path.abspath(args.table), "source_table_sha256": sha256(args.table)}
+    assigns = assignments(rows, num_layers, num_kv_heads, args.metric, args.tiebreak, args.seed)
+    rand = {name: a for name, a in assigns.items() if a["rule"] == "random"}
+    write_random(args.out_dir, rand)  # first: a conflicting rand file stops the run before anything is written
     summary = []
-    for name, a in assignments(rows, num_layers, num_kv_heads, args.metric, args.tiebreak, args.seed).items():
+    for name, a in assigns.items():
         path = os.path.join(args.out_dir, f"headmix_{name}.json")
-        with open(path, "w") as f:
-            json.dump({**a, **source}, f, indent=1)
+        if name not in rand:
+            write_json(path, {**a, **source})
+            print(f"{name}: {a['n_heads_4bit']} heads 4-bit, avg {a['avg_kv_bits']:.2f} bits -> {path}")
         summary.append({"name": name, "file": path, "rule": a["rule"], "ratio": a["ratio"],
                         "n_heads_4bit": a["n_heads_4bit"], "n_heads_2bit": a["n_heads_2bit"],
                         "avg_kv_bits": a["avg_kv_bits"], "metric": a.get("metric", ""),
                         "tiebreak": a.get("tiebreak", ""), "seed": a.get("seed", ""),
                         "heads_4bit": " ".join(map(str, a["heads_4bit"])), "file_sha256": sha256(path),
-                        **source})
-        print(f"{name}: {a['n_heads_4bit']} heads 4-bit, avg {a['avg_kv_bits']:.2f} bits -> {path}")
+                        **(source if name not in rand else dict.fromkeys(source, ""))})
     with open(os.path.join(args.out_dir, "assign_summary.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(summary[0]))
         w.writeheader()
         w.writerows(summary)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

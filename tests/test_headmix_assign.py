@@ -490,6 +490,77 @@ class TestAggregateAndAssign(unittest.TestCase):
                     with open(os.path.join(out, name)) as a, open(os.path.join(out2, name)) as b:
                         self.assertEqual(json.load(a)["head_bits"], json.load(b)["head_bits"])
 
+    def test_random_rule(self):
+        """--rule random writes only the rand files, byte-identical to the sensitivity rule's (no table field)"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1"])
+            headmix_aggregate.main(["--sens_dir", d])
+            table = os.path.join(d, "sensitivity_table.csv")
+            full, rand_only = os.path.join(d, "full"), os.path.join(d, "rand")
+            self.assertEqual(headmix_assign.main(["--table", table, "--out_dir", full]), 0)
+            self.assertEqual(headmix_assign.main(["--rule", "random", "--out_dir", rand_only]), 0)
+            names = [f"headmix_rand{p}.json" for p in (25, 50, 75)]
+            self.assertEqual(sorted(os.listdir(rand_only)), names)
+            for name in names:
+                with open(os.path.join(full, name), "rb") as a, open(os.path.join(rand_only, name), "rb") as b:
+                    data = a.read()
+                    self.assertEqual(data, b.read())
+                content = json.loads(data)
+                self.assertFalse([k for k in content if k.startswith("source")])
+                self.assertEqual((content["rule"], content["seed"]), ("random", 0))
+                self.assertEqual(int((load_head_bits(os.path.join(rand_only, name), 28, 4) == 4).sum()),
+                                 content["n_heads_4bit"])
+            with open(os.path.join(full, "headmix_top25.json")) as f:
+                self.assertEqual(json.load(f)["source_table_sha256"], headmix_assign.sha256(table))
+            with open(os.path.join(full, "assign_summary.csv")) as f:
+                summary = {s["name"]: s for s in csv.DictReader(f)}
+            self.assertEqual(summary["rand25"]["source_table_sha256"], "")
+            self.assertEqual(summary["top25"]["source_table_sha256"], headmix_assign.sha256(table))
+            # Another seed gives other files
+            other = os.path.join(d, "seed1")
+            headmix_assign.main(["--rule", "random", "--out_dir", other, "--seed", "1"])
+            with open(os.path.join(other, names[0])) as a, open(os.path.join(rand_only, names[0])) as b:
+                self.assertNotEqual(json.load(a)["heads_4bit"], json.load(b)["heads_4bit"])
+
+    def test_existing_rand_files(self):
+        """The sensitivity rule keeps rand files with the same heads untouched and fails on different ones"""
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            _fake_shards(d, ["v0", "v1"])
+            headmix_aggregate.main(["--sens_dir", d])
+            table = os.path.join(d, "sensitivity_table.csv")
+            out = os.path.join(d, "assign")
+            headmix_assign.main(["--rule", "random", "--out_dir", out])
+            path = os.path.join(out, "headmix_rand50.json")
+            # An equivalent file with other bytes (an older layout with source fields): kept as it is
+            with open(path) as f:
+                a = json.load(f)
+            a["source_table_sha256"] = "old"
+            with open(path, "w") as f:
+                json.dump(a, f)
+            os.utime(path, (1, 1))
+            with open(path, "rb") as f:
+                before = f.read()
+            self.assertEqual(headmix_assign.main(["--table", table, "--out_dir", out]), 0)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), before)
+            self.assertEqual(os.stat(path).st_mtime, 1)
+            self.assertTrue(os.path.exists(os.path.join(out, "headmix_top50.json")))
+            # Other heads: exits before writing anything, the file untouched
+            a["heads_4bit"] = a["heads_4bit"][1:] + [next(h for h in range(112) if h not in a["heads_4bit"])]
+            with open(path, "w") as f:
+                json.dump(a, f)
+            with open(path, "rb") as f:
+                before = f.read()
+            os.remove(os.path.join(out, "headmix_top50.json"))
+            with self.assertRaises(SystemExit) as cm:
+                headmix_assign.main(["--table", table, "--out_dir", out])
+            self.assertIn("not overwritten", str(cm.exception.code))
+            self.assertFalse(os.path.exists(os.path.join(out, "headmix_top50.json")))
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), before)
+            with self.assertRaises(SystemExit):  # --rule random checks the same way
+                headmix_assign.main(["--rule", "random", "--out_dir", out])
+
     def test_vis_share_file_format(self):
         """LF line endings and no trailing whitespace (git diff --check clean)"""
         with open(headmix_aggregate.DEFAULT_VIS_SHARE, "rb") as f:
