@@ -83,6 +83,10 @@ CORE_METHODS = ("infinipot-v-randextra", "infinipot-v-coverage", "infinipot-v-co
 QUANTIZERS = ("minmax", "oscar", "kivi")
 
 
+class ForceKeepMismatch(RuntimeError):
+    """--force_keep_indices_from: the run cannot hold exactly the reference's kept tokens"""
+
+
 # ---------------------------------------------------------------------------
 # Quantization and bit packing
 # ---------------------------------------------------------------------------
@@ -245,6 +249,16 @@ def kivi_dequantize_keys(packed, scale, zero, bits: int, dtype):
     return (unpack_codes(packed, bits).float() * scale.float() + zero.float()).to(dtype)
 
 
+def kivi_key_codes(k: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor, bits: int) -> torch.Tensor:
+    """
+    Packed codes of keys k [..., n, D] given the scale / zero of each token's key group [..., n, D] (STAT_DTYPE):
+    the codes kivi_quantize_keys gives them when their whole group is quantized at once
+    """
+    qmax = (1 << bits) - 1
+    codes = ((k.float() - zero.float()) / scale.float().clamp_min(1e-12)).round_().clamp_(0, qmax)
+    return pack_codes(codes.to(torch.uint8), bits)
+
+
 def kivi_token_bytes(head_dim: int, bits: int, group_size: int = KIVI_GROUP) -> int:
     """
     Bytes of one stored KIVI token in one KV head without its key group's statistics: K and V codes, the fp16
@@ -323,6 +337,10 @@ class QuantKVLayer:
         # because they do not fill a key group yet (right before the recent frames)
         self.k_groups = None
         self.fp_carry = 0
+        # "kivi" compress_forced only: key group straddling the INT / FP16 boundary, its scale / zero [1, H, 1, D]
+        # taken over the whole group while it was FP16; its newer tokens are quantized with them later
+        self.kivi_pending = None
+        self.kivi_pending_scale = self.kivi_pending_zero = None
         # Per-channel key statistics fixed at the first compression; keys are quantized as (k - mean) / std
         self.k_mean = self.k_std = None
         # [1, H, N] bool, with cache.track_core: stored tokens in the InfiniPot-V core (what FP16 eviction keeps in
@@ -349,7 +367,8 @@ class QuantKVLayer:
 
     def _tensors(self):
         return [self.fp_k, self.fp_v, self.k_codes, self.k_scale, self.k_zero,
-                self.v_codes, self.v_scale, self.v_zero, self.pos, self.k_mean, self.k_std, self.k_groups]
+                self.v_codes, self.v_scale, self.v_zero, self.pos, self.k_mean, self.k_std, self.k_groups,
+                self.kivi_pending_scale, self.kivi_pending_zero]
 
     def nbytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in self._tensors() if t is not None)
@@ -557,6 +576,155 @@ class QuantKVLayer:
             core = select_core()
         mark = torch.zeros(1, sel.shape[1], n_cand, dtype=torch.bool, device=sel.device).scatter_(2, core, True)
         self.core_mask = mark.gather(2, sel)
+
+    def kept_positions(self) -> torch.Tensor:
+        """Global positions [H, n] of the kept vision tokens (stored and FP16), sorted per head"""
+        sys_len = min(self.cache.sys_len, self.num_fp())
+        fp = self.fp_positions()[sys_len:].long()
+        H = self.fp_k.shape[1]
+        fp = fp.view(1, -1).expand(H, -1)
+        if self.pos is None:
+            return fp.contiguous()
+        return torch.cat([self.pos[0].long(), fp], dim=1).sort(dim=1).values
+
+    def compress_forced(self, keep_pos: torch.Tensor, token_per_frame: int, recent_frames: int) -> bool:
+        """
+        --force_keep_indices_from: keep exactly the vision tokens at global positions keep_pos [H, n] (strictly
+        increasing per head, the same count for every head) instead of ranking them; nothing else is evicted.
+        As compress(): the system tokens and the last recent_frames frames ("kivi": at least its residual) stay
+        FP16, every other kept token is stored INT, quantized once, the first time it is older than the recent
+        frames. The recent frames are shared by the heads, so every head must keep all of them.
+
+        "kivi": the old tokens are quantized in key groups of group_size positions like _compress_kivi, but none
+        stays FP16 (no fp_carry, which a head could not evict on its own): the key group straddling the end of the
+        old tokens takes its scale / zero over all of its tokens, the newer ones still FP16 in the recent frames
+        (kivi_pending), and those are quantized with the same scale / zero at the next compression. So every key
+        has the codes KIVI gives it on the full stream; the straddling group's tokens are only quantized earlier.
+
+        Raises ForceKeepMismatch if a kept position is not in the cache or a recent FP16 token is not kept.
+        Returns False if the cache was left unchanged.
+        """
+        cache = self.cache
+        sys_len, T = cache.sys_len, token_per_frame
+        if self.fp_carry:
+            raise RuntimeError("compress_forced cannot follow compress() with a KIVI FP16 carry")
+        R = cache.fp16_recent_frames(T, recent_frames)
+        n_vis = self.num_fp() - sys_len
+        assert n_vis % T == 0, f"FP16 vision tokens ({n_vis}) must be whole frames of {T} tokens"
+        H = self.fp_k.shape[1]
+        device = self.fp_k.device
+        keep_pos = keep_pos.to(device).long()
+        if keep_pos.dim() != 2 or keep_pos.shape[0] != H:
+            raise ForceKeepMismatch(f"layer {self.layer_idx}: kept positions {tuple(keep_pos.shape)} for {H} heads")
+        n_recent = min(n_vis, R * T)
+        n_old = n_vis - n_recent
+        n_keep_old = keep_pos.shape[1] - n_recent
+        recent = torch.arange(self.seen - n_recent, self.seen, device=device)
+        if n_keep_old < 0 or not torch.equal(keep_pos[:, n_keep_old:], recent.expand(H, -1)):
+            raise ForceKeepMismatch(
+                f"layer {self.layer_idx}: the reference does not keep every token of the last {R} frames in every "
+                f"head, which stay FP16 here (recent_fp16_frames / kivi_residual)")
+        keep_old = keep_pos[:, :n_keep_old].unsqueeze(0)
+        first = self.seen - n_vis  # position of the first FP16 vision token
+        old_pos = torch.arange(first, first + n_old, device=device, dtype=POS_DTYPE).view(1, 1, -1).expand(1, H, -1)
+        n_prev = self.num_quant()
+        all_pos = old_pos if n_prev == 0 else torch.cat([self.pos, old_pos], dim=2)  # sorted per head
+        n_cand = all_pos.shape[2]
+        if n_cand == 0:
+            if n_keep_old:
+                raise ForceKeepMismatch(f"layer {self.layer_idx}: kept positions that are not in the cache")
+            return False
+        sel = torch.searchsorted(all_pos.long().contiguous(), keep_old.contiguous()).clamp_(max=n_cand - 1)
+        if not torch.equal(all_pos.gather(2, sel).long(), keep_old):
+            raise ForceKeepMismatch(f"layer {self.layer_idx}: kept positions that are not in the cache "
+                                    f"(evicted before or not seen yet)")
+        if n_old == 0 and n_keep_old == n_prev:
+            return False
+
+        if n_old > 0:
+            old_k = self.fp_k[:, :, sys_len:sys_len + n_old]
+            old_v = self.fp_v[:, :, sys_len:sys_len + n_old]
+            if cache.quantizer == "kivi":
+                new, new_groups, new_scale, new_zero = self._forced_kivi_quantize(first, n_old, old_k, old_v)
+            else:
+                if cache.needs_key_stats and self.k_mean is None:
+                    self._fix_key_stats(old_k)
+                new = self._quantize(old_k, old_v)
+        prev = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
+        per_token = (0, 3, 4, 5) if cache.quantizer == "kivi" else range(6)
+        merged = list(prev)
+        for i in per_token:
+            if n_old > 0:
+                merged[i] = new[i] if n_prev == 0 else torch.cat([prev[i], new[i]], dim=2)
+            merged[i] = merged[i].gather(2, sel.unsqueeze(-1).expand(-1, -1, -1, merged[i].shape[-1]))
+        if cache.quantizer == "kivi":
+            gs = cache.group_size
+            all_groups, k_scale, k_zero = self.k_groups, self.k_scale, self.k_zero
+            if n_old > 0:
+                if all_groups is not None and all_groups.numel() and int(all_groups[-1]) == int(new_groups[0]):
+                    # The straddling group already has stored tokens: its row is already there
+                    new_groups, new_scale, new_zero = new_groups[1:], new_scale[:, :, 1:], new_zero[:, :, 1:]
+                if all_groups is None:
+                    all_groups, k_scale, k_zero = new_groups, new_scale, new_zero
+                else:
+                    all_groups = torch.cat([all_groups, new_groups])
+                    k_scale, k_zero = torch.cat([k_scale, new_scale], dim=2), torch.cat([k_zero, new_zero], dim=2)
+            rows = torch.searchsorted(all_groups.long(), (all_pos.gather(2, sel).long() - sys_len) // gs)
+            live = torch.zeros(all_groups.numel(), dtype=torch.bool, device=device)
+            live[rows.flatten()] = True
+            live = live.nonzero().squeeze(1)
+            merged[1], merged[2] = k_scale[:, :, live].contiguous(), k_zero[:, :, live].contiguous()
+            self.k_groups = all_groups[live].contiguous()
+        (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero) = merged
+        self.pos = all_pos.gather(2, sel).contiguous()
+        self.core_mask = None
+
+        self.fp_k = torch.cat([self.fp_k[:, :, :sys_len], self.fp_k[:, :, sys_len + n_old:]], dim=2)
+        self.fp_v = torch.cat([self.fp_v[:, :, :sys_len], self.fp_v[:, :, sys_len + n_old:]], dim=2)
+        return True
+
+    def _forced_kivi_quantize(self, first: int, n_old: int, old_k, old_v):
+        """
+        compress_forced, "kivi": codes of the old tokens at positions [first, first + n_old) (k_codes, None, None,
+        v_codes, v_scale, v_zero) and the key groups they touch: ids [G] and scale / zero [1, H, G, D]. Updates
+        kivi_pending (the group straddling first + n_old, if any).
+        """
+        cache = self.cache
+        sys_len, gs, bits = cache.sys_len, cache.group_size, cache.bits
+        g_lo = (first - sys_len) // gs
+        g_hi = (first + n_old - 1 - sys_len) // gs
+        scales, zeros = [], []
+        g_new = g_lo
+        if (first - sys_len) % gs:
+            if self.kivi_pending != g_lo:
+                raise RuntimeError(f"layer {self.layer_idx}: key group {g_lo} starts before the FP16 tokens but has "
+                                   f"no pending scale / zero")
+            scales.append(self.kivi_pending_scale)
+            zeros.append(self.kivi_pending_zero)
+            g_new = g_lo + 1
+        if g_new <= g_hi:
+            start, end = sys_len + g_new * gs, sys_len + (g_hi + 1) * gs
+            if end > self.seen:
+                raise ForceKeepMismatch(
+                    f"layer {self.layer_idx}: key group {g_hi} ends at position {end}, past the {self.seen} tokens "
+                    f"seen: the recent FP16 frames must cover a key group (kivi_residual >= kivi_group_size)")
+            off = sys_len + start - first  # index of position `start` in fp_k
+            _, s, z = kivi_quantize_keys(self.fp_k[:, :, off:off + end - start], bits, gs)
+            scales.append(s)
+            zeros.append(z)
+        scale, zero = torch.cat(scales, dim=2), torch.cat(zeros, dim=2)  # groups g_lo .. g_hi
+        rel = torch.arange(first, first + n_old, device=old_k.device) - sys_len
+        row = (rel // gs - g_lo).view(1, 1, -1, 1).expand(1, scale.shape[1], -1, scale.shape[3])
+        k_codes = kivi_key_codes(old_k, scale.gather(2, row), zero.gather(2, row), bits)
+        v_codes, v_scale, v_zero = quantize_groups(old_v, bits, gs)
+        if (first + n_old - sys_len) % gs:
+            self.kivi_pending = g_hi
+            self.kivi_pending_scale, self.kivi_pending_zero = scale[:, :, -1:].clone(), zero[:, :, -1:].clone()
+        else:
+            self.kivi_pending = None
+            self.kivi_pending_scale = self.kivi_pending_zero = None
+        groups = torch.arange(g_lo, g_hi + 1, device=old_k.device, dtype=KIVI_GROUP_ID_DTYPE)
+        return (k_codes, None, None, v_codes, v_scale, v_zero), groups, scale, zero
 
     def kivi_plan(self, target_bytes: int, token_per_frame: int, recent_frames: int):
         """
@@ -1011,6 +1179,13 @@ class QuantizedKVCache:
                 layer.kivi_plan(per_layer, token_per_frame, recent_frames)
         done = [layer.compress(per_layer, token_per_frame, recent_frames, method, tar_share)
                 for layer in self.layers]
+        return any(done)
+
+    def compress_forced(self, keep_pos, token_per_frame: int, recent_frames: int) -> bool:
+        """QuantKVLayer.compress_forced of every layer; keep_pos: per layer [H, n] global positions to keep"""
+        if len(keep_pos) != len(self.layers):
+            raise ForceKeepMismatch(f"kept positions for {len(keep_pos)} layers, the cache has {len(self.layers)}")
+        done = [layer.compress_forced(pos, token_per_frame, recent_frames) for layer, pos in zip(self.layers, keep_pos)]
         return any(done)
 
     def fill_recent_frames(self, fill_bytes: int, token_per_frame: int, recent_frames: int) -> int:
