@@ -25,6 +25,7 @@ import subprocess
 # Import utilities
 from kvcache_utils import layer_pooling, process_kv_cache
 from force_keep import ForceKeepMismatch, ForceKeepReplay, apply_kept_indices, pack_keep_mask, reference_dir
+from attn_sparsity import AttnSparsityRecorder
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL,
@@ -426,7 +427,7 @@ class OfflineVideoEval:
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
                  compress_timer=True, equal_bytes=False, head_bits=None, layer_bits=None,
                  mixed_2bit_quantizer="oscar", dump_retained_tokens=False, dump_keep_steps=False,
-                 force_keep_indices_from=None):
+                 force_keep_indices_from=None, attn_sparsity_dir=None, attn_sparsity_mass=0.95):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -511,6 +512,11 @@ class OfflineVideoEval:
                 and kv_bits 4 / 2 quantize them (QuantKVLayer.compress_forced); kv_bits mixed per head group in
                 the head's format (HeadMixKVCache.compress_forced). Same blocks as the FP16 path; a missing
                 question or any difference from the reference raises
+            attn_sparsity_dir: Save the attention sparsity of every decoding step (every layer and query head) per
+                question to <dir>/<question_id>.npz (attn_sparsity.py, docs/quantonly.md). Block path only. A side
+                computation from the same queries and keys; its time is attn_sparsity_time_s per question
+            attn_sparsity_mass: Probability mass of attn_sparsity_dir: sparsity = 1 - k / N with k the fewest keys
+                holding this much of the attention
         """
         if kv_bits not in (16, 4, 2, "mixed"):
             raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
@@ -605,6 +611,11 @@ class OfflineVideoEval:
             if not os.path.isdir(force_keep_indices_from):
                 raise FileNotFoundError(f"force_keep_indices_from: no directory {force_keep_indices_from}")
         self.force_keep_dir = force_keep_indices_from
+        if not 0.0 < attn_sparsity_mass <= 1.0:
+            raise ValueError(f"attn_sparsity_mass must be in (0, 1], got {attn_sparsity_mass}")
+        self.attn_sparsity_dir = attn_sparsity_dir
+        self.attn_sparsity_mass = attn_sparsity_mass
+        self.sparsity = None  # AttnSparsityRecorder (attn_sparsity_dir), created with the model
         self.force_replay = None  # ForceKeepReplay of the current question
         self.force_ref = self.force_ref_name = None  # its reference npz (dict) and file name
         self.force_stats = None
@@ -669,8 +680,13 @@ class OfflineVideoEval:
         # Initialize model
         if self.model is None:
             self._initialize_model()
-        if self.int_kv:
+        if self.int_kv or attn_sparsity_dir:
+            # attn_sparsity_dir: the wrapper also reports FP16 (DynamicCache) attention calls while recording
             install_quant_attention()
+        if attn_sparsity_dir:
+            text_config = getattr(self.model.config, "text_config", self.model.config)
+            self.sparsity = AttnSparsityRecorder(len(self.model.model.language_model.layers),
+                                                 text_config.num_attention_heads, attn_sparsity_mass, self._sync)
         self.oscar_rot_k = self.oscar_rot_v = None
         if self.kv_quantizer == "oscar":
             self._load_oscar_rotations()
@@ -1427,20 +1443,29 @@ class OfflineVideoEval:
         # Get EOS token ID once
         eos_token_id = self._eos_token_id()
         
-        # Generation loop
-        for _ in range(self.MAX_GEN_TOKENS):
-            with torch.no_grad():
-                outputs = self.model(input_ids_current, past_key_values=past_key_values, position_ids=position_ids)
-            
-            past_key_values = outputs[1]
-            next_token = outputs[0][:, -1, :].argmax(dim=-1).unsqueeze(1)
-            
-            input_ids_save = torch.cat([input_ids_save, next_token], dim=-1)
-            input_ids_current = next_token
-            position_ids = position_ids[:, :, -1:] + 1
-            
-            if next_token[0, -1] == eos_token_id:
-                break
+        # Generation loop. attn_sparsity_dir: one recorded step per forward (step 0: the question tokens' forward)
+        recorder = self.sparsity
+        if recorder is not None:
+            recorder.start()
+        try:
+            for _ in range(self.MAX_GEN_TOKENS):
+                if recorder is not None:
+                    recorder.begin_step()
+                with torch.no_grad():
+                    outputs = self.model(input_ids_current, past_key_values=past_key_values, position_ids=position_ids)
+
+                past_key_values = outputs[1]
+                next_token = outputs[0][:, -1, :].argmax(dim=-1).unsqueeze(1)
+
+                input_ids_save = torch.cat([input_ids_save, next_token], dim=-1)
+                input_ids_current = next_token
+                position_ids = position_ids[:, :, -1:] + 1
+
+                if next_token[0, -1] == eos_token_id:
+                    break
+        finally:
+            if recorder is not None:
+                recorder.stop()
         
         # Decode generated tokens (excluding instruction)
         output_ids = input_ids_save[:, input_len:]
@@ -1564,6 +1589,10 @@ class OfflineVideoEval:
             )
         if self.force_stats is not None:
             self.last_stats.update(self.force_stats)
+        if self.sparsity is not None:
+            # Inside decode_time / decode_time_s and inference_time; subtract it for latencies
+            self.last_stats.update(attn_sparsity_time_s=self.sparsity.time_s,
+                                   attn_sparsity_steps=self.sparsity.num_steps)
         if self.int_kv and self.force_keep_dir is None:
             log = self.last_block_log
             self.last_stats.update(
@@ -1669,13 +1698,31 @@ class OfflineVideoEval:
     @staticmethod
     def retained_path(output_path, data_item):
         """<output>/retained_tokens/<question_id>.npz; without a question_id, <video_name>_<hash of the resume key>"""
+        return os.path.join(output_path, "retained_tokens", OfflineVideoEval.item_file_name(data_item) + ".npz")
+
+    @staticmethod
+    def item_file_name(data_item):
+        """Per-question file name (no extension): its question_id, else <video_name>_<hash of the resume key>"""
         qid = data_item.get("question_id")
         if qid is None:
             key = hashlib.sha1(repr(item_resume_key(data_item)).encode()).hexdigest()[:16]
             name = f"{str(data_item['video_name'])[:100]}_{key}"
         else:
             name = str(qid)
-        return os.path.join(output_path, "retained_tokens", name.replace(os.sep, "_") + ".npz")
+        return name.replace(os.sep, "_")
+
+    def _dump_sparsity(self, data_item, condition):
+        """attn_sparsity_dir/<question_id>.npz of the last generation stage (AttnSparsityRecorder.save)"""
+        gen = self.last_generated_ids
+        meta = {
+            "video_name": str(data_item["video_name"]), "question_id": str(data_item.get("question_id")),
+            "condition": str(condition), "gen_token_ids": np.asarray(gen.cpu(), dtype=np.int32),
+            "kv_bits": str(self.kv_bits), "kv_quantizer": str(self.kv_quantizer if self.int_kv else "fp16"),
+            "force_keep": self.force_keep_dir is not None,
+        }
+        if self.sparsity.num_steps != len(gen):
+            raise RuntimeError(f"attention sparsity: {self.sparsity.num_steps} steps for {len(gen)} generated tokens")
+        self.sparsity.save(os.path.join(self.attn_sparsity_dir, self.item_file_name(data_item) + ".npz"), meta)
 
     def _load_force_ref(self, data_item, use_block_processing):
         """force_keep_indices_from: this question's reference npz into force_ref; raises if it is missing"""
@@ -1844,6 +1891,8 @@ class OfflineVideoEval:
             # Only with --durations, so that the configs without it stay as before
             **({"durations": self.duration_filter} if self.duration_filter else {}),
             **({"dump_keep_steps": True} if self.dump_keep_steps else {}),
+            **({"attn_sparsity_dir": os.path.abspath(self.attn_sparsity_dir),
+                "attn_sparsity_mass": self.attn_sparsity_mass} if self.attn_sparsity_dir else {}),
             **({"force_keep_indices_from": os.path.abspath(reference_dir(self.force_keep_dir))}
                if self.force_keep_dir is not None else {}),
             "git_commit": git_repo_state()["commit"],
@@ -1924,6 +1973,8 @@ class OfflineVideoEval:
                 print(f"Using {'Block Processing' if use_block_processing else 'Standard Generation'}")
             if self.dump_retained_tokens and not use_block_processing:
                 print(f"Note: no retained token dump for {data_item.get('question_id')} (standard generation)")
+            if self.sparsity is not None and not use_block_processing:
+                print(f"Note: no attention sparsity for {data_item.get('question_id')} (standard generation)")
 
             self.last_stats = {}
             self.last_positions = None
@@ -1974,6 +2025,8 @@ class OfflineVideoEval:
                 self._dump_positions(output_path, data_item["video_name"], result)
             if self.last_retained is not None:
                 self._dump_retained(output_path, data_item, result)
+            if self.sparsity is not None and use_block_processing:
+                self._dump_sparsity(data_item, exp_tag)
             results.append(result)
             with open(partial_path, "a") as f:
                 f.write(json.dumps(result) + "\n")
@@ -2180,6 +2233,12 @@ def build_parser():
                              "VaN / pooling); with --kv_bits 4 / 2 / mixed they are stored INT (mixed: each head in "
                              "its own format). A missing question or any "
                              "difference raises. Per question force_keep_ok and counts in the results")
+    parser.add_argument("--attn_sparsity_dir", type=str, default=None,
+                        help="Save the attention sparsity (1 - k / N, k: fewest keys holding --attn_sparsity_mass of "
+                             "the attention) of every decoding step, layer and query head to <dir>/<question_id>.npz "
+                             "(docs/quantonly.md); per question attn_sparsity_time_s. Off by default")
+    parser.add_argument("--attn_sparsity_mass", type=float, default=0.95,
+                        help="Attention mass of --attn_sparsity_dir")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
                              "their torch.cuda.synchronize() calls")
@@ -2280,6 +2339,8 @@ def main():
         dump_retained_tokens=args.dump_retained_tokens,
         dump_keep_steps=args.dump_keep_steps,
         force_keep_indices_from=args.force_keep_indices_from,
+        attn_sparsity_dir=args.attn_sparsity_dir,
+        attn_sparsity_mass=args.attn_sparsity_mass,
     )
 
     # Load dataset

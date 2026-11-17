@@ -496,6 +496,21 @@ class QuantKVLayer:
             outs.append(out.to(query.dtype))
         return outs[0] if len(outs) == 1 else torch.cat(outs, dim=1)
 
+    def last_query_logits(self, query, scaling: float):
+        """
+        --attn_sparsity_dir side computation: the attention logits [Hq, N] (fp32) of the last query position over
+        every key it attends (all FP16 tokens, the just appended ones included, and every stored INT token,
+        dequantized tile by tile as attend() does). softmax of a row gives the probabilities attend() uses; the
+        key order (FP16 part, then INT part) is not the time order
+        """
+        q = query[0, :, -1]
+        parts = [gqa_last_query_logits(q, self.fp_k[0], scaling)]
+        for t0 in range(0, self.num_quant(), self.cache.k_tile):
+            k_t, _ = self.dequant_range(t0, min(self.num_quant(), t0 + self.cache.k_tile), query.dtype)
+            parts.append(gqa_last_query_logits(q, k_t[0], scaling))
+            del k_t
+        return torch.cat(parts, dim=1)
+
     # -- compression --------------------------------------------------------
     def compress(self, target_bytes: int, token_per_frame: int, recent_frames: int, method: str,
                  tar_share: float) -> bool:
@@ -1614,6 +1629,13 @@ class MixedKVLayer:
             out[:, :, q_idx] = layer.attend(query.index_select(1, q_idx), scaling)
         return out
 
+    def last_query_logits(self, query, scaling: float):
+        """QuantKVLayer.last_query_logits per head group: [(query head ids, logits [group query heads, N_g])]; the
+        groups may hold different numbers of keys"""
+        n_rep = query.shape[1] // self.num_kv_heads
+        return [(q_idx, layer.last_query_logits(query.index_select(1, q_idx), scaling))
+                for (_, _, layer), (_, q_idx) in zip(self.groups, self._indices(query.device, n_rep))]
+
     def group_targets(self, target_bytes: int):
         """Byte target of each group: its heads' share of the layer's target"""
         return [target_bytes * len(heads) // self.num_kv_heads for _, heads, _ in self.groups]
@@ -1966,10 +1988,46 @@ def cache_vision_mask(cache, n_vision: int) -> torch.Tensor:
 # Hook into transformers' attention dispatch
 # ---------------------------------------------------------------------------
 
+# --attn_sparsity_dir: object with observe(layer_idx, fn, *args) (attn_sparsity.AttnSparsityRecorder) while the
+# generation stage runs, else None. The attention wrapper hands it fn(*args) -> the last query position's logits
+ATTN_OBSERVER = None
+
+
+def set_attn_observer(observer):
+    """Install (or with None remove) the ATTN_OBSERVER the attention wrapper calls for every decoder layer"""
+    global ATTN_OBSERVER
+    ATTN_OBSERVER = observer
+
+
+def gqa_last_query_logits(q, k, scaling: float):
+    """q [Hq, D] (one query position), k [H, n, D] with query head i on KV head i // (Hq / H) -> logits [Hq, n] fp32,
+    without materializing the repeated keys"""
+    hq, d = q.shape
+    h = k.shape[0]
+    out = torch.matmul(q.float().view(h, hq // h, d), k.float().transpose(1, 2)) * scaling
+    return out.reshape(hq, -1)
+
+
+def dense_last_query_logits(query, key, scaling: float):
+    """gqa_last_query_logits of a plain (DynamicCache) attention call: query [1, Hq, Sq, D], key [1, H, Sk, D];
+    the last query position sees every key (causal, no padding)"""
+    return gqa_last_query_logits(query[0, :, -1], key[0], scaling)
+
+
 def _wrap(original):
     def forward(module, query, key, value, attention_mask, scaling=None, **kwargs):
         if isinstance(key, (QuantKVLayer, MixedKVLayer)):
-            return key.attend(query, module.scaling if scaling is None else scaling), None
+            scale = module.scaling if scaling is None else scaling
+            if ATTN_OBSERVER is not None:
+                layer_idx = getattr(module, "layer_idx", None)
+                ATTN_OBSERVER.observe(key.layer_idx if layer_idx is None else layer_idx, key.last_query_logits,
+                                      query, scale)
+            return key.attend(query, scale), None
+        if ATTN_OBSERVER is not None and getattr(module, "layer_idx", None) is not None:
+            if kwargs.get("sliding_window") is not None:
+                raise NotImplementedError("attention sparsity with sliding window attention")
+            ATTN_OBSERVER.observe(module.layer_idx, dense_last_query_logits, query, key,
+                                  module.scaling if scaling is None else scaling)
         return original(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
     forward._quant_kv_original = original
     return forward
@@ -1979,6 +2037,7 @@ def install_quant_attention(names=("flash_attention_2", "sdpa")):
     """
     Wrap the registered attention functions so that layers backed by QuantizedKVCache use the tiled
     mixed-precision attention. Any other call (the vision tower, DynamicCache) goes to the original function.
+    While ATTN_OBSERVER is set, every decoder layer's call also reports its last query position's logits.
     """
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
     for name in names:
