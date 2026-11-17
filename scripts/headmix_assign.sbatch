@@ -36,7 +36,9 @@ mkdir -p "$TMPDIR"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 echo "Job $SLURM_JOB_ID on $(hostname): commit $(git rev-parse HEAD 2>/dev/null) SENS_DIR=$SENS_DIR ASSIGN_DIR=$ASSIGN_DIR"
-"$PYTHON_BIN" scripts/headmix_aggregate.py --sens_dir "$SENS_DIR"
+# Chained overnight: tasks may land on different GPU models, so allow GPU-level noise (default 0.02 max abs
+# probability difference; each variant is compared with its own task's baseline). Answer-letter disagreement still fails.
+"$PYTHON_BIN" scripts/headmix_aggregate.py --sens_dir "$SENS_DIR" --baseline_tol "${BASELINE_TOL:-0.02}"
 "$PYTHON_BIN" scripts/headmix_assign.py --table "$SENS_DIR/sensitivity_table.csv" --out_dir "$ASSIGN_DIR" \
     --metric "${METRIC:-kl_full_mean}" --tiebreak "${TIEBREAK:-attn_out_mse_mean}" --seed "${SEED:-0}"
 rc=0

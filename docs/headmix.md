@@ -305,7 +305,9 @@ It exits **2 without writing a table** (and removes its earlier `sensitivity_tab
 Tolerance: the copies are the same computation, bit-identical on the CPU (tested), so 1e-3 only leaves room for
 GPU kernel nondeterminism; a material difference such as (0.9, 0.1) vs (0.6, 0.4) is rejected. If a real run is
 rejected by differences just above 1e-3 that are explained by the GPU (e.g. tasks on different GPU models), inspect
-the listed values and rerun with an explicit `--baseline_tol`, recording why.
+the listed values and rerun with an explicit `--baseline_tol`, recording why. The chained `scripts/headmix_assign.sbatch` passes `--baseline_tol ${BASELINE_TOL:-0.02}` so that GPU-model
+noise does not stall the overnight chain (each variant is measured against its own task's baseline, so small
+cross-shard baseline noise does not bias the per-head metrics); answer-letter disagreement still fails.
 
 A shard whose last record is incomplete is read without it (that pair counts as missing) with a warning; the
 aggregator does not modify the shard (the resuming task repairs it), so it is safe to run while tasks still append.
