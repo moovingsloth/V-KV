@@ -281,6 +281,55 @@ class TestSubmitScripts(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("WAVE must be", res.stderr)
 
+    def _assign_job(self, d, sens, assign, **env):
+        """scripts/headmix_assign.sbatch run as SLURM would (no sbatch): a scratch submit dir with the real
+        headmix_assign.py, a headmix_aggregate.py stub that only logs its call, TMPDIR moved off /data"""
+        sub = os.path.join(d, "submit")
+        os.makedirs(os.path.join(sub, "scripts"), exist_ok=True)
+        open(os.path.join(sub, "env.sh"), "w").close()
+        shutil.copy(os.path.join(SCRIPTS, "headmix_assign.py"), os.path.join(sub, "scripts"))
+        with open(os.path.join(sub, "scripts", "headmix_aggregate.py"), "w") as f:
+            f.write("import sys\nopen(sys.argv[0] + '.called', 'w').write(' '.join(sys.argv[1:]))\n")
+        with open(os.path.join(SCRIPTS, "headmix_assign.sbatch")) as f:
+            text = f.read()
+        self.assertIn("export TMPDIR=/data/dlehddnjs245/tmp/slurm-", text)
+        script = os.path.join(sub, "job.sbatch")
+        with open(script, "w") as f:
+            f.write(text.replace("/data/dlehddnjs245/tmp/slurm-", os.path.join(d, "tmp-slurm-")))
+        res = subprocess.run(["bash", script], capture_output=True, text=True, cwd=sub, env={
+            **os.environ, "SLURM_SUBMIT_DIR": sub, "SLURM_JOB_ID": "77", "PYTHON_BIN": sys.executable,
+            "SENS_DIR": sens, "ASSIGN_DIR": assign, **env})
+        return res, os.path.exists(os.path.join(sub, "scripts", "headmix_aggregate.py.called"))
+
+    def test_assign_entropy_only(self):
+        """ENTROPY_ONLY=1: no aggregation, no top / rand files, only the entropy rule on the existing table"""
+        import headmix_aggregate
+        from test_headmix_assign import _fake_shards
+        with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
+            sens, assign = os.path.join(d, "sens"), os.path.join(d, "assign")
+            res, called = self._assign_job(d, sens, assign, ENTROPY_ONLY="1")
+            self.assertNotEqual(res.returncode, 0)  # no table yet
+            self.assertIn("ENTROPY_ONLY: no", res.stderr)
+            self.assertFalse(called)
+            _fake_shards(sens, [f"v{i}" for i in range(8)])
+            headmix_aggregate.main(["--sens_dir", sens])
+            os.makedirs(assign)
+            with open(os.path.join(assign, "headmix_entropy25.json"), "w") as f:
+                f.write("{}")  # the old chain's (filtered-rule) file
+            res, called = self._assign_job(d, sens, assign, ENTROPY_ONLY="1")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(called)
+            self.assertEqual(sorted(os.listdir(assign)), ["entropy25_heads.csv", "entropy25_report.json",
+                                                          "headmix_entropy25.json", "headmix_entropy25.json.stale"])
+            import headmix_assign
+            self.assertEqual(headmix_assign.check_report(os.path.join(assign, "entropy25_report.json"),
+                                                         os.path.join(assign, "headmix_entropy25.json")), "")
+            # Without ENTROPY_ONLY the aggregator runs first (stubbed here) and the six files are written too
+            res, called = self._assign_job(d, sens, assign)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(called)
+            self.assertTrue(os.path.exists(os.path.join(assign, "headmix_top25.json")))
+
 
 if __name__ == "__main__":
     unittest.main()
