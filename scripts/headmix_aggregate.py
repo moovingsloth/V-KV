@@ -1,0 +1,175 @@
+"""
+Merge the stage-1 sensitivity shards (scripts/headmix_sensitivity.py) into one row per KV head
+
+    python scripts/headmix_aggregate.py --sens_dir <OUT_DIR> [--vis_share data/headmix/vis_share_kvhead_1116.csv]
+
+Reads <sens_dir>/shards/*.jsonl (and the shards' .json meta for the video list and model shape). Writes to
+--out_dir (default <sens_dir>):
+  sensitivity_long.csv   one row per (video, KV head): every metric of the variant with that head 2-bit
+  sensitivity_table.csv  one row per KV head: layer, kv_head, flat_head (= layer * num_kv_heads + kv_head),
+                         n_videos, <metric>_mean / <metric>_median over the videos, and the video attention share
+                         columns of --vis_share (vis_share_mean and per slot), joined on (layer, kv_head)
+  sensitivity_table.json the same rows plus meta: inputs, --vis_share path and sha256, missing pairs, baseline
+                         answers per video and whether every shard's baseline agreed
+All num_layers x num_kv_heads heads x all videos must be present: missing pairs are listed and the exit code is 1
+(the tables are still written; --allow_missing exits 0).
+"""
+
+import argparse
+import csv
+import glob
+import hashlib
+import json
+import os
+import statistics
+import sys
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+DEFAULT_VIS_SHARE = os.path.join(ROOT, "data", "headmix", "vis_share_kvhead_1116.csv")
+METRICS = ("attn_out_mse", "attn_out_rel", "attn_head_mse", "last_hidden_mse", "kl_full", "kl_options",
+           "argmax_changed", "answer_changed", "kept_tokens_head", "kept_tokens_base", "kv_bytes", "kv_bytes_base")
+LONG_FIELDS = ("video", "task_type", "question_id", "flat_head", "layer", "kv_head") + METRICS + (
+    "kept_tokens_layer_others_mean", "answer_base", "answer_var", "argmax_base", "argmax_var", "prefill_s")
+
+
+def sha256(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def read_shards(sens_dir: str):
+    """(variant rows deduplicated by (video, flat_head), baseline rows, shard metas)"""
+    paths = sorted(glob.glob(os.path.join(sens_dir, "shards", "*.jsonl")))
+    if not paths:
+        sys.exit(f"No shard results under {sens_dir}/shards")
+    variants, baselines, metas = {}, [], []
+    for path in paths:
+        with open(path) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                row["_shard"] = os.path.basename(path)
+                if row.get("kind") == "variant":
+                    variants[(row["video"], int(row["flat_head"]))] = row
+                elif row.get("kind") == "baseline":
+                    baselines.append(row)
+        meta_path = path[:-len(".jsonl")] + ".json"
+        if os.path.exists(meta_path):
+            with open(meta_path) as f:
+                metas.append(json.load(f))
+    return variants, baselines, metas
+
+
+def read_vis_share(path: str) -> dict:
+    """(layer, kv_head) -> {column: float} of the vis_share CSV"""
+    out = {}
+    with open(path) as f:
+        for row in csv.DictReader(f):
+            key = (int(row["layer"]), int(row["kv_head"]))
+            out[key] = {k: float(v) if v not in ("", "nan") else None for k, v in row.items()
+                        if k not in ("layer", "kv_head")}
+    return out
+
+
+def _num(v):
+    return float(v) if isinstance(v, (bool, int, float)) and v is not None else None
+
+
+def aggregate(variants: dict, baselines: list, metas: list, vis_share: dict, num_layers: int, num_kv_heads: int):
+    """(table rows, long rows, missing pairs, videos, baseline summary)"""
+    videos = []
+    for meta in metas:
+        for v in meta.get("videos", []):
+            if v not in videos:
+                videos.append(v)
+    for video, _ in variants:
+        if video not in videos:
+            videos.append(video)
+    n_heads = num_layers * num_kv_heads
+    missing = [(v, h) for v in videos for h in range(n_heads) if (v, h) not in variants]
+    long_rows = [{k: variants[key].get(k) for k in LONG_FIELDS} for key in sorted(variants,
+                                                                                    key=lambda k: (k[1], k[0]))]
+    table = []
+    for flat in range(n_heads):
+        layer, kv_head = divmod(flat, num_kv_heads)
+        rows = [variants[(v, flat)] for v in videos if (v, flat) in variants]
+        out = {"layer": layer, "kv_head": kv_head, "flat_head": flat, "n_videos": len(rows)}
+        for m in METRICS:
+            vals = [_num(r.get(m)) for r in rows]
+            vals = [x for x in vals if x is not None]
+            out[f"{m}_mean"] = sum(vals) / len(vals) if vals else None
+            out[f"{m}_median"] = statistics.median(vals) if vals else None
+        out.update(vis_share.get((layer, kv_head), {}))
+        table.append(out)
+    base = {}
+    for row in baselines:
+        entry = base.setdefault(row["video"], {"answers": set(), "ground_truth": row.get("ground_truth"),
+                                               "task_type": row.get("task_type"), "shards": 0})
+        entry["answers"].add(row.get("answer"))
+        entry["shards"] += 1
+    baseline = {v: {"answer": next(iter(e["answers"])) if len(e["answers"]) == 1 else sorted(e["answers"]),
+                    "consistent": len(e["answers"]) == 1, "ground_truth": e["ground_truth"],
+                    "task_type": e["task_type"], "shards": e["shards"]} for v, e in base.items()}
+    return table, long_rows, missing, videos, baseline
+
+
+def write_csv(path: str, rows: list, fields=None):
+    fields = list(fields or (rows[0].keys() if rows else []))
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--sens_dir", required=True, help="stage-1 output directory (holds shards/)")
+    p.add_argument("--out_dir", default=None, help="default: --sens_dir")
+    p.add_argument("--vis_share", default=DEFAULT_VIS_SHARE)
+    p.add_argument("--num_layers", type=int, default=None, help="default: from the shard meta (28)")
+    p.add_argument("--num_kv_heads", type=int, default=None, help="default: from the shard meta (4)")
+    p.add_argument("--allow_missing", action="store_true")
+    args = p.parse_args(argv)
+    out_dir = args.out_dir or args.sens_dir
+    os.makedirs(out_dir, exist_ok=True)
+
+    variants, baselines, metas = read_shards(args.sens_dir)
+    num_layers = args.num_layers or next((m["num_layers"] for m in metas if "num_layers" in m), 28)
+    num_kv_heads = args.num_kv_heads or next((m["num_kv_heads"] for m in metas if "num_kv_heads" in m), 4)
+    vis_share = read_vis_share(args.vis_share)
+    table, long_rows, missing, videos, baseline = aggregate(variants, baselines, metas, vis_share, num_layers,
+                                                            num_kv_heads)
+    write_csv(os.path.join(out_dir, "sensitivity_long.csv"), long_rows, LONG_FIELDS)
+    write_csv(os.path.join(out_dir, "sensitivity_table.csv"), table)
+    meta = {
+        "sens_dir": os.path.abspath(args.sens_dir),
+        "shards": sorted({r["_shard"] for r in variants.values()}),
+        "num_layers": num_layers, "num_kv_heads": num_kv_heads, "videos": videos,
+        "expected_pairs": num_layers * num_kv_heads * len(videos), "found_pairs": len(variants),
+        "missing_pairs": [{"video": v, "flat_head": h} for v, h in missing],
+        "vis_share_path": os.path.abspath(args.vis_share), "vis_share_sha256": sha256(args.vis_share),
+        "vis_share_note": "per-KV-head video attention share, 11/16 full-KV dump of Qwen2-VL-7B on 4 videos "
+                          "(mean of the 7 query heads of each KV head of attn.npz query_mean)",
+        "baseline": baseline,
+        "baseline_consistent": all(b["consistent"] for b in baseline.values()),
+        "video_sources": sorted({m.get("video_source", "") for m in metas}),
+        "git_commits": sorted({m.get("git", {}).get("commit", "") for m in metas}),
+    }
+    with open(os.path.join(out_dir, "sensitivity_table.json"), "w") as f:
+        json.dump({"meta": meta, "rows": table}, f, indent=2)
+    print(f"{len(variants)}/{meta['expected_pairs']} (video, head) pairs, {len(videos)} videos -> "
+          f"{os.path.join(out_dir, 'sensitivity_table.csv')}")
+    if not meta["baseline_consistent"]:
+        print("WARNING: shards disagree on a baseline answer: " + ", ".join(
+            v for v, b in baseline.items() if not b["consistent"]))
+    if missing:
+        print(f"MISSING {len(missing)} pairs: " + ", ".join(f"{v}/{h}" for v, h in missing[:20]) +
+              (" ..." if len(missing) > 20 else ""))
+        if not args.allow_missing:
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
