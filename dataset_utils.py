@@ -5,6 +5,9 @@ This module contains:
 - EvalDataset: Dataset class for loading various video QA benchmarks
 - format_question: Format questions based on dataset type
 - extract_answer: Extract answers from model responses
+
+answer_mode (--answer_mode, docs/quantonly.md): "letter" (default) asks for the option letter alone; "reason"
+(Video-MME only) asks for a brief explanation that ends with a line "Answer: X", parsed by extract_reason_answer.
 """
 
 import os
@@ -200,24 +203,35 @@ class EvalDataset(torch.utils.data.IterableDataset):
         return self.data[i]
 
 
-def format_question(data_item, dataset_name):
+ANSWER_MODES = ("letter", "reason")
+VIDEOMME_LETTER_INSTRUCTION = "Respond with only the letter (A, B, C, or D) of the correct option."
+VIDEOMME_REASON_INSTRUCTION = ("Explain your reasoning briefly, then finish with a final line of the form "
+                               "\"Answer: X\", where X is the letter (A, B, C, or D) of the correct option.")
+
+
+def format_question(data_item, dataset_name, answer_mode="letter"):
     """
     Format question based on dataset type
     
     Args:
         data_item: Single data item from dataset
         dataset_name: Name of the dataset
+        answer_mode: "letter" (default prompt) or "reason" (Video-MME only: explain briefly, end with "Answer: X")
         
     Returns:
         Formatted question string
     """
+    if answer_mode not in ANSWER_MODES:
+        raise ValueError(f"answer_mode must be one of {', '.join(ANSWER_MODES)}, got {answer_mode}")
+    if answer_mode == "reason" and dataset_name != "videomme":
+        raise NotImplementedError(f"answer_mode reason is implemented for videomme only, not {dataset_name}")
     if dataset_name == "videomme":
         q = data_item["questions"]
         ops = data_item["choices"]
         instruct = f"Question: {q}\nOptions:\n"
         for op in ops:
             instruct += f"{op}\n"
-        instruct += "Respond with only the letter (A, B, C, or D) of the correct option.\n"
+        instruct += (VIDEOMME_REASON_INSTRUCTION if answer_mode == "reason" else VIDEOMME_LETTER_INSTRUCTION) + "\n"
         return instruct.rstrip()
     
     elif "mlvu" in dataset_name or dataset_name == "egoschema" or "lvb" in dataset_name:
@@ -230,17 +244,35 @@ def format_question(data_item, dataset_name):
         raise NotImplementedError(f"Question formatting not implemented for dataset: {dataset_name}")
 
 
-def extract_answer(response, dataset_name):
+def extract_reason_answer(response, letters="ABCD"):
+    """
+    answer_mode reason: the letter of the LAST "Answer: X" (case-insensitive "answer", optional ** / ( / [ around
+    X); without one, the last standalone option letter (not part of a word); None if there is neither
+    """
+    cls = f"[{letters}]"
+    found = re.findall(rf"(?i:answer)\s*:\s*[\*\(\[\s]*({cls})(?![A-Za-z0-9])", response)
+    if found:
+        return found[-1]
+    found = re.findall(rf"(?<![A-Za-z0-9])({cls})(?![A-Za-z0-9])", response)
+    return found[-1] if found else None
+
+
+def extract_answer(response, dataset_name, answer_mode="letter"):
     """
     Extract answer from model response based on dataset format
     
     Args:
         response: Raw model response
         dataset_name: Name of the dataset
+        answer_mode: "letter" (first option letter, unchanged) or "reason" (extract_reason_answer)
         
     Returns:
         Extracted answer letter
     """
+    if answer_mode == "reason":
+        return extract_reason_answer(response, "ABCDE" if "ego" in dataset_name or "lvb" in dataset_name else "ABCD")
+    if answer_mode != "letter":
+        raise ValueError(f"answer_mode must be one of {', '.join(ANSWER_MODES)}, got {answer_mode}")
     response = response.replace("Answer", "")
     
     if "ego" in dataset_name or "lvb" in dataset_name:

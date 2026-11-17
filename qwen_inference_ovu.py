@@ -33,7 +33,7 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       validate_head_bits, MIXED_KIVI_QUANTIZER, MIXED_2BIT_QUANTIZERS, mixed_bit_quantizer,
                       mixed_quantizer_label, load_layer_bits, layer_bits_spec_to_tensor, layer_bits_to_head_bits,
                       parse_layer_list)
-from dataset_utils import EvalDataset, format_question, extract_answer, get_default_data_path
+from dataset_utils import ANSWER_MODES, EvalDataset, format_question, extract_answer, get_default_data_path
 
 
 def git_repo_state(path=None):
@@ -427,7 +427,8 @@ class OfflineVideoEval:
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
                  compress_timer=True, equal_bytes=False, head_bits=None, layer_bits=None,
                  mixed_2bit_quantizer="oscar", dump_retained_tokens=False, dump_keep_steps=False,
-                 force_keep_indices_from=None, attn_sparsity_dir=None, attn_sparsity_mass=0.95):
+                 force_keep_indices_from=None, attn_sparsity_dir=None, attn_sparsity_mass=0.95,
+                 answer_mode="letter", max_new_tokens=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -517,6 +518,10 @@ class OfflineVideoEval:
                 computation from the same queries and keys; its time is attn_sparsity_time_s per question
             attn_sparsity_mass: Probability mass of attn_sparsity_dir: sparsity = 1 - k / N with k the fewest keys
                 holding this much of the attention
+            answer_mode: "letter" (default: the dataset's prompt, first option letter of the response) or "reason"
+                (Video-MME: explain briefly, end with "Answer: X"; the last "Answer: X" is the prediction).
+                dataset_utils.format_question / extract_answer
+            max_new_tokens: Generated tokens at most (None: MAX_GEN_TOKENS, 300)
         """
         if kv_bits not in (16, 4, 2, "mixed"):
             raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
@@ -614,6 +619,13 @@ class OfflineVideoEval:
         if not 0.0 < attn_sparsity_mass <= 1.0:
             raise ValueError(f"attn_sparsity_mass must be in (0, 1], got {attn_sparsity_mass}")
         self.attn_sparsity_dir = attn_sparsity_dir
+        if answer_mode not in ANSWER_MODES:
+            raise ValueError(f"answer_mode must be one of {', '.join(ANSWER_MODES)}, got {answer_mode}")
+        self.answer_mode = answer_mode
+        if max_new_tokens is not None:
+            if max_new_tokens < 1:
+                raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
+            self.MAX_GEN_TOKENS = max_new_tokens
         self.attn_sparsity_mass = attn_sparsity_mass
         self.sparsity = None  # AttnSparsityRecorder (attn_sparsity_dir), created with the model
         self.force_replay = None  # ForceKeepReplay of the current question
@@ -1891,6 +1903,10 @@ class OfflineVideoEval:
             # Only with --durations, so that the configs without it stay as before
             **({"durations": self.duration_filter} if self.duration_filter else {}),
             **({"dump_keep_steps": True} if self.dump_keep_steps else {}),
+            # Only when not the defaults (letter, 300), so that the configs without them stay as before
+            **({"answer_mode": self.answer_mode} if self.answer_mode != "letter" else {}),
+            **({"max_new_tokens": self.MAX_GEN_TOKENS} if self.MAX_GEN_TOKENS != OfflineVideoEval.MAX_GEN_TOKENS
+               else {}),
             **({"attn_sparsity_dir": os.path.abspath(self.attn_sparsity_dir),
                 "attn_sparsity_mass": self.attn_sparsity_mass} if self.attn_sparsity_dir else {}),
             **({"force_keep_indices_from": os.path.abspath(reference_dir(self.force_keep_dir))}
@@ -1948,7 +1964,7 @@ class OfflineVideoEval:
             if is_finished(data_item, done, legacy):
                 continue
             is_first_sample = (idx == 0)
-            question_text = format_question(data_item, dataset_name)
+            question_text = format_question(data_item, dataset_name, self.answer_mode)
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
             inputs = self.prepare_video_input(data_item["video"], question_text, is_first_sample)
@@ -1990,7 +2006,7 @@ class OfflineVideoEval:
             last_question, last_response = question_text, response
 
             # Evaluate result
-            pred_answer = extract_answer(response, dataset_name)
+            pred_answer = extract_answer(response, dataset_name, self.answer_mode)
             ground_truth = data_item["answer"]
             is_correct = pred_answer == ground_truth
             task_type = data_item.get("task_type", "unknown")
@@ -2239,6 +2255,13 @@ def build_parser():
                              "(docs/quantonly.md); per question attn_sparsity_time_s. Off by default")
     parser.add_argument("--attn_sparsity_mass", type=float, default=0.95,
                         help="Attention mass of --attn_sparsity_dir")
+    parser.add_argument("--answer_mode", choices=ANSWER_MODES, default="letter",
+                        help="letter (default): the dataset's prompt, answer = first option letter of the response. "
+                             "reason (Video-MME only): ask for a brief explanation ending with a line 'Answer: X'; "
+                             "answer = the last 'Answer: X' (else the last standalone option letter)")
+    parser.add_argument("--max_new_tokens", type=int, default=OfflineVideoEval.MAX_GEN_TOKENS,
+                        help="Generated tokens at most (default 300; reason answers need more than the 2 tokens of "
+                             "a letter answer)")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
                              "their torch.cuda.synchronize() calls")
@@ -2287,6 +2310,10 @@ def main():
     if args.max_samples < 0:
         parser.error("--max_samples must be >= 0")
     resolve_kv_args(parser, args)
+    if args.answer_mode != "letter" and args.dataset != "videomme":
+        parser.error("--answer_mode reason is implemented for --dataset videomme only")
+    if args.max_new_tokens < 1:
+        parser.error("--max_new_tokens must be >= 1")
     if args.exclude_calibration_videos < 0:
         parser.error("--exclude_calibration_videos must be >= 0")
     # At start: the code that runs, not the tree when results are saved
@@ -2341,6 +2368,8 @@ def main():
         force_keep_indices_from=args.force_keep_indices_from,
         attn_sparsity_dir=args.attn_sparsity_dir,
         attn_sparsity_mass=args.attn_sparsity_mass,
+        answer_mode=args.answer_mode,
+        max_new_tokens=args.max_new_tokens,
     )
 
     # Load dataset
