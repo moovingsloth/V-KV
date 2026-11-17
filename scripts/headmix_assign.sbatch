@@ -2,7 +2,7 @@
 #SBATCH -J headmix-assign
 #SBATCH -p batch_ugrad
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=2
+#SBATCH --cpus-per-task=1
 #SBATCH --mem-per-cpu=4G
 #SBATCH -t 00:20:00
 #SBATCH -o logs/slurm-%j.out
@@ -21,6 +21,8 @@
 # (SENS_DIR / ASSIGN_DIR default to the original headmix worktree's results, see RESULTS below).
 # Environment: PYTHON_BIN, VIRTUAL_ENV, SENS_DIR, ASSIGN_DIR, METRIC (default kl_full_mean), TIEBREAK, SEED,
 # BASELINE_TOL (default 0.02), ENTROPY_ONLY (default 0).
+# One CPU, 4G: seraph limits jobs without a GPU to 1 CPU (it rejected --cpus-per-task=2), so the BLAS / OpenMP
+# pools are pinned to one thread.
 set -euo pipefail
 
 cd "${SLURM_SUBMIT_DIR:?Submit this script with sbatch}"
@@ -38,6 +40,7 @@ ASSIGN_DIR="${ASSIGN_DIR:-$RESULTS/assign}"
 export TMPDIR=/data/dlehddnjs245/tmp/slurm-${SLURM_JOB_ID:?}
 mkdir -p "$TMPDIR"
 trap 'rm -rf "$TMPDIR"' EXIT
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 echo "Job $SLURM_JOB_ID on $(hostname): commit $(git rev-parse HEAD 2>/dev/null) SENS_DIR=$SENS_DIR ASSIGN_DIR=$ASSIGN_DIR"
 if [[ "${ENTROPY_ONLY:-0}" == 1 ]]; then

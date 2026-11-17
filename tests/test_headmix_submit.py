@@ -34,6 +34,17 @@ class TestSubmitScripts(unittest.TestCase):
             self.assertIn(line, text)
         self.assertIn('if [[ "$task" == 0 && "${DUMP_EVICT:-1}" != 0 ]]', text)
 
+    def test_assign_sbatch_one_cpu(self):
+        """seraph limits jobs without a GPU to 1 CPU: the assign job asks for exactly that, 4G, one BLAS thread"""
+        with open(os.path.join(SCRIPTS, "headmix_assign.sbatch")) as f:
+            text = f.read()
+        directives = [line for line in text.splitlines() if line.startswith("#SBATCH")]
+        for line in ("#SBATCH --ntasks=1", "#SBATCH --cpus-per-task=1", "#SBATCH --mem-per-cpu=4G",
+                     "#SBATCH -t 00:20:00"):
+            self.assertIn(line, directives)
+        self.assertFalse(any("gpu" in line for line in directives))
+        self.assertIn("export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1", text)
+
     def _fake_sbatch(self, d):
         """A bin dir with an sbatch that logs its arguments and prints a growing job id like --parsable"""
         bindir = os.path.join(d, "bin")
