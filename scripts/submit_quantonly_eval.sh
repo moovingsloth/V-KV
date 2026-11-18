@@ -5,6 +5,11 @@
 #   tok-all4        uniform INT4 KIVI g64                        (the replay of job 121812, now with sparsity)
 #   tok-all2        uniform INT2 OSCAR                           (the replay of job 121813, now with sparsity)
 #   tok-red4_blue2  layer-wise mixed: configs/layermix/red4_blue2.json, 4-bit layers KIVI g64, 2-bit layers OSCAR
+#   tok-all2-sys0fp16   (docs/quantonly_ab.md, condition A; not in the default CONDS) uniform INT2 OSCAR, but only the
+#                   first system token (position 0) stays FP16; the other system tokens INT2 (--sys_fp16_tokens 1)
+#   tok-all2-v4l14to27  (docs/quantonly_ab.md, condition B; not in the default CONDS) uniform INT2 OSCAR keys; the
+#                   values of layers 14-27 KIVI INT4 g64 (--value_4bit_layers 14-27 --kivi_group_size 64)
+#   scripts/submit_quantonly_ab.sh submits these two (20 jobs) from the quantonly-ab worktree
 #   tok-fp16        optional, not in the default CONDS: FP16 InfiniPot-V without replay (its own selection, the
 #                   reference's settings), as the FP16 sparsity baseline
 # The question / answer tokens' KV stays FP16 in every condition. Same blocks, frames and common arguments as
@@ -81,7 +86,8 @@ done
 ((LONG_SHARDS >= 1 && SHORT_SHARDS >= 1)) || die "LONG_SHARDS and SHORT_SHARDS must be >= 1"
 for s in $SPLITS; do [[ "$s" == long || "$s" == short || "$s" == medium ]] || die "unknown split $s"; done
 for c in $CONDS; do
-    [[ " tok-all4 tok-all2 tok-red4_blue2 tok-fp16 " == *" $c "* ]] || die "unknown condition $c"
+    [[ " tok-all4 tok-all2 tok-red4_blue2 tok-fp16 tok-all2-sys0fp16 tok-all2-v4l14to27 " == *" $c "* ]] \
+        || die "unknown condition $c"
 done
 [[ "$SPARSITY" == 0 || "$SPARSITY" == 1 ]] || die "SPARSITY must be 0 or 1"
 [[ "$SMOKE" == 0 || "$SMOKE" == 1 ]] || die "SMOKE must be 0 or 1"
@@ -98,7 +104,9 @@ cd "$WT" && [ "$(git rev-parse --short HEAD)" = "$EXPECTED_SHA" ] && [ "$(git st
     && [ -x "$PYTHON_BIN" ] \
     || die "refusing: need $WT at $EXPECTED_SHA (HEAD $(git -C "$WT" rev-parse --short HEAD 2>/dev/null || echo ?)), no modified tracked files and an executable PYTHON_BIN ($PYTHON_BIN)"
 for flag in --layer_bits --durations --force_keep_indices_from --attn_sparsity_dir --answer_mode \
-        $([[ -n "${MIN_NEW_TOKENS:-}" && "$MIN_NEW_TOKENS" != 0 ]] && echo --min_new_tokens); do
+        $([[ -n "${MIN_NEW_TOKENS:-}" && "$MIN_NEW_TOKENS" != 0 ]] && echo --min_new_tokens) \
+        $([[ " $CONDS " == *" tok-all2-sys0fp16 "* ]] && echo --sys_fp16_tokens) \
+        $([[ " $CONDS " == *" tok-all2-v4l14to27 "* ]] && echo --value_4bit_layers); do
     grep -q -- "\"$flag\"" qwen_inference_ovu.py || die "this checkout has no $flag"
 done
 [[ -d "$ROT_DIR" ]] || die "OSCAR rotations not found: $ROT_DIR"
@@ -127,6 +135,8 @@ cond_args() {
         tok-all4) echo "--kv_bits 4 --kv_quantizer kivi --kivi_group_size 64 --force_keep_indices_from $REF_DIR" ;;
         tok-all2) echo "--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir $ROT_DIR --force_keep_indices_from $REF_DIR" ;;
         tok-red4_blue2) echo "--kv_bits mixed --layer_bits $WT/configs/layermix/red4_blue2.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR --force_keep_indices_from $REF_DIR" ;;
+        tok-all2-sys0fp16) echo "--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir $ROT_DIR --force_keep_indices_from $REF_DIR --sys_fp16_tokens 1" ;;
+        tok-all2-v4l14to27) echo "--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir $ROT_DIR --force_keep_indices_from $REF_DIR --value_4bit_layers 14-27 --kivi_group_size 64" ;;
         tok-fp16) echo "--kv_bits 16" ;;
     esac
 }
