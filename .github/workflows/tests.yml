@@ -1,6 +1,6 @@
 name: CPU tests
 
-on:
+"on":
   pull_request:
   push:
     branches: [main]
@@ -34,7 +34,7 @@ jobs:
       - name: Check Python and shell syntax
         run: |
           ruff check --select E9,F63,F7,F82 . --exclude third_party,legacy --extend-exclude 'tests/ref_*.py'
-          find scripts -type f \( -name '*.sh' -o -name '*.sbatch' \) -print0 | xargs -0 -n 1 bash -n
+          git ls-files -z 'scripts/*.sh' 'scripts/*.sbatch' | xargs -0 -r -n 1 bash -n
           git diff --check
       - name: Run CPU suite
         run: python -m pytest -q tests --junitxml=test-results.xml
