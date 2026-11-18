@@ -143,6 +143,29 @@ sbatch scripts/kv_modes_videomme.sbatch   # 3 array tasks (kv_bits 16 / 4 / 2) x
 python scripts/summarize_kv_modes.py results/kv_modes/Qwen2.5-VL-7B-Instruct/videomme_b32_c24_f768_kv{16,4,2}
 ```
 
+### OSCAR INT2 (`--kv_quantizer oscar`)
+
+[OSCAR](https://arxiv.org/abs/2605.17757) is vendored as a git submodule in `third_party/OSCAR`
+(`git submodule update --init third_party/OSCAR`; the nested `simple_evals` submodule is not needed). Its
+`rotation/compute_kv_rotation.py` fits the rotations; the quantizer itself is re-implemented in PyTorch in `quant_kv.py`
+(OSCAR's kernels are SGLang/Triton):
+
+- Per layer, keys are rotated by `R_K = U_Q H P_br` (eigenbasis of the GQA-grouped query covariance, Hadamard,
+  bit-reversal permutation) and values by `R_V = U_S H P_br` (attention-weighted value covariance), each row is clipped
+  at its 96 % (K) / 92 % (V) quantile of |x|, then quantized min-max over the whole head_dim with fp32 scale / zero
+  point. 84 B per token and KV head, the same as the default INT2, so token counts at a byte budget are identical.
+  Rotations are fixed model constants and are not counted in the KV bytes.
+- Calibration: `scripts/oscar_calibrate.py` records post-M-RoPE Q / K / V of 8 MLVU videos (not Video-MME) through
+  the FP16 block path and runs `compute_kv_rotation.py --method qqt_sst --composition r_h_pbr`.
+- `--fake_quant_bits 2` (with `--kv_bits 16`): equal-token control. FP16 InfiniPot-V eviction runs unchanged, and every
+  kept token older than the recent frames is replaced by its quantize -> dequantize image once (simulation;
+  `kv_bytes_if_quantized` reports what the INT format would take).
+
+```bash
+sbatch scripts/oscar_calibrate.sbatch                      # 1 GPU: rotations + OSCAR attention-error analysis + smoke
+bash scripts/submit_oscar_videomme.sh oscar_fq2_6kf oscar_fq2_3kf oscar_int2_6kf oscar_int2_3kf   # 4 GPUs each
+```
+
 ---
 
 ## Citation

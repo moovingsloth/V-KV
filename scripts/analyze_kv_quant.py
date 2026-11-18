@@ -8,6 +8,8 @@ tokens run once with an attention hook that, per layer, compares the attention o
   - equal-byte caches: FP16 top-N vision tokens vs INT4 top-3.46N vs INT2 top-6.10N (ranked by value norm, the
     VaN half of InfiniPot-V), at the paper's 6K / 3K budgets (34 / 17 frames after compression).
 System and question tokens always stay FP16. Writes per-layer metrics (JSON) and value samples (NPZ).
+With --oscar_rotation_dir, every INT2 metric is also reported for OSCAR (quant_kv.oscar_quantize with the layer's
+calibrated rotations and clip ratios) under the tag "oscar2" (e.g. err_kv_oscar2, eq_6K_oscar2_err).
 
     python scripts/analyze_kv_quant.py --model_path <Qwen2-VL-7B> --out results/kv_quant_analysis
 """
@@ -26,10 +28,12 @@ from transformers import DynamicCache
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from qwen_inference_ovu import OfflineVideoEval  # noqa: E402
 from dataset_utils import format_question  # noqa: E402
-from quant_kv import quantize_groups, dequantize_groups, quant_token_bytes  # noqa: E402
+from quant_kv import (quantize_groups, dequantize_groups, quant_token_bytes, load_oscar_rotations,  # noqa: E402
+                      oscar_quantize, oscar_dequantize, OSCAR_K_ROTATION, OSCAR_V_ROTATION, OSCAR_CLIP_K,
+                      OSCAR_CLIP_V, OSCAR_STAT_DTYPE)
 
 GROUP = 64
-BITS = (4, 2)
+MODES = [("int4", 4), ("int2", 2)]  # tag, bits; main() appends ("oscar2", 2) with --oscar_rotation_dir
 BUDGET_FRAMES = {"6K": 34, "3K": 17}
 SAMPLE_LAYERS = (1, 14, 27)
 
@@ -53,12 +57,17 @@ def qdq_key(k, bits):
     return qdq((k - mean) / std, bits) * std + mean
 
 
+def qdq_oscar(x, rot, clip):
+    return oscar_dequantize(*oscar_quantize(x, rot, clip, 2), rot, 2, torch.float32)
+
+
 def sqnr_db(x, xhat):
     return float(10 * torch.log10(x.pow(2).sum() / (x - xhat).pow(2).sum().clamp_min(1e-20)))
 
 
 class Analyzer:
-    def __init__(self, n_rep):
+    def __init__(self, n_rep, oscar_rot=None):
+        self.oscar_rot = oscar_rot  # (R_k, R_v) [layers, D, D] or None
         self.active = False
         self.n_rep = n_rep
         self.vis = None          # (start, end) of vision tokens in the cache
@@ -88,49 +97,55 @@ class Analyzer:
                "tokens_per_frame": T}
 
         quant, kfull, vfull = {}, {}, {}
-        for b in BITS:
-            kq_raw, kq, vq = qdq(kv_, b), qdq_key(kv_, b), qdq(vv_, b)
-            quant[b] = (kq, vq)
-            row[f"sqnr_k_raw_int{b}"] = sqnr_db(kv_, kq_raw)
-            row[f"sqnr_k_int{b}"] = sqnr_db(kv_, kq)
-            row[f"sqnr_v_int{b}"] = sqnr_db(vv_, vq)
-            kfull[b], vfull[b] = k.clone(), v.clone()
-            kfull[b][:, s0:s1], vfull[b][:, s0:s1] = kq, vq
-            del kq_raw
+        for tag, b in MODES:
+            if tag == "oscar2":
+                rot_k, rot_v = (r[layer].to(k.device) for r in self.oscar_rot)
+                kq, vq = qdq_oscar(kv_, rot_k, OSCAR_CLIP_K), qdq_oscar(vv_, rot_v, OSCAR_CLIP_V)
+            else:
+                kq_raw, kq, vq = qdq(kv_, b), qdq_key(kv_, b), qdq(vv_, b)
+                row[f"sqnr_k_raw_{tag}"] = sqnr_db(kv_, kq_raw)
+                del kq_raw
+            quant[tag] = (kq, vq)
+            row[f"sqnr_k_{tag}"] = sqnr_db(kv_, kq)
+            row[f"sqnr_v_{tag}"] = sqnr_db(vv_, vq)
+            kfull[tag], vfull[tag] = k.clone(), v.clone()
+            kfull[tag][:, s0:s1], vfull[tag][:, s0:s1] = kq, vq
 
         # Equal bytes: FP16 N tokens vs INT4 / INT2 with as many tokens as the same bytes buy (VaN ranking)
         order = vv_.norm(dim=-1).argsort(dim=-1, descending=True)
         fp16_b = 2 * k.shape[-1] * 2
-        ratio = {16: 1.0, 4: fp16_b / quant_token_bytes(k.shape[-1], 4, GROUP),
-                 2: fp16_b / quant_token_bytes(k.shape[-1], 2, GROUP)}
+        D = k.shape[-1]
+        ratio = {"int16": 1.0, "int4": fp16_b / quant_token_bytes(D, 4, GROUP),
+                 "int2": fp16_b / quant_token_bytes(D, 2, GROUP),
+                 "oscar2": fp16_b / quant_token_bytes(D, 2, D, OSCAR_STAT_DTYPE)}
         keeps = {}
         for bname, C in BUDGET_FRAMES.items():
             n16 = min(nv, C * T)
-            for b in (16, 4, 2):
-                n = min(nv, int(n16 * ratio[b]))
+            for tag in ["int16"] + [t for t, _ in MODES]:
+                n = min(nv, int(n16 * ratio[tag]))
                 keep = torch.ones_like(k[..., 0], dtype=torch.bool)
                 keep[:, s0:s1] = False
                 keep.scatter_(1, s0 + order[:, :n], True)
-                keeps[(bname, b)] = keep
-                row[f"eq_{bname}_int{b}_tokens"] = n
+                keeps[(bname, tag)] = keep
+                row[f"eq_{bname}_{tag}_tokens"] = n
 
         # name -> (keys, values, keep mask)
         variants = {}
-        for b in BITS:
-            variants[f"err_k_int{b}"] = (kfull[b], v, None)
-            variants[f"err_v_int{b}"] = (k, vfull[b], None)
-            variants[f"err_kv_int{b}"] = (kfull[b], vfull[b], None)
-        for (bname, b), keep in keeps.items():
-            kk, vv = (k, v) if b == 16 else (kfull[b], vfull[b])
-            variants[f"eq_{bname}_int{b}_err"] = (kk, vv, keep)
-            if b < 16:  # same tokens in FP16: separates eviction from quantization noise
-                variants[f"eq_{bname}_int{b}_fp16tok_err"] = (k, v, keep)
+        for tag, _ in MODES:
+            variants[f"err_k_{tag}"] = (kfull[tag], v, None)
+            variants[f"err_v_{tag}"] = (k, vfull[tag], None)
+            variants[f"err_kv_{tag}"] = (kfull[tag], vfull[tag], None)
+        for (bname, tag), keep in keeps.items():
+            kk, vv = (k, v) if tag == "int16" else (kfull[tag], vfull[tag])
+            variants[f"eq_{bname}_{tag}_err"] = (kk, vv, keep)
+            if tag != "int16":  # same tokens in FP16: separates eviction from quantization noise
+                variants[f"eq_{bname}_{tag}_fp16tok_err"] = (k, v, keep)
 
         acc = {name: 0.0 for name in variants}
-        for b in BITS:
-            acc[f"kl_kv_int{b}"] = acc[f"top64_overlap_int{b}"] = 0.0
+        for tag, _ in MODES:
+            acc[f"kl_kv_{tag}"] = acc[f"top64_overlap_{tag}"] = 0.0
         for key_ in keeps:
-            acc[f"eq_{key_[0]}_int{key_[1]}_mass"] = 0.0
+            acc[f"eq_{key_[0]}_{key_[1]}_mass"] = 0.0
         topn = min(64, nv)
         for h in range(Hk):
             qh = q[h * self.n_rep:(h + 1) * self.n_rep]
@@ -142,17 +157,17 @@ class Analyzer:
             for name, (kk, vv, keep) in variants.items():
                 o, p = self.attend_head(qh, kk[h], vv[h], scaling, None if keep is None else keep[h])
                 acc[name] += float(((o - ref).norm(dim=-1) / ref_norm).mean()) / Hk
-                if name.startswith("err_kv_int"):
-                    b = name[-1]
-                    acc[f"kl_kv_int{b}"] += float((p_ref * (p_ref.clamp_min(1e-12).log()
-                                                            - p.clamp_min(1e-12).log())).sum(-1).mean()) / Hk
+                if name.startswith("err_kv_"):
+                    tag = name[len("err_kv_"):]
+                    acc[f"kl_kv_{tag}"] += float((p_ref * (p_ref.clamp_min(1e-12).log()
+                                                           - p.clamp_min(1e-12).log())).sum(-1).mean()) / Hk
                     top_q = p[..., s0:s1].topk(topn, -1).indices
-                    acc[f"top64_overlap_int{b}"] += float(
+                    acc[f"top64_overlap_{tag}"] += float(
                         (top_ref.unsqueeze(-1) == top_q.unsqueeze(-2)).any(-1).float().mean()) / Hk
                 del o, p
-            for (bname, b), keep in keeps.items():
+            for (bname, tag), keep in keeps.items():
                 # Attention mass the kept vision tokens carry in the full-cache attention
-                acc[f"eq_{bname}_int{b}_mass"] += float(
+                acc[f"eq_{bname}_{tag}_mass"] += float(
                     ((p_vis * keep[h, s0:s1]).sum(-1) / vis_mass).mean()) / Hk
             del ref, p_ref, p_vis
         row.update(acc)
@@ -166,10 +181,10 @@ class Analyzer:
             self.samples[f"L{layer}_v"] = vv_[:, idx].cpu().numpy().astype(np.float16)
             self.samples[f"L{layer}_k_absmax_ch"] = kv_.abs().amax(1).cpu().numpy()
             self.samples[f"L{layer}_v_absmax_ch"] = vv_.abs().amax(1).cpu().numpy()
-            for b in BITS:
-                kq, vq = quant[b]
-                self.samples[f"L{layer}_kerr_int{b}"] = (kq - kv_)[:, idx].cpu().numpy().astype(np.float16)
-                self.samples[f"L{layer}_verr_int{b}"] = (vq - vv_)[:, idx].cpu().numpy().astype(np.float16)
+            for tag, _ in MODES:
+                kq, vq = quant[tag]
+                self.samples[f"L{layer}_kerr_{tag}"] = (kq - kv_)[:, idx].cpu().numpy().astype(np.float16)
+                self.samples[f"L{layer}_verr_{tag}"] = (vq - vv_)[:, idx].cpu().numpy().astype(np.float16)
 
 
 def main():
@@ -177,6 +192,8 @@ def main():
     ap.add_argument("--model_path", required=True)
     ap.add_argument("--out", default="results/kv_quant_analysis")
     ap.add_argument("--per_duration", type=int, default=3)
+    ap.add_argument("--oscar_rotation_dir", default=None,
+                    help="Also measure OSCAR INT2 with these rotations (scripts/oscar_calibrate.py)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -184,7 +201,13 @@ def main():
                           compression_method="none", load_dumped=True, video_max_pixels=0,
                           video_total_pixels=24576 * 28 * 28)
     cfg = ev.model.config.text_config if hasattr(ev.model.config, "text_config") else ev.model.config
-    an = Analyzer(cfg.num_attention_heads // cfg.num_key_value_heads)
+    oscar_rot = None
+    if args.oscar_rotation_dir:
+        n_layers, head_dim = cfg.num_hidden_layers, cfg.hidden_size // cfg.num_attention_heads
+        oscar_rot = tuple(load_oscar_rotations(os.path.join(args.oscar_rotation_dir, name), n_layers, head_dim)
+                          for name in (OSCAR_K_ROTATION, OSCAR_V_ROTATION))
+        MODES.append(("oscar2", 2))
+    an = Analyzer(cfg.num_attention_heads // cfg.num_key_value_heads, oscar_rot)
     orig = ALL_ATTENTION_FUNCTIONS["flash_attention_2"]
 
     def wrapped(module, query, key, value, attention_mask, *a, **kw):
