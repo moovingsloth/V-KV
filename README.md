@@ -1,146 +1,125 @@
-# V-KV: Hybrid KV Cache Compression for Long-Video Understanding
+<div align="center">
 
-**Hybrid KV cache compression that preserves spatiotemporal cues for long-video understanding.**
-Built on [InfiniPot-V](https://openreview.net/forum?id=hFxOZjHyTg) (NeurIPS 2025) as the backbone: we keep its
-memory-constrained streaming KV eviction and add low-bit KV quantization, so that more video tokens survive under
-the same KV memory budget.
+# Hybrid KV Cache
 
-> Results: to be added.
+**More video context within the same KV memory budget.**
+
+Streaming token eviction + low-bit KV quantization for long-video understanding.
+
+[![Backbone: InfiniPot-V](https://img.shields.io/badge/Backbone-InfiniPot--V-2563eb?style=flat-square)](https://openreview.net/forum?id=hFxOZjHyTg)
+![KV precision: FP16 / INT4 / INT2](https://img.shields.io/badge/KV-FP16%20%2F%20INT4%20%2F%20INT2-7c3aed?style=flat-square)
+![Model: Qwen2-VL](https://img.shields.io/badge/Model-Qwen2--VL-0f766e?style=flat-square)
+
+[Overview](#overview) · [Method](#method) · [Quick Start](#quick-start) · [Evaluation](#evaluation) · [Acknowledgments](#acknowledgments)
+
+</div>
 
 ---
 
-## Built on InfiniPot-V (backbone)
+## Overview
 
-This repository uses **InfiniPot-V** as its backbone. The streaming pipeline, block-wise vision encoding and the
-InfiniPot-V token selection (temporal-axis redundancy, TaR, and value-norm ranking, VaN) come from the research
-re-implementation released by the InfiniPot-V authors; their original commits are kept unchanged at the bottom of
-this repository's history. Everything below "Our contributions" is built on top of that backbone.
+Long videos produce large KV caches. Eviction bounds memory by discarding tokens, which can remove spatial and temporal context needed by later questions.
 
-**Our contributions on top of the backbone**
+We extend **[InfiniPot-V](https://openreview.net/forum?id=hFxOZjHyTg)** with **4-bit KIVI** and **2-bit OSCAR** quantization. Storing retained past tokens at lower precision lets more video tokens fit within the same KV memory budget. Recent frames, question tokens, and generated tokens remain FP16.
 
-1. **Hybrid compression (eviction + quantization).** InfiniPot-V evicts tokens to stay under a fixed KV memory
-   budget. We store the retained past tokens in low-bit form (4-bit KIVI or 2-bit OSCAR), so the same byte budget
-   holds more tokens and more spatiotemporal context. Recent frames, the question and the generated tokens stay FP16.
-2. **Head-wise / layer-wise mixed precision.** Bit widths are assigned per KV head (`--head_bits`) or per decoder
-   layer (`--layer_bits`): sensitivity-based (per-head quantization sensitivity), entropy-based, and attention-distance-based (heads
-   that attend far into the past are protected with more bits), with random assignments at the same budget as
-   controls.
-3. **Analysis tools** that explain *why* quantization helps or hurts: attention distance, question-to-video and
-   video-to-video attention, V-norm-weighted output contribution, attention sparsity, and a token-matched
-   quantization-only comparison that replays the exact retained tokens to separate the effect of quantization from
-   the effect of token selection.
-4. **Efficiency measurement**: decode latency, peak GPU memory and throughput.
+> **Results:** Benchmark results will be added. Accuracy and efficiency gains are not yet reported.
 
-## Motivation
+### Our Contributions
 
-Long videos produce very long visual contexts, and the KV cache grows linearly with them. Eviction-only compression
-keeps memory bounded but throws away tokens, and with them temporal and spatial cues that late questions may need.
-Under the same KV memory budget, storing tokens in 4-bit or 2-bit instead of FP16 lets the model keep several times
-more tokens. The question is which tokens, layers and heads can afford fewer bits.
+- **Hybrid compression:** Combine InfiniPot-V token eviction with low-bit storage of retained KV entries.
+- **Mixed precision:** Assign bits per KV head or decoder layer using sensitivity, entropy, or attention distance, with budget-matched random controls.
+- **Analysis:** Inspect attention distance, question-to-video attention, and V-norm-weighted contributions. Replay identical retained tokens to isolate quantization effects.
+- **Efficiency measurement:** Measure decode latency, peak GPU memory, and throughput alongside accuracy.
 
 ## Method
 
-- **Backbone eviction**: InfiniPot-V streaming compression (`--use_block_processing --compression_method infinipot-v`,
-  `--tar_ratio`, `--query_ratio`, optional `--kv_budget` / `--compress_ratio`).
-- **Low-bit KV storage**: `--kv_bits {16,4,2,mixed}`; with 4 / 2 the block size and compressed frame count become
-  FP16-equivalent byte budgets, so low-bit runs keep more tokens at equal memory.
-  - 4-bit: KIVI (`--kv_quantizer kivi`, keys per channel / values per token, `--kivi_group_size`, `--kivi_residual`).
-  - 2-bit: OSCAR (`--kv_quantizer oscar`, calibrated rotations from `scripts/oscar_calibrate.py`,
-    `--oscar_rotation_dir`, `--oscar_clip_k`, `--oscar_clip_v`).
-  - Recent frames, question and generated tokens are kept FP16 (`--recent_fp16_frames`, `--sys_fp16_tokens`).
-- **Mixed precision**: `--kv_bits mixed` with `--head_bits <json|npy>` (`[layers][kv_heads]`, 4 = KIVI, 2 = OSCAR)
-  or `--layer_bits <json>`. Assignments come from `scripts/headmix_assign.py --rule {sensitivity,entropy,random,longdist}`
-  using the sensitivity table (`scripts/headmix_sensitivity.py`, `scripts/headmix_aggregate.py`) or the attention
-  distance table (`scripts/headmix_dist_table.py`, `data/headmix/`).
+| Component | Approach |
+| :--- | :--- |
+| Token selection | InfiniPot-V streaming eviction with temporal-axis redundancy (**TaR**) and value-norm ranking (**VaN**) |
+| Past KV storage | **4-bit KIVI:** per-channel keys, per-token values · **2-bit OSCAR:** calibrated rotations |
+| Protected context | Recent frames, question tokens, and generated tokens stay **FP16** |
+| Precision allocation | Uniform bits, per-head `--head_bits`, or per-layer `--layer_bits` |
+| Budget comparison | Low-bit runs use FP16-equivalent byte budgets to retain more tokens |
 
-## Analysis tools
+**Model:** Qwen2-VL-7B-Instruct. The backbone also supports Qwen2.5-VL.
 
-| Tool | Purpose |
-|---|---|
-| `scripts/dump_attn_kv_maps.py`, `scripts/attn_kv_math.py` | attention maps, attention distance, question-to-video attention, V-norm-weighted output contribution (`--qt_vdim`) |
-| `scripts/dump_v2v_attn.py`, `scripts/v2v_math.py` | video-to-video attention between frames |
-| `scripts/headmix_dist_table.py` | per-head average attention distance table |
-| `attn_sparsity.py` (`--attn_sparsity_dir`) | attention sparsity of the retained cache |
-| `--force_keep_indices_from` + `scripts/submit_quantonly_eval.sh`, `scripts/quantonly_summary.py` | token-matched quantization-only comparison |
-| `scripts/dump_kv_analysis.py`, `scripts/analyze_kv_quant.py`, `scripts/analyze_quant_error_stages.py` | quantization error / SQNR per layer and stage |
-| `scripts/kl_accuracy_corr.py` | output KL vs accuracy |
+## Quick Start
 
-## Setup
-
-- Model: Qwen2-VL-7B-Instruct (Qwen2-VL / Qwen2.5-VL supported by the backbone).
-- Benchmarks: MLVU, Video-MME (`--dataset {videomme,mlvu,lvb,egoschema,sample}`).
-- Metrics: accuracy; decode latency, peak GPU memory and throughput (`scripts/bench_decode.py`).
-
-## Repository layout
-
-```
-qwen_inference_ovu.py   main eval entry (InfiniPot-V streaming + low-bit / mixed-precision KV)
-quant_kv.py             KV quantizers (minmax, KIVI 4-bit, OSCAR 2-bit) and the INT KV pool
-kvcache_utils.py        InfiniPot-V cache compression utilities
-force_keep.py           replay of retained token indices (token-matched comparisons)
-attn_sparsity.py        attention sparsity measurement
-dataset_utils.py        MLVU / Video-MME / LVB / EgoSchema loaders
-scripts/                SLURM submit scripts, OSCAR calibration, head/layer assignment, analysis, plots, benchmarks
-configs/layermix/       layer-wise bit configs
-data/headmix/           per-head tables used by the assignment rules
-docs/                   method notes (KIVI, OSCAR, head-mix, layer-mix, quantization-only, reproduction)
-tests/                  unit and regression tests
-third_party/OSCAR       OSCAR (git submodule)
-legacy/, sample/, images/   from the original InfiniPot-V release
-```
-
-## Installation
+Run from the repository root:
 
 ```bash
-git clone --recursive <this repo>
-pip install -r requirements.txt          # or: bash scripts/setup_env.sh (pinned: requirements.lock.txt)
+git submodule update --init --recursive
+pip install -r requirements.txt
 bash scripts/download_models.sh Qwen/Qwen2-VL-7B-Instruct
 python scripts/prepare_data.py --datasets videomme
 ```
 
-## Usage
+### 1. FP16 Baseline
 
-Backbone only (FP16 InfiniPot-V, as in the original release):
-
-```bash
-# bash scripts/run_ovu.sh [GPU_ID] [MODEL_SIZE] [BLOCK_SIZE] [COMPRESS_FRAMES] [METHOD] [DATASET] [MAX_FRAMES]
-bash scripts/run_ovu.sh 0 7 32 24 infinipot-v mlvu 768
-```
-
-Hybrid compression (eviction + 2-bit OSCAR at the same byte budget):
+Run the original InfiniPot-V eviction pipeline:
 
 ```bash
-python scripts/oscar_calibrate.py --help             # calibrate rotations once
-python qwen_inference_ovu.py --dataset mlvu --model_path Qwen/Qwen2-VL-7B-Instruct \
-    --use_block_processing --compression_method infinipot-v --block_size 32 --compress_frame_num 24 \
-    --kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir <ROT_DIR> --output_dir results/ovu --exp_tag int2_oscar
+# GPU_ID MODEL_SIZE BLOCK_SIZE COMPRESS_FRAMES METHOD DATASET MAX_FRAMES
+bash scripts/run_ovu.sh 0 7 32 24 infinipot-v videomme 768
 ```
 
-4-bit KIVI: `--kv_bits 4 --kv_quantizer kivi --kivi_group_size 32`.
-
-Head-wise mixed precision (attention-distance rule):
+### 2. Hybrid Compression · 4-bit KIVI
 
 ```bash
-python scripts/headmix_assign.py --rule longdist --dist_table data/headmix/avg_attn_dist_qheads_20261117.csv --out_dir <DIR>
-python qwen_inference_ovu.py ... --kv_bits mixed --head_bits <DIR>/<assignment>.json --oscar_rotation_dir <ROT_DIR>
+python qwen_inference_ovu.py \
+  --dataset videomme \
+  --model_path Qwen/Qwen2-VL-7B-Instruct \
+  --use_block_processing --compression_method infinipot-v \
+  --block_size 32 --compress_frame_num 24 \
+  --kv_bits 4 --kv_quantizer kivi --kivi_group_size 32 \
+  --output_dir results/ovu --exp_tag int4_kivi
 ```
 
-SLURM: `scripts/eval_ovu_slurm.sbatch`, `scripts/submit_headmix_eval.sh`, `scripts/submit_layermix_eval.sh`,
-`scripts/submit_quantonly_eval.sh` (each documents its environment variables in the header; `DRY_RUN=1` prints the
-sbatch commands). Efficiency: `python scripts/bench_decode.py --model_path ... --modes ... --budgets ...`.
+<details>
+<summary><strong>2-bit OSCAR & mixed precision</strong></summary>
 
-Tests: `python -m pytest -q tests`.
+For **2-bit OSCAR**, calibrate rotations with `scripts/oscar_calibrate.py` and replace the KIVI options above with:
 
-## Results
+```bash
+--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir <ROT_DIR>
+```
 
-To be added.
+For **mixed precision**, generate assignments with `scripts/headmix_assign.py` using `--rule sensitivity`, `entropy`, `longdist`, or `random`, then pass:
 
-## Acknowledgement
+```bash
+--kv_bits mixed --head_bits <ASSIGNMENT.json> --oscar_rotation_dir <ROT_DIR>
+```
 
-- **InfiniPot-V** (backbone): *InfiniPot-V: Memory-Constrained KV Cache Compression for Streaming Video Understanding*,
-  NeurIPS 2025 ([paper](https://openreview.net/forum?id=hFxOZjHyTg)). The base code is the authors' research
-  re-implementation; their commits are preserved in this repository's history.
-- **KIVI**: tuning-free asymmetric 2/4-bit KV cache quantization (per-channel keys, per-token values).
-- **OSCAR**: rotation-based low-bit KV quantization, included as a submodule
-  ([FutureMLS-Lab/OSCAR](https://github.com/FutureMLS-Lab/OSCAR)).
-- **Qwen2-VL**, **MLVU**, **Video-MME**.
+Use `--layer_bits <CONFIG.json>` for layer-wise assignments. See [`docs/`](docs/) for calibration, assignment, and reproduction notes.
+
+</details>
+
+## Evaluation
+
+| What | Tools / datasets |
+| :--- | :--- |
+| Video understanding | **MLVU**, **Video-MME** |
+| Quantization-only comparison | `force_keep.py` replays identical retained token indices |
+| Latency, peak GPU memory & throughput | `scripts/bench_decode.py` |
+| SLURM experiments | `scripts/eval_ovu_slurm.sbatch`, `scripts/submit_*_eval.sh` |
+| Unit & regression tests | `python -m pytest -q tests` |
+
+## Repository Map
+
+```text
+qwen_inference_ovu.py   Streaming evaluation entry point
+quant_kv.py            KV quantizers and integer KV pool
+kvcache_utils.py       InfiniPot-V cache compression
+force_keep.py          Token-matched replay
+scripts/               Calibration, assignments, analysis, and benchmarks
+configs/layermix/      Layer-wise precision configurations
+data/headmix/          Per-head analysis tables
+docs/                  Method and reproduction notes
+third_party/OSCAR/     OSCAR submodule
+```
+
+## Acknowledgments
+
+- **[InfiniPot-V](https://openreview.net/forum?id=hFxOZjHyTg):** Backbone from the authors’ research re-implementation. Streaming, block-wise vision encoding, and TaR/VaN token selection are inherited; the original commits are preserved in this repository’s history.
+- **KIVI:** Asymmetric KV quantization with per-channel keys and per-token values.
+- **[OSCAR](https://github.com/FutureMLS-Lab/OSCAR):** Rotation-based low-bit KV quantization, included as a submodule.
