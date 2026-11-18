@@ -24,6 +24,8 @@
 #   questions (--max_samples), tag suffix _smoke and job name lmix-<sha>-<cond>-<split>-smoke; its log has the
 #   "[layermix] layer_bits=[...]" line of the run. Smoke results never mix with the full run dirs.
 # Front / back conditions (2026-11-18): CONDS="front2 back2" (configs/layermix/front2.json, back2.json).
+# Head-wise matched conditions (2026-11-18 23:02): CONDS="long16 short16 rand16_seed0 long56 short56 rand56_seed0"
+#   SPLITS=long (configs/headmix_matched/*.json via --head_bits, scripts/headmix_matched_assign.py; tag headmatch_*).
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
@@ -77,6 +79,10 @@ cond_args() {
     case "$1" in
         all4) echo "--kv_bits 4 --kv_quantizer kivi --kivi_group_size 64" ;;
         all2) echo "--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir $ROT_DIR" ;;
+        # Head-wise counterparts (configs/headmix_matched, 2026-11-18): same budget, 16 / 56 KV heads 4-bit
+        long16|short16|rand16_seed0|long56|short56|rand56_seed0)
+           [[ -f "configs/headmix_matched/$1.json" ]] || die "no configs/headmix_matched/$1.json"
+           echo "--kv_bits mixed --head_bits $WT/configs/headmix_matched/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
         *) [[ -f "configs/layermix/$1.json" ]] || die "no configs/layermix/$1.json"
            echo "--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
     esac
@@ -99,7 +105,8 @@ for cond in $CONDS; do
     read -r -a cargs <<< "$(cond_args "$cond")"
     for split in $SPLITS; do
         n=$(shards_of "$split")
-        tag="layermix_${cond}_vmme${split}_6k_pool_${EXPECTED_SHA}"
+        prefix=layermix; [[ -f "configs/headmix_matched/$cond.json" ]] && prefix=headmatch
+        tag="${prefix}_${cond}_vmme${split}_6k_pool_${EXPECTED_SHA}"
         ((smoke)) && tag="${tag}_smoke"
         run_dir="$OUTPUT_DIR/${MODEL##*/}/$tag"
         idx=$(seq 0 $((n - 1)))
