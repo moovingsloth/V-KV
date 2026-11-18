@@ -17,6 +17,15 @@ Layout of each layer's cache (tokens kept in temporal order):
   is dequantized, attended without a mask (every stored past token precedes the queries) and merged with the
   log-sum-exp of the other parts. The whole quantized past is never dequantized at once.
 
+Quantization-only ablations (docs/quantonly_ab.md, uniform "oscar" INT2 caches with --force_keep_indices_from only):
+- sys_fp16_tokens=n: only the first n system tokens stay FP16; the other system tokens are quantized like old vision
+  tokens (OSCAR INT2, the layer's rotation and key mean) at the layer's first compression, when its key mean is
+  fixed, and kept in place as their dequantized FP16 values (simulated storage: nbytes() counts them as INT tokens).
+  None (default) keeps every system token FP16 as before.
+- value_bits_per_layer=[...]: per-layer bit width of the stored values. A layer at 4 while the cache is 2-bit stores
+  its values in KIVI INT4 format (per token, groups of kivi_group_size values along head_dim, fp16 scale / zero, as
+  the "kivi" quantizer's values) and its keys in OSCAR INT2. Real storage: nbytes() counts the real tensors.
+
 Three quantizers:
 - "minmax" (default): the format above, keys normalized per channel first.
 - "oscar": OSCAR (arXiv 2605.17757, third_party/OSCAR). Each token row is rotated by a per-layer orthogonal matrix
@@ -63,8 +72,9 @@ its own format's QuantKVLayer.compress_forced (docs/quantonly.md).
 
 import json
 import math
+import re
 import weakref
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 
@@ -343,6 +353,9 @@ class QuantKVLayer:
         # taken over the whole group while it was FP16; its newer tokens are quantized with them later
         self.kivi_pending = None
         self.kivi_pending_scale = self.kivi_pending_zero = None
+        # cache.sys_fp16_tokens: system tokens [sys_fp16_tokens, sys_quantized + sys_fp16_tokens) hold their INT
+        # round trip (simulated INT storage, counted as INT in nbytes)
+        self.sys_quantized = 0
         # Per-channel key statistics fixed at the first compression; keys are quantized as (k - mean) / std
         self.k_mean = self.k_std = None
         # [1, H, N] bool, with cache.track_core: stored tokens in the InfiniPot-V core (what FP16 eviction keeps in
@@ -373,7 +386,13 @@ class QuantKVLayer:
                 self.kivi_pending_scale, self.kivi_pending_zero]
 
     def nbytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in self._tensors() if t is not None)
+        real = sum(t.numel() * t.element_size() for t in self._tensors() if t is not None)
+        if self.sys_quantized and self.fp_k is not None:
+            # Simulated INT system tokens: their FP16 rows out, their INT bytes in
+            H, D = self.fp_k.shape[1], self.fp_k.shape[3]
+            real += self.sys_quantized * H * (self.cache.layer_quant_token_bytes(self.layer_idx)
+                                              - 2 * D * self.fp_k.element_size())
+        return real
 
     # -- cache interface ----------------------------------------------------
     def append(self, key_states, value_states):
@@ -408,6 +427,9 @@ class QuantKVLayer:
             k = oscar_dequantize(k_codes, k_scale, k_zero, rot_k, bits, torch.float32)
             if self.k_mean is not None:
                 k = k + self.k_mean.float()
+            vb = cache.value_bits(self.layer_idx)
+            if vb != bits:  # value_bits_per_layer: KIVI-format values
+                return k.to(dtype), dequantize_groups(v_codes, v_scale, v_zero, vb, dtype, cache.value_group_size)
             return k.to(dtype), oscar_dequantize(v_codes, v_scale, v_zero, rot_v, bits, dtype)
         k = dequantize_groups(k_codes, k_scale, k_zero, bits, torch.float32, gs)
         if self.k_mean is not None:
@@ -443,7 +465,11 @@ class QuantKVLayer:
         if cache.quantizer == "oscar":
             rot_k, rot_v = self._rotations(k.device)
             kf = k.float() if self.k_mean is None else k.float() - self.k_mean.float()
-            return oscar_quantize(kf, rot_k, cache.oscar_clip_k, bits) + oscar_quantize(v, rot_v, cache.oscar_clip_v, bits)
+            vb = cache.value_bits(self.layer_idx)
+            keys = oscar_quantize(kf, rot_k, cache.oscar_clip_k, bits)
+            if vb != bits:  # value_bits_per_layer: KIVI-format values (per token, groups along head_dim)
+                return keys + quantize_groups(v, vb, cache.value_group_size)
+            return keys + oscar_quantize(v, rot_v, cache.oscar_clip_v, bits)
         kf = k.float()
         if self.k_mean is not None:
             kf = (kf - self.k_mean.float()) / self.k_std.float()
@@ -458,6 +484,22 @@ class QuantKVLayer:
             self.k_mean = k.float().mean(dim=2, keepdim=True).to(STAT_DTYPE)
             return
         self.k_mean, self.k_std = key_channel_stats(k)
+
+    def _quantize_system(self):
+        """
+        cache.sys_fp16_tokens: replace system tokens [sys_fp16_tokens, sys_len) by their INT round trip, once, at the
+        layer's first compression (after its key mean is fixed, so they are quantized like the old vision tokens)
+        """
+        cache = self.cache
+        if cache.sys_fp16_tokens is None or self.sys_quantized:
+            return
+        lo, hi = cache.sys_fp16_tokens, min(cache.sys_len, self.num_fp())
+        if hi <= lo:
+            return
+        kq, vq = self._dequant(*self._quantize(self.fp_k[:, :, lo:hi], self.fp_v[:, :, lo:hi]), self.fp_k.dtype)
+        self.fp_k = torch.cat([self.fp_k[:, :, :lo], kq, self.fp_k[:, :, hi:]], dim=2)
+        self.fp_v = torch.cat([self.fp_v[:, :, :lo], vq, self.fp_v[:, :, hi:]], dim=2)
+        self.sys_quantized = hi - lo
 
     def roundtrip(self, k, v):
         """quantize -> dequantize without storing (FakeQuantEviction); k, v [1, H, n, D] -> same shape and dtype"""
@@ -540,6 +582,7 @@ class QuantKVLayer:
 
         if cache.needs_key_stats and self.k_mean is None:
             self._fix_key_stats(old_k)
+        self._quantize_system()
 
         # Tokens per head that fit next to the FP16 part and the key statistics
         stat_bytes = sum(t.numel() * t.element_size() for t in (self.k_mean, self.k_std) if t is not None)
@@ -667,6 +710,7 @@ class QuantKVLayer:
                 if cache.needs_key_stats and self.k_mean is None:
                     self._fix_key_stats(old_k)
                 new = self._quantize(old_k, old_v)
+                self._quantize_system()
         prev = (self.k_codes, self.k_scale, self.k_zero, self.v_codes, self.v_scale, self.v_zero)
         per_token = (0, 3, 4, 5) if cache.quantizer == "kivi" else range(6)
         merged = list(prev)
@@ -1073,6 +1117,49 @@ class QuantKVLayer:
         return priority.topk(keep, dim=2, largest=False).indices
 
 
+def parse_layer_ranges(text) -> list:
+    """'14-27' / '1,3,5-7' -> sorted unique layer indices; ValueError on a bad item or a duplicate"""
+    out: list = []
+    for item in [t.strip() for t in str(text).split(",") if t.strip()]:
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", item)
+        if not m:
+            raise ValueError(f"layer list items must be N or N-M, got {item!r}")
+        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+        if b < a:
+            raise ValueError(f"empty layer range {item!r}")
+        out.extend(range(a, b + 1))
+    if not out:
+        raise ValueError(f"empty layer list {text!r}")
+    if len(set(out)) != len(out):
+        raise ValueError(f"layer list has duplicates: {text!r}")
+    return sorted(out)
+
+
+def value_bits_from_layers(layers, num_layers: int, high_bits: int = 4, low_bits: int = 2) -> list:
+    """value bit width per layer: high_bits on `layers`, low_bits elsewhere"""
+    bad = [l for l in layers if not 0 <= l < num_layers]
+    if bad:
+        raise ValueError(f"layers {bad} out of range for {num_layers} layers")
+    return [high_bits if l in set(layers) else low_bits for l in range(num_layers)]
+
+
+def validate_quantonly_ab(sys_fp16_tokens, value_bits_per_layer, num_layers: int, bits: int, quantizer: str):
+    """(sys_fp16_tokens, value_bits_per_layer as a tuple) checked for QuantizedKVCache; both None = off"""
+    if sys_fp16_tokens is None and value_bits_per_layer is None:
+        return None, None
+    if quantizer != "oscar" or bits != 2:
+        raise ValueError("sys_fp16_tokens / value_bits_per_layer need a 2-bit OSCAR cache")
+    if sys_fp16_tokens is not None and (not isinstance(sys_fp16_tokens, int) or sys_fp16_tokens < 0):
+        raise ValueError(f"sys_fp16_tokens must be a non-negative integer, got {sys_fp16_tokens!r}")
+    if value_bits_per_layer is not None:
+        value_bits_per_layer = tuple(int(b) for b in value_bits_per_layer)
+        if len(value_bits_per_layer) != num_layers:
+            raise ValueError(f"value_bits_per_layer needs {num_layers} entries, got {len(value_bits_per_layer)}")
+        if set(value_bits_per_layer) - {2, 4}:
+            raise ValueError(f"value_bits_per_layer values must be 2 or 4, got {sorted(set(value_bits_per_layer))}")
+    return sys_fp16_tokens, value_bits_per_layer
+
+
 class QuantizedKVCache:
     """
     Drop-in replacement for DynamicCache in the block-processing path. `update` returns the layer object itself;
@@ -1089,8 +1176,11 @@ class QuantizedKVCache:
                  oscar_rot_v: Optional[torch.Tensor] = None, oscar_clip_k: float = OSCAR_CLIP_K,
                  oscar_clip_v: float = OSCAR_CLIP_V, oscar_center_keys: bool = True, adaptive_pooling: bool = False,
                  kivi_residual: int = KIVI_RESIDUAL, tar: bool = True, van: bool = True,
-                 kivi_group_size: int = KIVI_GROUP):
+                 kivi_group_size: int = KIVI_GROUP, sys_fp16_tokens: Optional[int] = None,
+                 value_bits_per_layer: Optional[Sequence[int]] = None):
         """
+        sys_fp16_tokens, value_bits_per_layer: the quantization-only ablations of the module docstring ("oscar",
+            bits 2 only); None keeps the behavior unchanged
         quantizer: "minmax" (groups of `group_size`, optional key channel normalization), "oscar" (rotations
             oscar_rot_k / oscar_rot_v [num_layers, D, D], per-row clip ratios, one group per row, keys centered
             per channel if oscar_center_keys; group_size and key_channel_norm are ignored) or "kivi" (keys per
@@ -1149,10 +1239,29 @@ class QuantizedKVCache:
         self.adaptive_pooling = adaptive_pooling
         self.tar, self.van = tar, van
         self.evict_recorder = None  # EvictionRecorder (scripts/headmix_sensitivity.py --dump_evict_scores)
+        self.sys_fp16_tokens, self.value_bits_per_layer = validate_quantonly_ab(
+            sys_fp16_tokens, value_bits_per_layer, num_layers, bits, quantizer)
+        self.value_group_size = kivi_group_size  # KIVI INT4 values of value_bits_per_layer
+        if self.value_bits_per_layer is not None:
+            assert head_dim % kivi_group_size == 0, f"head_dim {head_dim} must be a multiple of {kivi_group_size}"
         self.layers = [QuantKVLayer(self, i) for i in range(num_layers)]
 
     def set_evict_recorder(self, recorder: Optional["EvictionRecorder"]):
         self.evict_recorder = recorder
+
+    def value_bits(self, layer_idx: int) -> int:
+        """Bit width of layer layer_idx's stored values (self.bits unless value_bits_per_layer says otherwise)"""
+        return self.bits if self.value_bits_per_layer is None else self.value_bits_per_layer[layer_idx]
+
+    def layer_quant_token_bytes(self, layer_idx: int) -> int:
+        """Bytes one INT token takes in one KV head of layer layer_idx (K and V codes, stats, position)"""
+        vb = self.value_bits(layer_idx)
+        if vb == self.bits:
+            return self.quant_token_bytes
+        D = self.head_dim
+        k_bytes = D * self.bits // 8 + 2 * torch.finfo(OSCAR_STAT_DTYPE).bits // 8
+        v_bytes = D * vb // 8 + (D // self.value_group_size) * 2 * torch.finfo(STAT_DTYPE).bits // 8
+        return k_bytes + v_bytes + torch.iinfo(POS_DTYPE).bits // 8
 
     # FP16 bytes of one token over all layers and KV heads (K and V)
     @property
@@ -1256,6 +1365,11 @@ class QuantizedKVCache:
             "retained_vision_tokens_per_head": n_fp - min(self.sys_len, n_fp) + n_q,
             "kv_bytes": self.nbytes(),
         }
+        if self.sys_fp16_tokens is not None:
+            stats.update(sys_fp16_tokens=self.sys_fp16_tokens,
+                         sys_quant_tokens=max(l.sys_quantized for l in self.layers))
+        if self.value_bits_per_layer is not None:
+            stats.update(value_bits_per_layer=list(self.value_bits_per_layer))
         if self.quantizer == "kivi":
             stats.update(kivi_key_groups=0 if layer.k_groups is None else layer.k_groups.numel(),
                          kivi_fp16_carry_tokens=layer.fp_carry,
