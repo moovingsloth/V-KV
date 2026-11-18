@@ -1,0 +1,73 @@
+% Copy selected figures; requires \usepackage{graphicx}.
+% Assumes these PDFs are in the same directory as this LaTeX snippet.
+% Source/setting audit is in README.md. pp = percentage points.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{01_precision_budget.pdf}
+  \caption{Video-MME accuracy at equal nominal KV-byte budgets (Qwen2-VL-7B, n=2,700; no pooling).}
+  \label{fig:01-precision-budget}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{02_cross_benchmark.pdf}
+  \caption{INT4 accuracy change relative to FP16 within each reported model, benchmark and budget; differences are computed from the displayed table values.}
+  \label{fig:02-cross-benchmark}
+\end{figure}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{03_model_budget.pdf}
+  \caption{Equal-budget accuracy for two 7B models on the Video-MME development subset (n=540; no pooling). Each panel is a separate experiment.}
+  \label{fig:03-model-budget}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{04_token_retention.pdf}
+  \caption{Retained-token capacity and recall of FP16-selected tokens at equal KV-byte budgets (Qwen2-VL-7B, Video-MME subset).}
+  \label{fig:04-token-retention}
+\end{figure*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{05_pooling.pdf}
+  \caption{Pooling ablation with INT4 KV storage on Qwen2-VL-7B. Full Video-MME (3K/6K) and the development subset (12K) are shown separately.}
+  \label{fig:05-pooling}
+\end{figure}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{06_selection_ablation.pdf}
+  \caption{INT4 selection ablation relative to FP16 TaR+VaN at the same KV-byte budget (Qwen2-VL-7B, Video-MME dev, n=540; pooling off).}
+  \label{fig:06-selection-ablation}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{07_mlvu_tradeoff.pdf}
+  \caption{MLVU task-mean accuracy versus KV storage, with changes by task group relative to FP16 (Qwen2-VL-7B, n=2,174; no pooling).}
+  \label{fig:07-mlvu-tradeoff}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{08_efficiency.pdf}
+  \caption{Retained-token capacity, per-sample latency and peak allocated GPU memory on MLVU (Qwen2-VL-7B, n=2,174). Ratios use FP16 at the same budget.}
+  \label{fig:08-efficiency}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{09_fused_kernel.pdf}
+  \caption{Fused versus PyTorch dequantization/attention paths on Video-MME dev (Qwen2-VL-7B, n=540). Speedup uses mean decode latency per question.}
+  \label{fig:09-fused-kernel}
+\end{figure*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{10_kl_answer_flips.pdf}
+  \caption{Last-prompt-token attention KL and paired answer flips under fixed token selection (Qwen2-VL-7B, Video-MME, n=2,700; 6K tokens).}
+  \label{fig:10-kl-answer-flips}
+\end{figure}

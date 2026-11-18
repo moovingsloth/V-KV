@@ -1,0 +1,22 @@
+% Requires graphicx. Paths are relative to this bundle root.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{main_figures/M1_memory_accuracy.pdf}
+  \caption{Memory–accuracy trade-offs of FP16, INT4 (KIVI), and INT2+OSCAR for Qwen2-VL-7B without pooling. Light/dark markers denote 3K/12K budgets. Each panel uses a separate evaluation cohort.}
+  \label{fig:M1-memory-accuracy}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{main_figures/M2_retention_precision.pdf}
+  \caption{Accuracy changes relative to FP16 when quantizing a fixed retained-token count (open markers) or using the same nominal KV-byte budget to retain more tokens (filled markers). Qwen2-VL-7B and Qwen2.5-VL-7B, Video-MME dev, n=540. INT4=KIVI; INT2=OSCAR.}
+  \label{fig:M2-retention-precision}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\linewidth]{main_figures/M3_systems_cost.pdf}
+  \caption{Capacity, peak allocated GPU memory and runtime on MLVU (a–b; n=2,174), and decode speedup versus accuracy change for fused kernels on Video-MME dev (c; n=540). All models are Qwen2-VL-7B. Ratios in (a–b) use FP16 at the same budget; light/dark markers denote 3K/12K.}
+  \label{fig:M3-systems-cost}
+\end{figure*}
