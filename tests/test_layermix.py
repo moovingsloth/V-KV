@@ -35,6 +35,8 @@ CONFIG_DIR = os.path.join(ROOT, "configs", "layermix")
 RED = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 22, 24]
 BLUE = [0, 12, 13, 15, 16, 17, 18, 19, 20, 21, 23, 25, 26, 27]
 RAND = [0, 1, 4, 5, 8, 10, 12, 13, 16, 19, 21, 22, 23, 27]
+# 2026-11-19 random 4-layer 2-bit control: sorted(default_rng(0).choice(28, 4, replace=False))
+RAND4LO = [7, 13, 16, 21]
 # 2026-11-18 front / back conditions: the 4-bit layers of front2 (layers 0-13 at 2 bits) and back2 (layers 14-27)
 FRONT2_HIGH = list(range(14, 28))
 BACK2_HIGH = list(range(14))
@@ -86,6 +88,24 @@ class TestLayerBitsSpec(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_layer_bits(os.path.join(CONFIG_DIR, "red4_blue2.json"), 27)
 
+
+    def test_four_layer_low_configs(self):
+        """long4lo / short4lo / first4lo / last4lo / rand4lo_seed0 (2026-11-18/19): 4 layers 2-bit, 24 layers 4-bit"""
+        import numpy as np
+        rand4lo = sorted(np.random.default_rng(0).choice(28, 4, replace=False).tolist())
+        self.assertEqual(rand4lo, RAND4LO)
+        expect = {"long4lo": [4, 5, 6, 7], "short4lo": [15, 16, 18, 27], "first4lo": [0, 1, 2, 3],
+                  "last4lo": [24, 25, 26, 27], "rand4lo_seed0": RAND4LO}
+        for name, low in expect.items():
+            with self.subTest(name=name):
+                with open(os.path.join(CONFIG_DIR, f"{name}.json")) as f:
+                    raw = json.load(f)
+                bits = load_layer_bits(os.path.join(CONFIG_DIR, f"{name}.json"), 28)
+                self.assertEqual([i for i in range(28) if bits[i] == 2], low)
+                self.assertEqual(raw["low_bit_layers"], low)
+                self.assertEqual(int((bits == 4).sum()), 24)
+                self.assertAlmostEqual(float(bits.double().mean()), 26 / 7)
+                self.assertEqual(raw["avg_bits"], 3.7143)
 
     def test_front_back_configs(self):
         """front2 / back2: first / last 14 layers at 2 bits, 14 layers at 4 bits, mean 3 bits like the 11/17 conditions"""

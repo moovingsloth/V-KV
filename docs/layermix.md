@@ -28,6 +28,7 @@ and all-4 / all-2 layer bits reproduce `--kv_bits 4 --kv_quantizer kivi` / `--kv
 | red4_blue2.json | 1 2 3 4 5 6 7 8 9 10 11 14 22 24 (red) |
 | blue4_red2.json | 0 12 13 15 16 17 18 19 20 21 23 25 26 27 (blue; reverse control) |
 | rand4_seed0.json | 0 1 4 5 8 10 12 13 16 19 21 22 23 27 (`numpy.random.default_rng(0).choice(28, 14, replace=False)`) |
+| rand4lo_seed0.json | 2-bit OSCAR layers 7 13 16 21 (`sorted(numpy.random.default_rng(0).choice(28, 4, replace=False))`), other 24 layers 4-bit KIVI g64, mean 3.7143 bits (2026-11-19, random control of long4lo/short4lo/first4lo/last4lo, long only) |
 
 Source of red / blue: box `/workspace/infinipot-v/figures/attn_tokenpos_20261117/avg_attn_dist_heads_slot01_mlvu.npy`
 (MLVU needle video, [28 layers, 28 heads, 256 bins]): head mean, per-layer curve minus its linear fit, bin mean; top 14

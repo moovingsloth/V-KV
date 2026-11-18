@@ -25,6 +25,7 @@
 #   "[layermix] layer_bits=[...]" line of the run. Smoke results never mix with the full run dirs.
 # Front / back conditions (2026-11-18): CONDS="front2 back2" (configs/layermix/front2.json, back2.json).
 # 4-layer 2-bit conditions (2026-11-18 23:07): CONDS="long4lo short4lo first4lo last4lo" (4 layers 2-bit OSCAR, other 24 4-bit).
+# Random 4-layer 2-bit control (2026-11-19 07:04): CONDS="rand4lo_seed0" (layers 7 13 16 21 = sorted default_rng(0).choice(28, 4)).
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
