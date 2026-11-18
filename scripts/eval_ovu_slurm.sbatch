@@ -79,6 +79,9 @@ nvidia-smi --query-gpu=index,name,driver_version,memory.total --format=csv,nohea
 gpus_per_worker="${SLURM_GPUS_PER_TASK:-1}"
 gpu_args=(--gpus-per-task="$gpus_per_worker")
 ((gpus_per_worker == 1)) && gpu_args+=(--gpu-bind=single:1)
+# Python stdout / stderr go to the per-worker files under $RUN_DIR/logs; if srun fails, copy the tail of each worker's
+# stderr into this job's slurm log so the traceback is visible there too.
+srun_rc=0
 srun --ntasks="$num_workers" "${gpu_args[@]}" --kill-on-bad-exit=1 \
     --output="$RUN_DIR/logs/job-${SLURM_JOB_ID}-worker-%t.out" \
     --error="$RUN_DIR/logs/job-${SLURM_JOB_ID}-worker-%t.err" \
@@ -94,7 +97,16 @@ srun --ntasks="$num_workers" "${gpu_args[@]}" --kill-on-bad-exit=1 \
             --compress_frame_num "$COMPRESS_FRAMES" --compression_method "$METHOD" \
             --max_frames_num "$MAX_FRAMES" --load_dumped \
             --num_shards "$TOTAL_SHARDS" --shard_index "$shard" "$@"
-    ' infinipot-v-eval "$@"
+    ' infinipot-v-eval "$@" || srun_rc=$?
+if ((srun_rc != 0)); then
+    echo "srun failed (exit $srun_rc); worker stderr tails from $RUN_DIR/logs:"
+    for f in "$RUN_DIR/logs/job-${SLURM_JOB_ID}-worker-"*.err; do
+        [[ -f "$f" ]] || continue
+        echo "===== $f (last 40 lines)"
+        tail -n 40 "$f"
+    done
+    exit "$srun_rc"
+fi
 
 # Merge when every shard is done. A 1-GPU / single-shard run writes flat results under
 # $RUN_DIR (no shards/), so treat that as already complete and skip find/merge.
