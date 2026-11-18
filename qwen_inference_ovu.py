@@ -606,8 +606,11 @@ class OfflineVideoEval:
             raise ValueError(f"kv_quantizer must be one of {', '.join(QUANTIZERS)}, got {kv_quantizer}")
         if kv_quantizer == "kivi" and (kept_kv_bits < 16 or fake_quant_bits):
             raise NotImplementedError("kv_quantizer kivi supports the INT storage (kv_bits 4 / 2) only")
-        if kivi_group_size != KIVI_GROUP and kv_quantizer not in ("kivi", HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER):
-            raise ValueError(f"kivi_group_size applies to kv_quantizer kivi only, got {kv_quantizer}")
+        # kivi_group_size also sets the KIVI INT4 value groups of value_4bit_layers (condition B, kv_quantizer oscar)
+        if (kivi_group_size != KIVI_GROUP and kv_quantizer not in ("kivi", HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER)
+                and not (kv_quantizer == "oscar" and value_4bit_layers is not None)):
+            raise ValueError(f"kivi_group_size applies to kv_quantizer kivi (or oscar with value_4bit_layers) only, "
+                             f"got {kv_quantizer}")
         if kivi_group_size < 1:
             raise ValueError(f"kivi_group_size must be positive, got {kivi_group_size}")
         if kv_quantizer == "oscar" and not oscar_rotation_dir:

@@ -233,7 +233,8 @@ class TestTinyModelReplay(unittest.TestCase):
     def test_conditions(self):
         _, s2 = self._replay()
         evA, sA = self._replay(sys_fp16_tokens=1)
-        evB, sB = self._replay(value_4bit_layers=[1], kivi_group_size=32)
+        # a non-default kivi_group_size (the runs pass 64) must pass the constructor checks with kv_quantizer oscar
+        evB, sB = self._replay(value_4bit_layers=[1], kivi_group_size=16)
         for st in (s2, sA, sB):
             self.assertTrue(st["force_keep_ok"])
             self.assertEqual(st["quant_tokens_per_head"], s2["quant_tokens_per_head"])
@@ -245,10 +246,47 @@ class TestTinyModelReplay(unittest.TestCase):
         self.assertEqual(cA["sys_fp16_tokens"], 1)
         self.assertNotIn("value_bits_per_layer", cA)
         self.assertEqual((cB["value_4bit_layers"], cB["value_bits_per_layer"], cB["value_kivi_group_size"]),
-                         ([1], [2, 4], 32))
+                         ([1], [2, 4], 16))
+        with self.assertRaises(ValueError):  # kivi_group_size with oscar only for value_4bit_layers
+            self.base._make(force_keep_indices_from=self.base.ref_dir, kv_bits=2, kv_quantizer="oscar",
+                            oscar_rotation_dir=self.base.rot_dir, kivi_group_size=16)
         with self.assertRaises(ValueError):  # replay only
             self.base._make(kv_bits=2, kv_quantizer="oscar", oscar_rotation_dir=self.base.rot_dir,
                             sys_fp16_tokens=1)
+
+
+class TestSbatchFailureLog(unittest.TestCase):
+    """scripts/eval_ovu_slurm.sbatch: a failing srun copies the worker stderr tail into the slurm log (job 124058_0
+    failed with only 'srun: error ... exit code 1' there; the traceback was in $RUN_DIR/logs/job-*-worker-0.err)"""
+
+    def _block(self):
+        text = open(os.path.join(ROOT, "scripts", "eval_ovu_slurm.sbatch")).read()
+        start = text.index("srun_rc=0")
+        end = text.index('    exit "$srun_rc"\nfi\n', start) + len('    exit "$srun_rc"\nfi\n')
+        return text[start:end]
+
+    def _run(self, rc):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            stub = (f'srun() {{ printf "Traceback\\nValueError: bad option\\n" > "$RUN_DIR/logs/job-7-worker-0.err"; '
+                    f'return {rc}; }}\n')
+            script = "set -euo pipefail\n" + stub + self._block() + 'echo "after srun"\n'
+            env = dict(os.environ, RUN_DIR=d, SLURM_JOB_ID="7", num_workers="1")
+            os.makedirs(os.path.join(d, "logs"))
+            return subprocess.run(["bash", "-c", 'gpu_args=(); ' + script], env=env, capture_output=True, text=True)
+
+    def test_failure_prints_worker_stderr(self):
+        p = self._run(1)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("srun failed (exit 1)", p.stdout)
+        self.assertIn("ValueError: bad option", p.stdout)
+        self.assertNotIn("after srun", p.stdout)
+
+    def test_success_continues(self):
+        p = self._run(0)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("after srun", p.stdout)
+        self.assertNotIn("srun failed", p.stdout)
 
 
 class TestSubmitAB(unittest.TestCase):
