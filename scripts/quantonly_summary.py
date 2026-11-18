@@ -35,8 +35,9 @@ from typing import Dict, Iterable, List, Iterator, Optional, Tuple
 
 import numpy as np
 
-TAG_RE = re.compile(r"^quantonly_(?P<cond>.+?)_vmme(?P<split>long|short|medium)_6k_pool(?P<mode>_reason)?_"
-                    r"(?P<sha>[0-9a-f]+)$")
+# mode: _reason, _reasonmin<N> (--min_new_tokens, c86fd3a and later) or _min<N>, then an optional _smoke
+TAG_RE = re.compile(r"^quantonly_(?P<cond>.+?)_vmme(?P<split>long|short|medium)_6k_pool"
+                    r"(?P<mode>_reason(?:min\d+)?|_min\d+)?(?P<smoke>_smoke)?_(?P<sha>[0-9a-f]+)$")
 FIELDS = ["condition", "split", "n", "accuracy", "latency_s", "latency_excl_sparsity_s", "prefill_s", "decode_s",
           "peak_alloc_gib_max", "peak_alloc_gib_mean", "peak_reserved_gib_max", "peak_reserved_gib_mean",
           "questions_per_gpu_hour", "questions_per_gpu_hour_excl_sparsity", "decode_tok_per_s",
@@ -53,7 +54,8 @@ class Run:
         self.dir = os.path.dirname(path) if path.endswith(".json") else path
         self.rows, self.config, self.source = load_rows(path)
         m = TAG_RE.match(os.path.basename(os.path.normpath(self.dir)))
-        self.condition = condition or (m.group("cond") + (m.group("mode") or "") if m else os.path.basename(self.dir))
+        self.condition = condition or (m.group("cond") + (m.group("mode") or "") + (m.group("smoke") or "")
+                                       if m else os.path.basename(self.dir))
         self.commit = (self.config.get("git_commit") or (m.group("sha") if m else None))
 
 
