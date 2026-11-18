@@ -5,6 +5,10 @@ This module contains:
 - EvalDataset: Dataset class for loading various video QA benchmarks
 - format_question: Format questions based on dataset type
 - extract_answer: Extract answers from model responses
+
+answer_mode (--answer_mode, docs/quantonly.md): "letter" (default) asks for the option letter alone; "reason"
+(Video-MME only) asks for the letter first and then an explanation of why; extract_reason_answer takes the first
+standalone option letter.
 """
 
 import os
@@ -39,8 +43,12 @@ class EvalDataset(torch.utils.data.IterableDataset):
             raise NotImplementedError(f"Dataset not available: {self.dataset}. Choose from {{videomme, mlvu, egoschema, lvb, sample}}")
     
     def _load_videomme(self):
-        """Load VideoMME dataset"""
-        data_list = load_dataset("lmms-lab/Video-MME")
+        """Load VideoMME dataset (a local copy of the lmms-lab/Video-MME parquet is used when present)"""
+        local_parquet = os.path.join(self.data_path, "videomme", "test-00000-of-00001.parquet")
+        if os.path.exists(local_parquet):
+            data_list = load_dataset("parquet", data_files=local_parquet, split="train")
+        else:
+            data_list = load_dataset("lmms-lab/Video-MME", split="test")
         results = []
         
         for item in data_list:
@@ -56,6 +64,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
             
             results.append({
                 "questions": item["question"],
+                "question_id": item.get("question_id"),
                 "video": video_path,
                 "subtitle": os.path.join(self.data_path, "subtitle", f"{video_ytid}.srt"),
                 "video_name": video_ytid,
@@ -92,6 +101,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
                     "video": os.path.join(self.data_path, video_folder, data["video"]),
                     "video_name": data["video"],
                     "questions": data["question"],
+                    "question_id": data.get("question_id"),
                     "prompt": question,
                     "answer": answer,
                     "duration": data["duration"],
@@ -126,6 +136,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
                     "video": os.path.join(self.data_path, "video", data["video"]),
                     "video_name": data["video"],
                     "questions": data["question"],
+                    "question_id": data.get("question_id"),
                     "prompt": question,
                     "answer": data["answer"],
                     "duration": data["duration"],
@@ -156,6 +167,7 @@ class EvalDataset(torch.utils.data.IterableDataset):
                 "video": os.path.join(self.data_path, "video", f"{key}.mp4"),
                 "video_name": key,
                 "questions": data["question"],
+                "question_id": key,
                 "prompt": prompt,
                 "answer": answer_map.get(answer),
                 "choices": ", ".join(f"{i}.{opt}" for i, opt in enumerate(options)),
@@ -192,24 +204,35 @@ class EvalDataset(torch.utils.data.IterableDataset):
         return self.data[i]
 
 
-def format_question(data_item, dataset_name):
+ANSWER_MODES = ("letter", "reason")
+VIDEOMME_LETTER_INSTRUCTION = "Respond with only the letter (A, B, C, or D) of the correct option."
+VIDEOMME_REASON_INSTRUCTION = ("Respond with the letter (A, B, C, or D) of the correct option first, then explain "
+                               "why it is the correct answer.")
+
+
+def format_question(data_item, dataset_name, answer_mode="letter"):
     """
     Format question based on dataset type
     
     Args:
         data_item: Single data item from dataset
         dataset_name: Name of the dataset
+        answer_mode: "letter" (default prompt) or "reason" (Video-MME only: the letter first, then why)
         
     Returns:
         Formatted question string
     """
+    if answer_mode not in ANSWER_MODES:
+        raise ValueError(f"answer_mode must be one of {', '.join(ANSWER_MODES)}, got {answer_mode}")
+    if answer_mode == "reason" and dataset_name != "videomme":
+        raise NotImplementedError(f"answer_mode reason is implemented for videomme only, not {dataset_name}")
     if dataset_name == "videomme":
         q = data_item["questions"]
         ops = data_item["choices"]
         instruct = f"Question: {q}\nOptions:\n"
         for op in ops:
             instruct += f"{op}\n"
-        instruct += "Respond with only the letter (A, B, C, or D) of the correct option.\n"
+        instruct += (VIDEOMME_REASON_INSTRUCTION if answer_mode == "reason" else VIDEOMME_LETTER_INSTRUCTION) + "\n"
         return instruct.rstrip()
     
     elif "mlvu" in dataset_name or dataset_name == "egoschema" or "lvb" in dataset_name:
@@ -222,17 +245,32 @@ def format_question(data_item, dataset_name):
         raise NotImplementedError(f"Question formatting not implemented for dataset: {dataset_name}")
 
 
-def extract_answer(response, dataset_name):
+def extract_reason_answer(response, letters="ABCD"):
+    """
+    answer_mode reason (Dongwon 11/17 18:57: letter first, then the explanation; scored by the first option letter):
+    the FIRST standalone option letter of the response (not part of a word, e.g. "B", "(B)", "B." or "**B**");
+    None if there is none
+    """
+    found = re.search(rf"(?<![A-Za-z0-9])([{letters}])(?![A-Za-z0-9])", response)
+    return found.group(1) if found else None
+
+
+def extract_answer(response, dataset_name, answer_mode="letter"):
     """
     Extract answer from model response based on dataset format
     
     Args:
         response: Raw model response
         dataset_name: Name of the dataset
+        answer_mode: "letter" (first option letter, unchanged) or "reason" (extract_reason_answer)
         
     Returns:
         Extracted answer letter
     """
+    if answer_mode == "reason":
+        return extract_reason_answer(response, "ABCDE" if "ego" in dataset_name or "lvb" in dataset_name else "ABCD")
+    if answer_mode != "letter":
+        raise ValueError(f"answer_mode must be one of {', '.join(ANSWER_MODES)}, got {answer_mode}")
     response = response.replace("Answer", "")
     
     if "ego" in dataset_name or "lvb" in dataset_name:
@@ -262,11 +300,13 @@ def get_default_data_path(dataset_name):
     Returns:
         Default data path string
     """
+    # Layout produced by scripts/prepare_data.py
+    data_root = os.environ.get("INFINIPOT_DATA", "/data/dlehddnjs245/datasets/InfiniPot-V")
     default_paths = {
-        "mlvu": "your MLVU directory",
-        "ego": "your egoschema directory",
-        "mme": "your videomme directory",
-        "lvb": "your longvideobench directory",
+        "mlvu": os.path.join(data_root, "MLVU"),
+        "ego": os.path.join(data_root, "egoschema"),
+        "mme": os.path.join(data_root, "videomme"),
+        "lvb": os.path.join(data_root, "lvb"),
         "sample": "sample",
     }
     
