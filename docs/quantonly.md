@@ -195,3 +195,6 @@ Partial results resume from partial.jsonl if a shard is resubmitted.
 2. tok-all4 / tok-all2 accuracy on long / short should equal 121812 / 121813 (same replay code path for single-width
    caches; the only new code on that path is the sparsity observer, which does not change outputs).
 3. Sparsity counts the system and question tokens as keys (N includes them), as specified.
+
+Conditions A (only the first system token FP16) and B (late-layer values INT4): docs/quantonly_ab.md,
+scripts/submit_quantonly_ab.sh.
