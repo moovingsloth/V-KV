@@ -227,6 +227,7 @@ class AttentionHooks:
         self._rope_wrapped = []
         self.qt = None  # Figure-2 style dump state (setup_qtfig2)
         self.qv = None  # question-token probs / per-head output state (setup_qt_vdim)
+        self.v2v = None  # video-query statistics (scripts/v2v_math.V2VAccumulator, dump_v2v_attn.py)
         self.capture_pre_rope = True
 
     def reset(self):
@@ -398,6 +399,17 @@ class AttentionHooks:
             qv["rows_done"][layer][rs:re_] = True
             del probs
 
+    def record_v2v(self, module, query, key, value, out, scaling):
+        """Video-query rows of a prefill forward -> V2VAccumulator (no-op unless self.v2v is set)."""
+        acc = self.v2v
+        if acc is None or self.mode != "prefill":
+            return
+        layer = self.layer_of.get(id(module))
+        if not acc.wants(layer):
+            return
+        attn_output = out[0] if isinstance(out, (tuple, list)) else out
+        acc.record(layer, query, key, value, attn_output, scaling)
+
     def record_pre_rope(self, k):
         # k: [B, Hkv, S, D] new tokens, pre-RoPE
         if self.mode is None or not self.capture_pre_rope:
@@ -427,6 +439,7 @@ class AttentionHooks:
                 out = _original(module, query, key, value, attention_mask, *args, **kwargs)
                 self.record_qtfig2(module, query, key, out, scaling)
                 self.record_qt_vdim(module, query, key, out, scaling)
+                self.record_v2v(module, query, key, value, out, scaling)
                 return out
 
             AttentionInterface.register(name, forward)
