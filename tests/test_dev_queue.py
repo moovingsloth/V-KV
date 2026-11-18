@@ -8,7 +8,8 @@ Tests for the dev queue additions: --kivi_group_size, --video_list and scripts/s
 - The INT4 KIVI prefill with group 64 keeps its budgets and records the group size; kivi_group_size needs kivi.
 - --video_list keeps the listed videos' samples (before sharding).
 - submit_dev_queue.sh: budgets, eval args (kept_* modes too), EXP_TAG, MODEL, PYTHON_BIN, "<jobid> <run>", nothing
-  submitted on a bad run or on oscar runs of another model without ROT_DIR.
+  submitted on a bad run or on oscar runs of another model without ROT_DIR; QUESTION_IDS appends --question_ids, the
+  commands without it are unchanged.
 CPU only.
 """
 
@@ -196,7 +197,8 @@ class TestSubmitDevQueue(unittest.TestCase):
         for f in ("k_rotation_qqt_r_h_pbr.pt", "v_rotation_sst_r_h_pbr.pt"):
             (self.rot / f).write_text("")
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("PYTHON_BIN", "DRY_RUN", "MODEL", "EXP_TAG", "BLOCK_SIZE", "COMPRESS_FRAMES")}
+                    if k not in ("PYTHON_BIN", "DRY_RUN", "MODEL", "EXP_TAG", "BLOCK_SIZE", "COMPRESS_FRAMES",
+                                 "EXTRA_ARGS", "TAG_SUFFIX", "QUESTION_IDS", "NTASKS", "JOB_PREFIX")}
         self.env.update(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", REC=str(self.tmp / "rec"),
                         DEV_LIST="dev.txt", ROT_DIR="rot")
 
@@ -316,6 +318,48 @@ class TestSubmitDevQueue(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("BLOCK_SIZE=46 COMPRESS_FRAMES=34", res.stdout)
         self.assertEqual(self._calls(), [])
+
+    def test_kept_overlap_dry_run(self):
+        runs = ["kept_int4_kivi_g64_3k", "kept_int4_kivi_g64_12k", "kept_int2_oscar_3k", "kept_int2_oscar_12k"]
+        video_list = ROOT / "scripts" / "kept_overlap_videos.txt"
+        self.assertEqual(video_list.read_text().splitlines(), ["InHaW59CmDw", "xKiRmesHWIA"])
+        res = self._run(*runs, DRY_RUN="1", DEV_LIST=str(video_list), EXTRA_ARGS="--kept_overlap_diag",
+                        TAG_SUFFIX="_overlap", NTASKS="1", JOB_PREFIX="ipv-ovl1g")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        commands = res.stdout.splitlines()
+        self.assertEqual(len(commands), 4)
+        for run, command in zip(runs, commands):
+            self.assertIn(f"EXP_TAG=dev_{run}_overlap ", command)
+            self.assertIn(f"--video_list {video_list} --kept_overlap_diag", command)
+            self.assertIn(f"-J ipv-ovl1g-{run} ", command)
+            self.assertIn("--ntasks=1 ", command)
+        self.assertEqual(self._calls(), [])
+
+    def test_question_ids_dry_run(self):
+        """QUESTION_IDS appends --question_ids after EXTRA_ARGS; unset or empty, the commands are those of 4a33a21"""
+        runs = {"kept_int4_kivi_g64_3k": "--kv_bits 16 --kept_kv_bits 4 --kv_quantizer kivi --kivi_group_size 64",
+                "fp16_12k": "--kv_bits 16"}
+        unchanged = [
+            f"MODEL=Qwen/Qwen2-VL-7B-Instruct DATASET=videomme METHOD=infinipot-v BLOCK_SIZE={self.BUDGETS[budget][0]} "
+            f"COMPRESS_FRAMES={self.BUDGETS[budget][1]} MAX_FRAMES=768 OUTPUT_DIR=results/ovu EXP_TAG=dev_{run} "
+            f"sbatch --parsable --array=0 -J ipv-dev-{run} --export=ALL scripts/eval_ovu_slurm.sbatch {mode} "
+            f"--video_max_pixels 0 --video_total_pixels 19267584 --tar_ratio 0.5 --query_ratio 0.125 "
+            f"--video_list {self.dev_list} --kept_overlap_diag"
+            for run, mode in runs.items() for budget in [run.rsplit("_", 1)[1]]]
+        for env in ({}, {"QUESTION_IDS": ""}):
+            res = self._run(*runs, DRY_RUN="1", EXTRA_ARGS="--kept_overlap_diag", **env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.splitlines(), unchanged, env)
+        res = self._run(*runs, DRY_RUN="1", EXTRA_ARGS="--kept_overlap_diag", QUESTION_IDS="592-1,605-1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.splitlines(), [line + " --question_ids 592-1,605-1" for line in unchanged])
+        self.assertEqual(self._calls(), [])
+        # Submitted: one argument, after the other args
+        self.assertEqual(self._run("fp16_12k", QUESTION_IDS="592-1,605-1").returncode, 0)
+        self.assertEqual(self._run("fp16_12k").returncode, 0)
+        (_, with_ids), (_, without) = self._calls()
+        self.assertEqual(with_ids, without + ["--question_ids", "592-1,605-1"])
+        self.assertEqual(without[-2:], ["--video_list", str(self.dev_list)])
 
     def test_budgets_proportional(self):
         """Budgets are 3k x {1, 1.5, 2, 3, 4} (= frames at 130 tokens per frame), 4.5k rounded half up"""

@@ -115,6 +115,128 @@ CPU runs record zero. Aggregates use sample means except GPU peaks (maximum), wi
 without a field are excluded from that field's aggregate.
 Summaries include `git_commit` when available (null for mixed commits).
 
+## Optional kept-token overlap diagnostic
+
+`--kept_overlap_diag` measures composition drift from a true FP16 eviction run, rather than just comparing equal
+token counts. It is off by default and valid only with `--kv_bits 16 --kept_kv_bits 4|2` and real kept storage
+(`auto` resolves to real for KIVI / OSCAR). It rejects `--adaptive_pooling` because merged tokens have no unique
+index identity, and rejects `--compression_method none`.
+
+For each question, a separate FP16 `DynamicCache` receives the same block embeddings and position IDs as the main
+kept-INT stream. Vision encoding runs once. Both streams use the same block schedule and dynamic compression
+target; the reference calls `process_kv_cache` with `quantizer=None`. Each stream tracks absolute vision-token IDs
+per layer and head by appending each block's IDs and gathering its own selections. `KeptKVCache.fp16_view()` keeps
+the selected order across INT storage, FP16 residuals, ragged heads and KIVI leftovers. The logger computes set
+Jaccard per head, then averages over heads and layers. Round 1 is ~1.0 on GPU (exactly 1.0 on CPU tests); any
+shortfall in round 1 is attention-kernel numerics (flash_attn in QuantKVLayer.attend vs HF flash_attention_2), not
+quantization. Later rounds can drift because the kept-INT stream scores dequantized candidates and attends to its
+quantized history. All questions of one video share the same prefill, so their overlap values are identical.
+
+Only diagnostic runs add these fields to each question's `last_stats`, `partial.jsonl` and `results.json`:
+
+- `kept_overlap_jaccard_rounds`: mean Jaccard per compression, in order.
+- `kept_overlap_jaccard_final`, `kept_overlap_rounds`, `kept_overlap_jaccard_final_per_layer`: last-round mean,
+  number of rounds and last-round means over heads for each layer. With no compression: null, 0 and `[]`.
+- `kept_overlap_ref_time_s`: synchronized reference forwards + selection time, excluded from `compress_time_s`.
+- `kept_overlap_prefill_time_excl_ref_s`: `prefill_time - kept_overlap_ref_time_s` (ON only).
+- `kept_overlap_ref_kv_bytes`, `kept_overlap_retained_vision_tokens_per_head_ref`: reference cache bytes and kept
+  count immediately after its last compression (both null if none). Compare the count to that round's main
+  selection count; the final main cache additionally includes the last uncompressed block.
+
+`kept_overlap.json`, next to `efficiency.json`, contains `kept_overlap_diag`, `n_questions`, `n_videos`,
+`mean_jaccard_final`, `min_jaccard_final`, `mean_jaccard_per_round`, `n_questions_per_round`,
+`per_video_mean_jaccard_final`, `mean_jaccard_final_per_video_mean`, `mean_jaccard_per_round_by_video` and `note`.
+The existing means weight questions; the two new means weight videos equally by averaging per-video means.
+Null final values are excluded from means/minima, and each round index uses only questions/videos that reached
+it. Resume and `scripts/merge_shards.py` rebuild this sidecar from saved question
+records. The existing `efficiency.json` format is unchanged. The config adds `kept_overlap_diag: true` only when on;
+flag-off configs, resume identities and saved record fields stay unchanged.
+
+Efficiency is always measured. `kv_bytes` and KV byte peaks still count only the main kept-INT cache, and
+`compress_time_s` excludes reference work. Reference forwards and selection add compute and an FP16 cache, so
+prefill time and GPU peak memory include both streams. `compress_overhead_pct` is skewed in diagnostic runs
+because its `prefill_time` denominator includes reference work. The sidecar note records these timing caveats,
+round-1 kernel numerics and identical overlap values for questions of one video. Diagnostic efficiency numbers
+are not comparable to the eight main runs.
+
+The diagnostic list contains only Video-MME 592 (`InHaW59CmDw`) and 605 (`xKiRmesHWIA`). The existing queue script
+supports `DEV_LIST`, `EXTRA_ARGS`, `TAG_SUFFIX`, `NTASKS` and `JOB_PREFIX`; no script behavior changes are needed.
+Use the dedicated diagnostic worktree below, checked out at the commit that contains this change; it must NOT be
+the main-run worktree `kept-kv-quant`. Keep its existing `env.sh` cache/tmp settings and submit after the main jobs
+have started. Agents never run sbatch/srun; only the operator (Spark) submits the command below.
+
+```bash
+cd /data/dlehddnjs245/projects/InfiniPot-V-wt/kept-kv-overlap
+export PYTHON_BIN=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python
+DEV_LIST=scripts/kept_overlap_videos.txt EXTRA_ARGS="--kept_overlap_diag" TAG_SUFFIX=_overlap NTASKS=1 JOB_PREFIX=ipv-ovl1g bash scripts/submit_dev_queue.sh kept_int4_kivi_g64_3k kept_int4_kivi_g64_12k kept_int2_oscar_3k kept_int2_oscar_12k
+```
+
+The command above is an operator handoff; the diagnostic implementation does not submit jobs. `NTASKS=1` with
+the queue's `--array=0` produces one shard and flat output files. Read
+`results/ovu/Qwen2-VL-7B-Instruct/dev_<run>_overlap/partial.jsonl` for per-question details and
+`results/ovu/Qwen2-VL-7B-Instruct/dev_<run>_overlap/kept_overlap.json` for the summary. For example:
+
+```bash
+"$PYTHON_BIN" -c 'import json; from pathlib import Path; [print(p.parent.name, r.get("video_name"), r.get("question_id"), r.get("kept_overlap_jaccard_final")) for p in Path("results/ovu/Qwen2-VL-7B-Instruct").glob("dev_*_overlap/partial.jsonl") for r in map(json.loads, p.open())]'
+```
+
+`tests/test_kept_overlap.py` covers the frozen e77b975 flag-off paths, on/off main-cache and answer equality,
+first-round and robust-ranking overlap, absolute-ID ordering through residuals / KIVI leftovers, hand-checked
+Jaccard, per-question JSON / sidecar / resume behavior, validation and CLI defaults. `tests/test_dev_queue.py`
+checks all four diagnostic commands with `DRY_RUN=1`.
+
+## Selecting questions (`--question_ids`)
+
+`--question_ids 592-1,605-1` evaluates only the samples whose `question_id` is listed (comma-separated; Video-MME
+ids look like `592-1`). It filters after `--video_list` and before sharding, like the video list. It warns about
+listed ids without a sample and exits if none matches. The default `None` does not filter. `experiment_config`
+records `question_ids` only when it is given. `scripts/submit_dev_queue.sh` appends `--question_ids "$QUESTION_IDS"`
+after `EXTRA_ARGS` when `QUESTION_IDS` is set and non-empty. Without it, the sbatch commands are unchanged.
+Use a new `TAG_SUFFIX` so the run does not resume into the `partial.jsonl` of an earlier run on all questions:
+
+```bash
+DEV_LIST=scripts/kept_overlap_videos.txt QUESTION_IDS=592-1,605-1 EXTRA_ARGS="--kept_overlap_diag" TAG_SUFFIX=_overlap_q NTASKS=1 JOB_PREFIX=ipv-ovl1g bash scripts/submit_dev_queue.sh kept_int4_kivi_g64_3k kept_int4_kivi_g64_12k kept_int2_oscar_3k kept_int2_oscar_12k
+```
+
+## Decode throughput micro-benchmark (`--decode_bench_tokens N`)
+
+`--decode_bench_tokens N` (default 0 = off) times decode on each question's final cache. It works for FP16
+(`DynamicCache`), kept INT (`KeptKVCache`) and the INT path (`QuantizedKVCache`), and only on the block path
+(rejected without `block_size` / `compress_frame_num` or `kv_budget`). It runs after the question is scored and
+its `decode_time` is measured. The answer, `decode_time`, `decode_tokens`, `decode_tok_per_s` and `kv_bytes` stay
+as without it. The benchmark then runs N more forced greedy steps on the same `past_key_values`. It starts from
+the answer's last token, one token per step, and ignores EOS. Each step uses the same `self.model(...)` call as
+`_generation_stage`, so the same attention kernel runs. Steps run under `torch.inference_mode()`, with GPU
+synchronization before and after each step. The generated tokens are discarded.
+
+Only runs with N > 0 add these fields to each question's `last_stats`, `partial.jsonl` and `results.json`:
+
+- `decode_bench_tokens`: the number of steps run (always N).
+- `decode_bench_time_s`, `decode_bench_tok_per_s`: total time of all N steps and N divided by that time.
+- `decode_bench_step_ms_first`: the first step, a warm-up after the answer.
+- `decode_bench_step_ms_mean`, `decode_bench_step_ms_p50`, `decode_bench_step_ms_p90`: steps 2 to N (only the
+  first when N = 1). Percentiles interpolate linearly, as numpy's default does.
+
+`efficiency.json` adds the mean of each field over the questions that have it, plus
+`decode_bench_tok_per_s_total` (all benchmark tokens divided by all benchmark time). These keys are separate from
+`EFFICIENCY_KEYS`, so the `efficiency.json` of runs without the flag does not change. `experiment_config` records
+`decode_bench_tokens` only when N > 0.
+
+The extra steps grow the cache by N tokens. Step i attends to the answer's cache plus i - 1 benchmark tokens.
+The benchmark runs after `inference_time` and the question's GPU peaks are read. `peak_mem_allocated_gib`,
+`peak_mem_reserved_gib` and `inference_time` therefore exclude it, and no field records the benchmark's own
+memory. The cache is freed after the benchmark. Example (operator handoff; agents do not submit):
+
+```bash
+EXTRA_ARGS="--decode_bench_tokens 64" TAG_SUFFIX=_bench64 bash scripts/submit_dev_queue.sh fp16_3k kept_int4_kivi_g64_3k kept_int2_oscar_3k int4_kivi_g64_3k
+```
+
+`tests/test_decode_bench.py` covers both flags. With both off, it checks bit-identity with the frozen 4a33a21 copy
+(`tests/ref_qwen_inference_ovu_4a33a21.py`) for FP16, kept KIVI, kept OSCAR and INT4 KIVI. For N = 3, it checks the
+fields, unchanged answers and cache types. It also checks that N steps run when every step produces EOS, the
+`decode_bench_stats` arithmetic and question id parsing. Further checks cover `main()` filtering, warnings and
+exits. `tests/test_dev_queue.py` checks `QUESTION_IDS` with `DRY_RUN=1`.
+
 ## Tests
 
 `tests/test_kept_kv_real.py` (CPU):

@@ -20,6 +20,7 @@ import subprocess
 
 # Import utilities
 from kvcache_utils import process_kv_cache
+from kept_overlap import KeptOverlapDiagnostic, overlap_summary
 from quant_kv import (QuantizedKVCache, KeptKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, kv_cache_nbytes, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL)
@@ -44,6 +45,10 @@ EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_t
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
                    "max_kv_bytes_before_compress", "max_kv_bytes_after_compress", "kv_mb", "kv_mb_peak",
                    "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
+# --decode_bench_tokens fields (OfflineVideoEval._decode_bench), aggregated apart from EFFICIENCY_KEYS when present
+DECODE_BENCH_KEYS = ["decode_bench_tokens", "decode_bench_time_s", "decode_bench_tok_per_s",
+                     "decode_bench_step_ms_mean", "decode_bench_step_ms_p50", "decode_bench_step_ms_p90",
+                     "decode_bench_step_ms_first"]
 
 
 def _compute_accuracy(stats_dict):
@@ -76,6 +81,15 @@ def _efficiency_summary(results):
     if timed:
         summary["decode_tok_per_s_total"] = sum(r["decode_tokens"] for r in timed) / sum(
             r["decode_time"] for r in timed)
+    # Only for --decode_bench_tokens rows, so that the other runs' efficiency.json stays as before
+    for key in DECODE_BENCH_KEYS:
+        values = [r[key] for r in results if r.get(key) is not None]
+        if values:
+            summary[key] = sum(values) / len(values)
+    benched = [r for r in results if (r.get("decode_bench_time_s") or 0) > 0]
+    if benched:
+        summary["decode_bench_tok_per_s_total"] = sum(r["decode_bench_tokens"] for r in benched) / sum(
+            r["decode_bench_time_s"] for r in benched)
     commits = {r["git_commit"] for r in results if r.get("git_commit") is not None}
     if commits:
         summary["git_commit"] = next(iter(commits)) if len(commits) == 1 else None
@@ -151,6 +165,10 @@ def save_results(final_results, dataset_name, output_path):
     with open(os.path.join(output_path, "efficiency.json"), 'w') as f:
         json.dump(final_results["efficiency"], f, indent=2)
 
+    if final_results["experiment_config"].get("kept_overlap_diag"):
+        with open(os.path.join(output_path, "kept_overlap.json"), "w") as f:
+            json.dump(overlap_summary(final_results["results"]), f, indent=2)
+
     return output_path
 
 
@@ -175,6 +193,44 @@ def filter_by_video_list(data, names):
     kept = [item for item in data if str(item["video_name"]) in wanted]
     found = {str(item["video_name"]) for item in kept}
     return kept, [name for name in names if name not in found]
+
+
+def parse_question_ids(text):
+    """--question_ids "592-1,605-1" -> ["592-1", "605-1"] (blanks skipped, in order without duplicates)"""
+    return list(dict.fromkeys(qid.strip() for qid in text.split(",") if qid.strip()))
+
+
+def filter_by_question_ids(data, question_ids):
+    """(samples whose str(question_id) is in question_ids, listed ids without a sample)"""
+    wanted = set(question_ids)
+    kept = [item for item in data if item.get("question_id") is not None and str(item["question_id"]) in wanted]
+    found = {str(item["question_id"]) for item in kept}
+    return kept, [qid for qid in question_ids if qid not in found]
+
+
+def _percentile(values, q):
+    """q-th percentile of the sorted values, linear interpolation between ranks (numpy's default)"""
+    pos = (len(values) - 1) * q / 100
+    lo = int(pos)
+    hi = min(lo + 1, len(values) - 1)
+    return values[lo] + (values[hi] - values[lo]) * (pos - lo)
+
+
+def decode_bench_stats(step_seconds):
+    """Per-question --decode_bench_tokens fields from the wall time (s) of each step. Time and tok/s cover every step;
+    the step mean / p50 / p90 cover the steps after the first (warm-up, decode_bench_step_ms_first), or the only one"""
+    ms = [t * 1000 for t in step_seconds]
+    steady = sorted(ms[1:] or ms)
+    total = sum(step_seconds)
+    return {
+        "decode_bench_tokens": len(ms),
+        "decode_bench_time_s": total,
+        "decode_bench_tok_per_s": len(ms) / total if total > 0 else None,
+        "decode_bench_step_ms_mean": sum(steady) / len(steady),
+        "decode_bench_step_ms_p50": _percentile(steady, 50),
+        "decode_bench_step_ms_p90": _percentile(steady, 90),
+        "decode_bench_step_ms_first": ms[0],
+    }
 
 
 def resume_key(video_path, question, question_id=None, choices=None):
@@ -240,7 +296,8 @@ class OfflineVideoEval:
                  kept_kv_bits=16, kv_quantizer="minmax", oscar_rotation_dir=None, oscar_clip_k=OSCAR_CLIP_K,
                  oscar_clip_v=OSCAR_CLIP_V, oscar_center_keys=True, fake_quant_bits=0, kivi_residual=KIVI_RESIDUAL,
                  tar=True, van=True, uniform_select=False, model=None, processor=None, kivi_group_size=KIVI_GROUP,
-                 compress_timer=True, equal_bytes=False, kept_kv_storage="auto"):
+                 compress_timer=True, equal_bytes=False, kept_kv_storage="auto", kept_overlap_diag=False,
+                 decode_bench_tokens=0, question_ids=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -309,7 +366,32 @@ class OfflineVideoEval:
                 instead of below it. Changes no selection: it only applies where nothing is evicted
             compress_timer: Time the compression calls (TaR, VaN, pooling, quantization) between
                 torch.cuda.synchronize() calls; per question compress_time_s and compress_overhead_pct (% of prefill)
+            kept_overlap_diag: Run a separate FP16 reference stream and log kept-token set Jaccard. Only for
+                real kept storage without adaptive pooling. Diagnostic prefill time / GPU peaks include both streams.
+            decode_bench_tokens: > 0: once each question's answer, its timings and GPU peaks are recorded, run this
+                many more forced greedy decode steps (EOS ignored) on the answer's cache, timed one by one
+                (decode_bench_* fields; block path only). 0 = off
+            question_ids: Question ids main() filtered the dataset to (--question_ids); only recorded in
+                experiment_config. None = no filter
         """
+        if decode_bench_tokens < 0:
+            raise ValueError(f"decode_bench_tokens must be non-negative, got {decode_bench_tokens}")
+        if decode_bench_tokens and not (kv_budget > 0 or (block_size > 0 and (
+                compress_frame_num > 0 or compression_method == "none"))):
+            raise ValueError("decode_bench_tokens continues the block path's decode; it needs block_size and "
+                             "compress_frame_num (or kv_budget)")
+        self.decode_bench_tokens = decode_bench_tokens
+        self._decode_bench_state = None
+        self.question_ids = question_ids
+        if kept_overlap_diag:
+            real_storage = kept_kv_storage == "real" or (kept_kv_storage == "auto" and kv_quantizer in ("kivi", "oscar"))
+            if kv_bits != 16 or kept_kv_bits not in (4, 2) or not real_storage:
+                raise ValueError("kept_overlap_diag requires kv_bits 16, kept_kv_bits 4 or 2, kept_kv_storage real")
+            if adaptive_pooling:
+                raise ValueError("kept_overlap_diag cannot identify tokens merged by adaptive_pooling")
+            if compression_method == "none":
+                raise ValueError("kept_overlap_diag requires compression_method other than none")
+        self.kept_overlap_diag = kept_overlap_diag
         if kv_bits not in (16, 4, 2):
             raise ValueError(f"kv_bits must be 16, 4 or 2, got {kv_bits}")
         if low_mem_prefill not in ("auto", "on", "off"):
@@ -737,6 +819,8 @@ class OfflineVideoEval:
         # KV bytes after each block's insert / after each compression (max), like the INT path's block log
         self.last_kv_peak = {"before_compress": 0, "after_compress": None}
 
+        overlap = KeptOverlapDiagnostic(*self._kv_shape()[:2], self._sync) if self.kept_overlap_diag else None
+
         # Calculate how many frames to process per block
         # Considering compression: actual new frames = block_size - compress_frame_num (except first block)
         
@@ -799,6 +883,10 @@ class OfflineVideoEval:
             past_key_values = outputs.past_key_values
             peak = self.last_kv_peak
             peak["before_compress"] = max(peak["before_compress"], kv_cache_nbytes(past_key_values))
+
+            if overlap is not None:
+                overlap.forward(self.model, block_inputs_embeds, position_ids,
+                                frame_start * token_per_frame, frame_end * token_per_frame, past_key_values)
             
             # Step 4: KV cache compression for non-last blocks ("none": chunked full-KV prefill)
             if not is_last_block and self.compression_method != "none":
@@ -840,11 +928,16 @@ class OfflineVideoEval:
                                          token_per_frame)
                 if kept_indices is not None:
                     peak["after_compress"] = max(peak["after_compress"] or 0, kv_cache_nbytes(past_key_values))
+
+                if overlap is not None:
+                    overlap.compress(kept_indices, process_kv_cache, compress_kwargs)
             
             # Move to next block
             cur_frame = frame_end
         
         # Return the last position for generation stage
+        if overlap is not None:
+            self._kept_overlap_stats = overlap.stats()
         return past_key_values, position_ids_full
 
     def _kv_shape(self):
@@ -1072,6 +1165,10 @@ class OfflineVideoEval:
             if next_token[0, -1] == eos_token_id:
                 break
         
+        if self.decode_bench_tokens:
+            # Continuation for _decode_bench: the last token is not in the cache yet, position_ids are its positions
+            self._decode_bench_state = (past_key_values, input_ids_current, position_ids)
+
         # Decode generated tokens (excluding instruction)
         output_ids = input_ids_save[:, input_len:]
         self.last_decode_tokens = output_ids.shape[-1]  # includes EOS, excludes question tokens
@@ -1204,11 +1301,37 @@ class OfflineVideoEval:
         )
         self._print(f"KV stats: {kv_stats}")
 
+        if self.kept_overlap_diag:
+            self.last_stats.update(self._kept_overlap_stats)
+            self.last_stats["kept_overlap_prefill_time_excl_ref_s"] = (
+                self.last_stats["prefill_time"] - self.last_stats["kept_overlap_ref_time_s"])
+
         return response
 
     def _sync(self):
         if torch.cuda.is_available():
             torch.cuda.synchronize()
+
+    def _decode_bench(self):
+        """decode_bench_tokens forced greedy decode steps continuing the last answer on its cache (EOS ignored), with
+        _generation_stage's model call, each between GPU synchronizations; the cache grows by that many tokens and is
+        released afterwards"""
+        state, self._decode_bench_state = self._decode_bench_state, None
+        if state is None:
+            raise RuntimeError("decode_bench_tokens needs the block path's _generation_stage")
+        past_key_values, input_ids_current, position_ids = state
+        step_seconds = []
+        with torch.inference_mode():
+            for _ in range(self.decode_bench_tokens):
+                self._sync()
+                start = time.perf_counter()
+                outputs = self.model(input_ids_current, past_key_values=past_key_values, position_ids=position_ids)
+                past_key_values = outputs[1]
+                input_ids_current = outputs[0][:, -1, :].argmax(dim=-1).unsqueeze(1)
+                position_ids = position_ids[:, :, -1:] + 1
+                self._sync()
+                step_seconds.append(time.perf_counter() - start)
+        return decode_bench_stats(step_seconds)
 
     def _timed_compress(self, fn, *args, **kwargs):
         """fn(*args, **kwargs); with compress_timer, its time between GPU synchronizations adds to compress_time_s"""
@@ -1254,7 +1377,7 @@ class OfflineVideoEval:
 
         eff = final_results["efficiency"]["overall"]
         print(f"\nEfficiency (kv_bits={self.kv_bits}, kept_kv_bits={self.kept_kv_bits}):")
-        for key in EFFICIENCY_KEYS:
+        for key in EFFICIENCY_KEYS + DECODE_BENCH_KEYS:
             if key in eff:
                 print(f"  {key}: {eff[key]:.4f}")
         print(f"\nResults saved to: {output_path}")
@@ -1319,6 +1442,9 @@ class OfflineVideoEval:
                if self.kv_bits < 16 else {}),
             # Only when on, so that the configs without it stay as before
             **({"equal_bytes": True} if self.equal_bytes else {}),
+            **({"kept_overlap_diag": True} if self.kept_overlap_diag else {}),
+            **({"decode_bench_tokens": self.decode_bench_tokens} if self.decode_bench_tokens > 0 else {}),
+            **({"question_ids": list(self.question_ids)} if self.question_ids is not None else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -1427,6 +1553,11 @@ class OfflineVideoEval:
                 # Everything PyTorch allocated on the GPU: weights, inputs, KV cache and metadata, temporaries
                 result["peak_mem_allocated_gib"] = torch.cuda.max_memory_allocated() / GIB
                 result["peak_mem_reserved_gib"] = torch.cuda.max_memory_reserved() / GIB
+            if self.decode_bench_tokens:
+                # After the scored answer, its decode / inference times and this question's GPU peaks
+                bench = self._decode_bench()
+                self.last_stats.update(bench)
+                result.update(bench)
             if dataset_name == "videomme":
                 result["duration"] = data_item.get("duration")
             if self.last_positions is not None:
@@ -1504,6 +1635,9 @@ def build_parser():
                         help="--kept_kv_bits 4 / 2: simulated (dequantized values in the FP16 cache, minmax only), "
                              "real (INT codes + scales in memory) or auto = simulated for minmax, real for kivi / "
                              "oscar")
+    parser.add_argument("--kept_overlap_diag", action="store_true",
+                        help="Diagnostic only: compare real kept-INT token identities to an independent FP16 "
+                             "stream (no adaptive_pooling); prefill time and GPU peak include the reference")
     parser.add_argument("--kv_quantizer", type=str, default="minmax", choices=list(QUANTIZERS),
                         help="INT format: minmax (groups of 64, key channel norm), oscar (OSCAR rotation + clip) or "
                              "kivi (KIVI: K per channel / V per token, groups of --kivi_group_size, "
@@ -1560,6 +1694,9 @@ def build_parser():
     parser.add_argument("--dump_positions", type=int, default=0,
                         help="With --kv_bits 4/2: save the kept token positions of this many videos to "
                              "<output>/positions for scripts/kv_coverage.py")
+    parser.add_argument("--decode_bench_tokens", type=int, default=0,
+                        help="After each answer, time this many extra forced greedy decode steps on its cache "
+                             "(EOS ignored; decode_bench_* fields, block path only). 0 = off")
     parser.add_argument("--no_compress_timer", action="store_true",
                         help="Do not time the compression calls (compress_time_s / compress_overhead_pct): skips "
                              "their torch.cuda.synchronize() calls")
@@ -1579,6 +1716,9 @@ def build_parser():
     parser.add_argument("--video_list", type=str, default=None,
                         help="File with one video_name (Video-MME: YouTube id) per line; only those videos' samples "
                              "are evaluated (applied before sharding)")
+    parser.add_argument("--question_ids", type=str, default=None,
+                        help="Comma-separated question_ids (Video-MME: e.g. 592-1,605-1); only those samples are "
+                             "evaluated (after --video_list, before sharding)")
     parser.add_argument("--num_shards", type=int, default=1,
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
@@ -1591,6 +1731,9 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.num_shards:
         parser.error(f"--shard_index must be in [0, {args.num_shards})")
+    question_ids = parse_question_ids(args.question_ids) if args.question_ids is not None else None
+    if question_ids == []:
+        parser.error("--question_ids lists no question id")
 
     # Initialize evaluator
     evaluator = OfflineVideoEval(
@@ -1633,6 +1776,9 @@ def main():
         compress_timer=not args.no_compress_timer,
         equal_bytes=args.equal_bytes,
         kept_kv_storage=args.kept_kv_storage,
+        kept_overlap_diag=args.kept_overlap_diag,
+        decode_bench_tokens=args.decode_bench_tokens,
+        question_ids=question_ids,
     )
 
     # Load dataset
@@ -1645,6 +1791,15 @@ def main():
               f"the dataset{': ' + ', '.join(missing[:10]) if missing else ''})")
         if not dataset.data:
             raise SystemExit(f"--video_list {args.video_list} matches no sample of {args.dataset}")
+    if question_ids is not None:
+        total = len(dataset)
+        dataset.data, missing = filter_by_question_ids(dataset.data, question_ids)
+        print(f"Question ids: {len(dataset)} of {total} samples")
+        if missing:
+            print(f"Warning: --question_ids without a sample{' (after --video_list)' if args.video_list else ''}: "
+                  f"{', '.join(missing)}")
+        if not dataset.data:
+            raise SystemExit(f"--question_ids {args.question_ids} matches no sample of {args.dataset}")
     shard_tag = None
     if args.num_shards > 1:
         total = len(dataset)

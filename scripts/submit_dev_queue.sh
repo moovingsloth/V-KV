@@ -2,7 +2,8 @@
 # Dev-subset queue: Video-MME ($MODEL, default Qwen2-VL-7B; paper sampling, --tar_ratio 0.5 --query_ratio 0.125) on
 # the videos of --video_list, one eval_ovu_slurm.sbatch job per run with --array=0 (default 4 x GPU; NTASKS=1
 # JOB_PREFIX=ipv-dev1g for 1-GPU). EXTRA_ARGS="..." appends qwen_inference_ovu.py args to every run; TAG_SUFFIX is
-# appended to EXP_TAG.
+# appended to EXP_TAG. QUESTION_IDS=592-1,605-1 (non-empty) appends --question_ids "$QUESTION_IDS" after EXTRA_ARGS
+# (only those questions of the listed videos).
 #
 #   bash scripts/submit_dev_queue.sh <run> [<run> ...]     (on the login node; prints "<jobid> <run>" per job)
 #   DRY_RUN=1 bash scripts/submit_dev_queue.sh <run> ...   (prints the sbatch commands only)
@@ -30,12 +31,12 @@
 # Environment: DEV_LIST (video list), MODEL (HF repo id, default Qwen/Qwen2-VL-7B-Instruct; results go to
 # results/ovu/<model name>/dev_<run>), ROT_DIR (OSCAR rotations of MODEL; the default is Qwen2-VL-7B's, so oscar runs
 # with another MODEL need ROT_DIR), PYTHON_BIN (forwarded to the job; default: the sbatch file's .venv), DRY_RUN=1,
-# FS_TIMEOUT (seconds for /data checks, default 30).
+# FS_TIMEOUT (seconds for /data checks, default 30), EXTRA_ARGS, TAG_SUFFIX, QUESTION_IDS, NTASKS, JOB_PREFIX (above).
 set -euo pipefail
 
 FS_TIMEOUT=${FS_TIMEOUT:-30}
 die() { echo "submit_dev_queue: $*" >&2; exit 1; }
-(($#)) || { sed -n "2,33p" "$0" >&2; exit 1; }
+(($#)) || { sed -n "2,34p" "$0" >&2; exit 1; }
 
 DEFAULT_MODEL=Qwen/Qwen2-VL-7B-Instruct
 MODEL=${MODEL:-$DEFAULT_MODEL}
@@ -49,6 +50,8 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 
 PAPER=(--video_max_pixels 0 --video_total_pixels 19267584 --tar_ratio 0.5 --query_ratio 0.125)
+QIDS=()
+[[ -n "${QUESTION_IDS:-}" ]] && QIDS=(--question_ids "$QUESTION_IDS")
 
 # run -> budget (block, compress) and eval args (args); dies on an unknown run
 parse_run() {
@@ -120,7 +123,7 @@ for run in "$@"; do
     sbatch_opts=(--parsable --array=0 -J "${job_prefix}-$run" --export=ALL)
     [[ -n "$ntasks" ]] && sbatch_opts+=(--ntasks="$ntasks")
     cmd=(sbatch "${sbatch_opts[@]}" scripts/eval_ovu_slurm.sbatch
-         "${args[@]}" "${PAPER[@]}" --video_list "$DEV_LIST" ${EXTRA_ARGS:-})
+         "${args[@]}" "${PAPER[@]}" --video_list "$DEV_LIST" ${EXTRA_ARGS:-} ${QIDS[@]+"${QIDS[@]}"})
     vars=(MODEL=$MODEL DATASET=videomme METHOD=infinipot-v BLOCK_SIZE=$block
           COMPRESS_FRAMES=$compress MAX_FRAMES=768 OUTPUT_DIR=results/ovu EXP_TAG=dev_$run${TAG_SUFFIX:-})
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
