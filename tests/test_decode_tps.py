@@ -14,7 +14,8 @@ Tests for the decode speed fields (gen_tokens, decode_time_s, decode_tok_per_s p
   them (EOS included; model.generate times gen_tokens - 1 of them, a one-token answer has a null rate); --max_samples.
 - scripts/compare_preds.py: matching by question_id / (video_name, question), --n, exit code (non-zero for differing
   answers, missing ids, nothing compared, fewer than --n compared).
-- scripts/smoke_decode_tps.sh passes its path check (the checkout path survives source env.sh).
+- scripts/smoke_decode_tps.sh rejects unsupported checkouts before environment setup, and validates the reference
+  on the cluster (the checkout path survives source env.sh).
 CPU only.
 """
 
@@ -391,8 +392,8 @@ class TestComparePreds(unittest.TestCase):
 
 
 class TestSmokeScript(unittest.TestCase):
-    def test_path_check_passes(self):
-        """Stops at the reference check (empty REF_DIR) after the path check, before any setup or GPU use"""
+    def test_preflight_stops_before_gpu_use(self):
+        """Missing references and unsupported checkouts fail without initializing a model or cluster caches."""
         tmp = tempfile.mkdtemp(dir=TEST_TMP)
         try:
             env = dict(os.environ, PYTHON_BIN=sys.executable, REF_DIR=tmp, EXP_TAG="test_smoke_path_check")
@@ -401,8 +402,12 @@ class TestSmokeScript(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertNotIn("path outside", res.stderr)
-        self.assertIn("reference partial.jsonl not found", res.stderr)
+        if os.path.realpath(ROOT).startswith("/data/dlehddnjs245/"):
+            self.assertNotIn("path outside", res.stderr)
+            self.assertIn("reference partial.jsonl not found", res.stderr)
+        else:
+            self.assertIn("path outside", res.stderr)
+            self.assertNotIn("Permission denied", res.stderr)
 
 
 if __name__ == "__main__":

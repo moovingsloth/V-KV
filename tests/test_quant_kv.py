@@ -47,7 +47,7 @@ def _reference_kv(layer: QuantKVLayer):
 
 class TestPacking(unittest.TestCase):
     def test_pack_roundtrip(self):
-        for bits in (2, 4):
+        for bits in (2, 4, 8):
             codes = torch.randint(0, 1 << bits, (3, 5, 128), dtype=torch.uint8)
             packed = pack_codes(codes, bits)
             self.assertEqual(packed.shape[-1], 128 * bits // 8)

@@ -469,7 +469,7 @@ class OfflineVideoEval:
                 at their positions in the video; quant_kv.QuantKVLayer._pool_van)
             load_dumped: Whether to load dumped preprocessed inputs if available
             per_frame: Whether to select complete frames (for val_norm method)
-            kv_bits: 16 = FP16 eviction (original); 4 / 2 = keep selected past tokens in INT4 / INT2.
+            kv_bits: 16 = FP16 eviction (original); 8 / 4 / 2 = store selected past tokens at that bit width.
                 With 4 / 2, block_size and compress_frame_num are FP16-equivalent byte budgets before / after
                 compression. "mixed" = the INT path with a bit width per KV head from head_bits
                 (quant_kv.HeadMixKVCache; docs/headmix.md)
@@ -552,8 +552,8 @@ class OfflineVideoEval:
                 steps. Reason mode needs it: Qwen2-VL-7B answers the letter and ends the turn (smoke job 123685: 2
                 tokens, "C" + <|im_end|>), so without it there is no explanation and one decode step
         """
-        if kv_bits not in (16, 4, 2, "mixed"):
-            raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
+        if kv_bits not in (16, 8, 4, 2, "mixed"):
+            raise ValueError(f"kv_bits must be 16, 8, 4, 2 or mixed, got {kv_bits}")
         if mixed_2bit_quantizer not in MIXED_2BIT_QUANTIZERS:
             raise ValueError(f"mixed_2bit_quantizer must be one of {', '.join(MIXED_2BIT_QUANTIZERS)}, "
                              f"got {mixed_2bit_quantizer}")
@@ -2155,13 +2155,13 @@ class OfflineVideoEval:
 
 
 def kv_bits_arg(value):
-    """--kv_bits value: 16, 4 or 2 (int) or the string mixed"""
+    """--kv_bits value: 16, 8, 4 or 2 (int) or the string mixed"""
     if value == "mixed":
         return value
     try:
         return int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"--kv_bits must be 16, 4, 2 or mixed, got {value!r}") from None
+        raise argparse.ArgumentTypeError(f"--kv_bits must be 16, 8, 4, 2 or mixed, got {value!r}") from None
 
 
 def resolve_kv_args(parser, args):
@@ -2256,8 +2256,8 @@ def build_parser():
                         help="Verbose output")
 
     # Mixed-precision KV storage
-    parser.add_argument("--kv_bits", type=kv_bits_arg, default=16, choices=[16, 4, 2, "mixed"],
-                        help="16: FP16 eviction (original). 4 / 2: keep the selected past tokens in INT4 / INT2 and "
+    parser.add_argument("--kv_bits", type=kv_bits_arg, default=16, choices=[16, 8, 4, 2, "mixed"],
+                        help="16: FP16 eviction (original). 8 / 4 / 2: store selected past tokens at that bit width and "
                              "the recent frames in FP16; block_size / compress_frame_num become FP16-equivalent "
                              "byte budgets before / after compression. mixed: INT path with a bit width per KV "
                              "head from --head_bits (4: KIVI, 2: OSCAR; docs/headmix.md)")

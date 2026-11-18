@@ -213,7 +213,7 @@ class TestKiviCache(unittest.TestCase):
         """nbytes() = the bytes of every stored tensor = the formula of docs/kivi_int4.md, within the budget"""
         s, T = self.sys_len, self.T
         k_all, v_all = _stream(self.H, s + 50 * T, self.D, 4)
-        for bits in (4, 2):
+        for bits in (4, 2, 8):
             cache = self._cache(L=2, bits=bits)
             end = s + 20 * T
             self._feed(cache, k_all[:, :, :end], v_all[:, :, :end])
@@ -394,6 +394,22 @@ class TestKiviEndToEnd(unittest.TestCase):
     def _evaluator(self, kv_bits, **kw):
         kw = {"block_size": 8, "compress_frame_num": 6, "compression_method": "infinipot-v", **kw}
         return self.Eval("tiny/Qwen2.5-VL-tiny", model=self.model, processor=object(), kv_bits=kv_bits, **kw)
+
+    def test_int8_cli_and_prefill(self):
+        from qwen_inference_ovu import build_parser
+
+        args = build_parser().parse_args(["--dataset", "mlvu", "--kv_bits", "8", "--kv_quantizer", "kivi"])
+        self.assertEqual(args.kv_bits, 8)
+        inputs, sys_len, tokens_per_frame, frames = tiny_inputs(frames=32)
+        ev = self._evaluator(8, kv_quantizer="kivi", kivi_group_size=8, kivi_residual=12)
+        cache, _ = ev._block_wise_prefill_quant(inputs, inputs["input_ids"], sys_len, tokens_per_frame, frames)
+        self.assertEqual(cache.bits, 8)
+        self.assertTrue(any(layer.num_quant() > 0 for layer in cache.layers))
+        for event in ev.last_block_log:
+            if event["compressed"]:
+                self.assertLessEqual(event["bytes_after_compress"], event["target_bytes"])
+        for layer in cache.layers:
+            self.assertEqual(layer.nbytes(), _layer_bytes(layer))
 
     def test_prefill_and_decode(self):
         """Pool and no-Pool INT4 KIVI prefill keeps the byte budgets; decoding equals attention over the
