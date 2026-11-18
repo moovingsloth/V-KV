@@ -26,6 +26,7 @@
 # Front / back conditions (2026-11-18): CONDS="front2 back2" (configs/layermix/front2.json, back2.json).
 # Head-wise matched conditions (2026-11-18 23:02): CONDS="long16 short16 rand16_seed0 long56 short56 rand56_seed0"
 #   SPLITS=long (configs/headmix_matched/*.json via --head_bits, scripts/headmix_matched_assign.py; tag headmatch_*).
+#   Inverted (2026-11-18 23:11): CONDS="long16lo short16lo rand16lo_seed0 long56lo short56lo rand56lo_seed0" (those 16 / 56 KV heads 2-bit, rest 4-bit).
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
@@ -80,7 +81,7 @@ cond_args() {
         all4) echo "--kv_bits 4 --kv_quantizer kivi --kivi_group_size 64" ;;
         all2) echo "--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir $ROT_DIR" ;;
         # Head-wise counterparts (configs/headmix_matched, 2026-11-18): same budget, 16 / 56 KV heads 4-bit
-        long16|short16|rand16_seed0|long56|short56|rand56_seed0)
+        long16|short16|rand16_seed0|long56|short56|rand56_seed0|long16lo|short16lo|rand16lo_seed0|long56lo|short56lo|rand56lo_seed0)
            [[ -f "configs/headmix_matched/$1.json" ]] || die "no configs/headmix_matched/$1.json"
            echo "--kv_bits mixed --head_bits $WT/configs/headmix_matched/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
         *) [[ -f "configs/layermix/$1.json" ]] || die "no configs/layermix/$1.json"
