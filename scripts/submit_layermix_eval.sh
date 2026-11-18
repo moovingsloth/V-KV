@@ -27,6 +27,7 @@
 # Head-wise matched conditions (2026-11-18 23:02): CONDS="long16 short16 rand16_seed0 long56 short56 rand56_seed0"
 #   SPLITS=long (configs/headmix_matched/*.json via --head_bits, scripts/headmix_matched_assign.py; tag headmatch_*).
 #   Inverted (2026-11-18 23:11): CONDS="long16lo short16lo rand16lo_seed0 long56lo short56lo rand56lo_seed0" (those 16 / 56 KV heads 2-bit, rest 4-bit).
+# 4-layer 2-bit conditions (2026-11-18 23:07): CONDS="long4lo short4lo first4lo last4lo" (4 layers 2-bit OSCAR, other 24 4-bit).
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
