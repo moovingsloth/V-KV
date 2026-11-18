@@ -26,6 +26,7 @@ import subprocess
 from kvcache_utils import layer_pooling, process_kv_cache
 from force_keep import ForceKeepMismatch, ForceKeepReplay, apply_kept_indices, pack_keep_mask, reference_dir
 from attn_sparsity import AttnSparsityRecorder
+from quant_kv import parse_layer_ranges, value_bits_from_layers, validate_quantonly_ab  # noqa: E402
 from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, install_quant_attention,
                       tar_share_of_past, dynamic_cache_stats, load_oscar_rotations, OSCAR_CLIP_K, OSCAR_CLIP_V,
                       OSCAR_K_ROTATION, OSCAR_V_ROTATION, CORE_METHODS, QUANTIZERS, KIVI_GROUP, KIVI_RESIDUAL,
@@ -451,7 +452,8 @@ class OfflineVideoEval:
                  compress_timer=True, equal_bytes=False, head_bits=None, layer_bits=None,
                  mixed_2bit_quantizer="oscar", dump_retained_tokens=False, dump_keep_steps=False,
                  force_keep_indices_from=None, attn_sparsity_dir=None, attn_sparsity_mass=0.95,
-                 answer_mode="letter", max_new_tokens=None, min_new_tokens=0):
+                 answer_mode="letter", max_new_tokens=None, min_new_tokens=0, sys_fp16_tokens=None,
+                 value_4bit_layers=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -643,6 +645,11 @@ class OfflineVideoEval:
             if not os.path.isdir(force_keep_indices_from):
                 raise FileNotFoundError(f"force_keep_indices_from: no directory {force_keep_indices_from}")
         self.force_keep_dir = force_keep_indices_from
+        # Quantization-only ablations (docs/quantonly_ab.md; --kv_bits 2 --kv_quantizer oscar with replay only):
+        # system tokens past the first sys_fp16_tokens stored INT2, values of value_4bit_layers in KIVI INT4
+        self.sys_fp16_tokens = sys_fp16_tokens
+        self.value_4bit_layers = None if value_4bit_layers is None else list(value_4bit_layers)
+        self.value_bits_per_layer = None  # set after the model is loaded
         if not 0.0 < attn_sparsity_mass <= 1.0:
             raise ValueError(f"attn_sparsity_mass must be in (0, 1], got {attn_sparsity_mass}")
         self.attn_sparsity_dir = attn_sparsity_dir
@@ -740,6 +747,13 @@ class OfflineVideoEval:
                 self.set_layer_bits(layer_bits)
             else:
                 self.set_head_bits(head_bits)
+        if self.value_4bit_layers is not None:
+            self.value_bits_per_layer = value_bits_from_layers(self.value_4bit_layers, self._kv_shape()[0])
+        if self.sys_fp16_tokens is not None or self.value_bits_per_layer is not None:
+            if self.force_keep_dir is None:
+                raise ValueError("sys_fp16_tokens / value_4bit_layers need force_keep_indices_from (replay only)")
+            validate_quantonly_ab(self.sys_fp16_tokens, self.value_bits_per_layer, self._kv_shape()[0],
+                                  self.kv_bits, self.kv_quantizer)
         self.weights_mem_gib = torch.cuda.memory_allocated() / GIB if torch.cuda.is_available() else None
     
     def _load_oscar_rotations(self):
@@ -1325,6 +1339,9 @@ class OfflineVideoEval:
             kivi_group_size=self.kivi_group_size,
             tar=self.tar,
             van=self.van,
+            # The ablations apply to the stored cache only, not to a fake-quantization codec (bits given)
+            sys_fp16_tokens=self.sys_fp16_tokens if bits is None else None,
+            value_bits_per_layer=self.value_bits_per_layer if bits is None else None,
         )
 
     def _block_wise_prefill_quant(self, inputs, input_ids, system_size, token_per_frame, total_frames):
@@ -1976,6 +1993,11 @@ class OfflineVideoEval:
                 "attn_sparsity_mass": self.attn_sparsity_mass} if self.attn_sparsity_dir else {}),
             **({"force_keep_indices_from": os.path.abspath(reference_dir(self.force_keep_dir))}
                if self.force_keep_dir is not None else {}),
+            # Only with the quantization-only ablations, so that the configs without them stay as before
+            **({"sys_fp16_tokens": self.sys_fp16_tokens} if self.sys_fp16_tokens is not None else {}),
+            **({"value_4bit_layers": self.value_4bit_layers, "value_bits_per_layer": self.value_bits_per_layer,
+                "value_4bit_format": "kivi", "value_kivi_group_size": self.kivi_group_size}
+               if self.value_bits_per_layer is not None else {}),
             "git_commit": git_repo_state()["commit"],
             "git_dirty": git_repo_state()["dirty"],
         }
@@ -2175,6 +2197,17 @@ def resolve_kv_args(parser, args):
         args.durations = sorted(set(durations), key=["short", "medium", "long"].index)
     if args.kv_quantizer is None:
         args.kv_quantizer = mixed_quantizer_label(args.mixed_2bit_quantizer) if args.kv_bits == "mixed" else "minmax"
+    if args.sys_fp16_tokens is not None or args.value_4bit_layers is not None:
+        if args.kv_bits != 2 or args.kv_quantizer != "oscar" or args.force_keep_indices_from is None:
+            parser.error("--sys_fp16_tokens / --value_4bit_layers need --kv_bits 2 --kv_quantizer oscar "
+                         "--force_keep_indices_from")
+        if args.sys_fp16_tokens is not None and args.sys_fp16_tokens < 0:
+            parser.error("--sys_fp16_tokens must be >= 0")
+    if args.value_4bit_layers is not None:
+        try:
+            args.value_4bit_layers = parse_layer_ranges(args.value_4bit_layers)
+        except ValueError as e:
+            parser.error(f"--value_4bit_layers: {e}")
     return args
 
 
@@ -2314,6 +2347,15 @@ def build_parser():
                              "VaN / pooling); with --kv_bits 4 / 2 / mixed they are stored INT (mixed: each head in "
                              "its own format). A missing question or any "
                              "difference raises. Per question force_keep_ok and counts in the results")
+    parser.add_argument("--sys_fp16_tokens", type=int, default=None,
+                        help="Quantization-only ablation (docs/quantonly_ab.md), with --kv_bits 2 --kv_quantizer oscar "
+                             "--force_keep_indices_from: keep only the first N system tokens FP16 (1: the first "
+                             "token, position 0) and store the other system tokens INT2 OSCAR from the first "
+                             "compression. Default: every system token FP16 (as before)")
+    parser.add_argument("--value_4bit_layers", type=str, default=None,
+                        help="Quantization-only ablation (docs/quantonly_ab.md), with --kv_bits 2 --kv_quantizer oscar "
+                             "--force_keep_indices_from: these layers ('14-27' or '1,3,5-7') store their values in "
+                             "KIVI INT4 (groups of --kivi_group_size along head_dim); keys stay INT2 OSCAR")
     parser.add_argument("--attn_sparsity_dir", type=str, default=None,
                         help="Save the attention sparsity (1 - k / N, k: fewest keys holding --attn_sparsity_mass of "
                              "the attention) of every decoding step, layer and query head to <dir>/<question_id>.npz "
@@ -2443,6 +2485,8 @@ def main():
         answer_mode=args.answer_mode,
         max_new_tokens=args.max_new_tokens,
         min_new_tokens=args.min_new_tokens,
+        sys_fp16_tokens=args.sys_fp16_tokens,
+        value_4bit_layers=args.value_4bit_layers,
     )
 
     # Load dataset
