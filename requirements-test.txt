@@ -1,0 +1,9 @@
+# CPU validation environment, separate from the CUDA 12.4 / RTX 3090 experiment lockfile.
+# Install torch==2.14.1 and torchvision==0.29.1 from https://download.pytorch.org/whl/cpu first.
+transformers==4.57.3
+huggingface-hub==0.36.2
+datasets==5.0.1
+qwen-vl-utils==0.0.14
+numpy==2.5.4
+pytest==9.1.1
+ruff==0.17.0

@@ -390,7 +390,13 @@ class TestOscarEndToEnd(test_quant_kv.TestEndToEnd):
         """block_process records the fake quantization's bytes next to the FP16 ones (EFFICIENCY_KEYS)"""
         inputs, _, _, _ = tiny_inputs(frames=40)
         ev = self._evaluator(16, fake_quant_bits=2)
-        ev._generation_stage = lambda *args: "A"
+        ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(eos_token_id=-1))
+
+        def generate(*args):
+            ev.last_generated_ids = torch.tensor([1])
+            return "A"
+
+        ev._generation_stage = generate
         ev.block_process(inputs)
         st = ev.last_stats
         self.assertEqual(st["fake_quant_bits"], 2)

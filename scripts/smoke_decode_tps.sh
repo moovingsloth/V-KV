@@ -50,9 +50,11 @@
 set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # not ROOT: env.sh sets ROOT=/data/dlehddnjs245
+die() { echo "smoke_decode_tps: $*" >&2; exit 1; }
+# Reject an unsupported checkout before env.sh creates any cluster cache directories.
+[[ "$REPO_DIR" == /data/dlehddnjs245/* ]] || die "path outside /data/dlehddnjs245: $REPO_DIR"
 cd "$REPO_DIR"
 source env.sh
-die() { echo "smoke_decode_tps: $*" >&2; exit 1; }
 
 PYTHON_BIN=${PYTHON_BIN:-/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python}
 REF_DIR=${REF_DIR:-/data/dlehddnjs245/projects/InfiniPot-V-wt/kivi-layer-stats/results/ovu/Qwen2-VL-7B-Instruct/dev_int4_kivi_g64_3k_pool}

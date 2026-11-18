@@ -608,7 +608,7 @@ class QuantKVLayer:
         if cache.evict_recorder is not None:
             cache.evict_recorder.record(self.layer_idx, self.global_heads(), all_pos, sel, self.last_score_parts)
         if cache.track_core:
-            self._mark_core(sel, core, n_cand, lambda: self._select(
+            self._mark_core(sel, core, n_cand, lambda old_k=old_k, old_v=old_v, recent_k=recent_k: self._select(
                 min(self.core_keep, keep), "infinipot-v", tar_share, old_k, old_v, all_pos, recent_k, recent_frames, T))
 
         # Quantize the FP16 candidates once; stored tokens are only gathered, never re-quantized
@@ -878,7 +878,7 @@ class QuantKVLayer:
         all_groups = new_groups if n_prev == 0 else torch.cat([self.k_groups, new_groups])
         rows = torch.searchsorted(all_groups.long(), (all_pos.long() - sys_len) // gs)  # [1, H, n_cand]
         token_bytes, group_bytes = H * cache.quant_token_bytes, cache.kivi_group_bytes
-        def select(keep, m=method):
+        def select(keep, m=method, old_k=old_k, old_v=old_v, recent_k=recent_k):
             self.last_core = None
             if keep == 0:
                 return all_pos.new_zeros(1, H, 0, dtype=torch.long)
@@ -1192,7 +1192,7 @@ class QuantizedKVCache:
         tar, van: InfiniPot-V ranking components (ablations). tar=False: no TaR, the whole past budget by VaN;
             van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
         """
-        assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
+        assert bits in (2, 4, 8), f"kv bits must be 2, 4 or 8, got {bits}"
         if not (tar or van):
             raise ValueError("tar and van cannot both be off; use method 'uniform' for selection without scores")
         if quantizer == "oscar":
