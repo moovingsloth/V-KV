@@ -16,6 +16,10 @@ Streaming token eviction + low-bit KV quantization for long-video understanding.
 
 ---
 
+![Hybrid KV compression: fixed-budget token storage and illustrative question–video attention.](images/research-overview.png)
+
+<sub>Ideal KV payload capacity, excluding metadata and FP16-protected context. Attention maps are illustrative.</sub>
+
 ## Overview
 
 Long videos produce large KV caches. Eviction bounds memory by discarding tokens, which can remove spatial and temporal context needed by later questions.
