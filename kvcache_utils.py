@@ -1,6 +1,146 @@
 import torch
 from typing import Tuple
 
+# Layer-adaptive pooling of the VaN scores: pooling dims and kernel size per quarter of the layers (-1: no pooling)
+POOLING_FUNC_LIST = [3, 2, 1, -1]
+POOL_SIZE_LIST = [7, 5, 3, 1]
+
+
+def layer_pooling(layer_idx: int, num_layers: int) -> Tuple[int, int]:
+    """(pooling dims, kernel size) of layer `layer_idx` with adaptive pooling"""
+    idx = layer_idx // max(1, (num_layers // len(POOLING_FUNC_LIST)))
+    #idx = layer_idx // (model.config.num_hidden_layers // len(POOLING_FUNC_LIST))
+    return POOLING_FUNC_LIST[idx], POOL_SIZE_LIST[idx]
+
+
+def pool_scores(val_norm_score, avg_pooling_nd: int, pool_size: int, frame_num: int, patch_size):
+    """
+    Average-pool per-head scores [heads, frame_num * tokens per frame] laid out as frames of patch_size rows
+    (zero padding, counted in the average). 1D pools along the sequence, 2D over each frame, 3D over frames x rows
+    x cols; the 2D / 3D kernel shrinks to the largest odd size that fits.
+    """
+    head_num, _ = val_norm_score.shape
+
+    if avg_pooling_nd == 1:
+        avg_pool = torch.nn.AvgPool1d(kernel_size=pool_size, stride=1, padding=pool_size // 2)
+    elif avg_pooling_nd == 2:
+        avg_pool = torch.nn.AvgPool2d(kernel_size=(pool_size, pool_size), stride=(1, 1), padding=(pool_size // 2, pool_size // 2))
+    elif avg_pooling_nd == 3:
+        avg_pool = torch.nn.AvgPool3d(kernel_size=(pool_size, pool_size, pool_size), stride=(1, 1, 1), padding=(pool_size // 2, pool_size // 2, pool_size // 2))
+    else:
+        raise NotImplementedError("We support 1D - 3D Pooling")
+
+    if avg_pooling_nd > 1:
+        original_numel = val_norm_score.numel()
+        val_norm_reshaped = val_norm_score.reshape(head_num, frame_num, patch_size, -1)
+
+        T = val_norm_reshaped.shape[-3]
+        H = val_norm_reshaped.shape[-2]
+        W = val_norm_reshaped.shape[-1]
+
+        pool_size_eff = min(pool_size, T, H, W)
+
+        if pool_size_eff % 2 == 0:
+            pool_size_eff -= 1
+
+        if pool_size_eff < 2:
+            pass
+        else:
+            if pool_size_eff != pool_size:
+                pool_size = pool_size_eff
+                if avg_pooling_nd == 2:
+                    avg_pool = torch.nn.AvgPool2d(
+                        kernel_size=(pool_size, pool_size),
+                        stride=(1, 1),
+                        padding=(pool_size // 2, pool_size // 2),
+                    )
+                elif avg_pooling_nd == 3:
+                    avg_pool = torch.nn.AvgPool3d(
+                        kernel_size=(pool_size, pool_size, pool_size),
+                        stride=(1, 1, 1),
+                        padding=(pool_size // 2, pool_size // 2, pool_size // 2),
+                    )
+
+            val_norm_pooled = avg_pool(val_norm_reshaped)
+            val_norm_score = val_norm_pooled.reshape(head_num, -1)
+            assert original_numel == val_norm_score.numel()
+    # 1D pooling
+    else:
+        val_norm_score = avg_pool(val_norm_score)
+    return val_norm_score
+
+
+def pool_scores_at_positions(score, positions, token_per_frame: int, patch_size, avg_pooling_nd: int,
+                             pool_size: int):
+    """
+    pool_scores for tokens at arbitrary positions (the INT KV path keeps a different subset of tokens per head)
+
+    score [heads, N] float; positions [heads, N] distinct vision token indices (frame * token_per_frame + patch).
+    The scores are placed on the frame grid spanned by the positions and pooled with pool_scores; each result is then
+    rescaled by (kernel cells inside the video) / (kernel cells holding a token), i.e. a position without a token
+    (evicted) counts as the mean of the tokens around it, a position outside the video as zero (pool_scores' zero
+    padding). When the positions are whole frames this equals pool_scores on them exactly.
+
+    The grid holds only the frames of each head that have a token, with up to `reach` empty frames kept between
+    two of them (the frames a kernel can span), so it is at most heads x min(span, N * (reach + 1)) frames whatever
+    the distance between the positions: frames no kernel around a token touches add nothing to the sums. The
+    kernel size and the kernel cells inside the video are those of the whole span.
+    Returns the pooled scores [heads, N].
+    """
+    if avg_pooling_nd <= 0:
+        return score
+    T = token_per_frame
+    cols = T // patch_size
+    frame = positions // T
+    first = frame.min()
+    span = int(frame.max() - first) + 1
+    rel = positions - first * T
+    if avg_pooling_nd == 1:
+        kernel, reach = pool_size, -(-(pool_size // 2) // T)
+    else:
+        kernel = min(pool_size, span, patch_size, cols)  # pool_scores' kernel on the whole span
+        if kernel % 2 == 0:
+            kernel -= 1
+        if kernel < 2:
+            return score
+        reach = kernel // 2 if avg_pooling_nd == 3 else 0
+    r = kernel // 2
+
+    # Compact frame of each token: per head, occupied frames in order with min(gap, reach) empty frames between them
+    sorted_frame, order = frame.sort(dim=1)
+    gap = sorted_frame.diff(dim=1)
+    step = torch.where(gap == 0, 0, 1 + (gap - 1).clamp(max=reach))
+    # Leading zero column sized from the heads, not from step (empty when N == 1)
+    compact_sorted = torch.cat([step.new_zeros((step.shape[0], 1)), step.cumsum(dim=1)], dim=1)
+    compact = torch.empty_like(compact_sorted).scatter_(1, order, compact_sorted)
+    frame_num = int(compact_sorted[:, -1].max()) + 1
+    if avg_pooling_nd > 1:
+        frame_num = max(frame_num, kernel)  # so that pool_scores does not shrink the kernel below the span's
+    flat = compact * T + positions % T
+
+    shape = (score.shape[0], frame_num * T)
+    grid = score.new_zeros(shape).scatter_(1, flat, score)
+    present = score.new_zeros(shape).scatter_(1, flat, 1.0)
+    pooled = pool_scores(grid, avg_pooling_nd, kernel, frame_num, patch_size).gather(1, flat)
+    del grid
+    covered = (pool_scores(present, avg_pooling_nd, kernel, frame_num, patch_size).gather(1, flat)
+               * kernel ** avg_pooling_nd).round()
+    del present
+
+    # Kernel cells inside the video [first frame, last frame] (pool_scores' zero padding outside)
+    def inside_count(i, n):
+        return (torch.clamp(i + r, max=n - 1) - torch.clamp(i - r, min=0) + 1).to(score.dtype)
+
+    if avg_pooling_nd == 1:
+        inside = inside_count(rel, span * T)
+    else:
+        patch = positions % T
+        inside = inside_count(patch // cols, patch_size) * inside_count(patch % cols, cols)
+        if avg_pooling_nd == 3:
+            inside = inside * inside_count(frame - first, span)
+    return pooled * (inside / covered)
+
+
 def process_kv_cache(
     past_key_values,
     model,
@@ -14,7 +154,8 @@ def process_kv_cache(
     adaptive_pooling: bool = False,
     is_first_block: bool = False,
     is_last_block: bool = False,
-    per_frame: bool = False
+    per_frame: bool = False,
+    quantizer=None
 ) -> Tuple:
     """
     Compress KV cache by keeping only specified number of frames in vision tokens
@@ -33,14 +174,13 @@ def process_kv_cache(
         is_first_block: Whether this is the first block
         is_last_block: Whether this is the last block
         per_frame: Whether to select complete frames (for val_norm method)
+        quantizer: quant_kv.KeptKVQuantizer storing the kept vision tokens in INT4 / INT2 (None: FP16)
         
     Returns:
-        tuple: (compressed_past_key_values, cap_list)
+        tuple: (compressed_past_key_values, kept_indices): kept_indices is a per-layer list of [heads, kept] sorted
+            indices into the vision tokens before compression, or None if nothing was compressed
     """
     
-    pooling_func_list = [3, 2, 1, -1]
-    pool_size_list = [7, 5, 3, 1]
-
     if compress_frame_num <= 0:
         return past_key_values, None
     
@@ -60,16 +200,13 @@ def process_kv_cache(
     # Get key and value states for processing
     num_layers = len(model.model.language_model.layers)
     
+    kept_indices = []
     # Process each layer
     for layer_idx in range(num_layers):
 
         # Layer-Adaptive Pooling
         if adaptive_pooling:
-            num_layers = len(model.model.language_model.layers)
-            idx = layer_idx // max(1, (num_layers // len(pooling_func_list)))
-            #idx = layer_idx // (model.config.num_hidden_layers // len(pooling_func_list))
-            avg_pooling_nd = pooling_func_list[idx]
-            attn_pool_size = pool_size_list[idx]
+            avg_pooling_nd, attn_pool_size = layer_pooling(layer_idx, num_layers)
         else:
             avg_pooling_nd = -1
 
@@ -106,7 +243,8 @@ def process_kv_cache(
             # tar part
             if tar_ratio > 0:
                 tar_budget = compress_frame_num * token_per_frame - attn_budget
-                query_frame = int(current_frame_num * query_ratio)
+                # At least one recent frame: with 0, the [-0:] slices below would select every frame
+                query_frame = max(1, int(current_frame_num * query_ratio))
                 query_length = int(query_frame * token_per_frame)
                 total_length = key_states_to_compress.shape[2]
                 
@@ -147,59 +285,9 @@ def process_kv_cache(
             
             # Apply pooling if enabled
             if avg_pooling_nd > 0:
-            
-                pool_size = attn_pool_size
-                head_num, _ = val_norm_score.shape
-                frame_num = val_norm_score.shape[-1] // token_per_frame
-                
-                if avg_pooling_nd == 1:
-                    avg_pool = torch.nn.AvgPool1d(kernel_size=pool_size, stride=1, padding=pool_size // 2)
-                elif avg_pooling_nd == 2:
-                    avg_pool = torch.nn.AvgPool2d(kernel_size=(pool_size, pool_size), stride=(1, 1), padding=(pool_size // 2, pool_size // 2))
-                elif avg_pooling_nd == 3:
-                    avg_pool = torch.nn.AvgPool3d(kernel_size=(pool_size, pool_size, pool_size), stride=(1, 1, 1), padding=(pool_size // 2, pool_size // 2, pool_size // 2))
-                else:
-                    raise NotImplementedError("We support 1D - 3D Pooling")
-                
                 patch_size = model.config.height_width if hasattr(model.config, 'height_width') else 14  # fallback
-                
-                if avg_pooling_nd > 1:
-                    original_numel = val_norm_score.numel()
-                    val_norm_reshaped = val_norm_score.reshape(head_num, frame_num, patch_size, -1)
-                
-                    T = val_norm_reshaped.shape[-3] 
-                    H = val_norm_reshaped.shape[-2]  
-                    W = val_norm_reshaped.shape[-1] 
-                
-                    pool_size_eff = min(pool_size, T, H, W)
-
-                    if pool_size_eff % 2 == 0:
-                        pool_size_eff -= 1
-                
-                    if pool_size_eff < 2:
-                        pass
-                    else:
-                        if pool_size_eff != pool_size:
-                            pool_size = pool_size_eff
-                            if avg_pooling_nd == 2:
-                                avg_pool = torch.nn.AvgPool2d(
-                                    kernel_size=(pool_size, pool_size),
-                                    stride=(1, 1),
-                                    padding=(pool_size // 2, pool_size // 2),
-                                )
-                            elif avg_pooling_nd == 3:
-                                avg_pool = torch.nn.AvgPool3d(
-                                    kernel_size=(pool_size, pool_size, pool_size),
-                                    stride=(1, 1, 1),
-                                    padding=(pool_size // 2, pool_size // 2, pool_size // 2),
-                                )
-                
-                        val_norm_pooled = avg_pool(val_norm_reshaped)
-                        val_norm_score = val_norm_pooled.reshape(head_num, -1)
-                        assert original_numel == val_norm_score.numel()
-                # 1D pooling
-                else:
-                    val_norm_score = avg_pool(val_norm_score)
+                val_norm_score = pool_scores(val_norm_score, avg_pooling_nd, attn_pool_size,
+                                             val_norm_score.shape[-1] // token_per_frame, patch_size)
             
             # Combine tar and Value norm scoring
             if tar_indices is not None:
@@ -224,6 +312,10 @@ def process_kv_cache(
         # Gather selected tokens
         new_key_states_to_compress = key_states_to_compress[batch_indices, head_indices, all_indices].unsqueeze(0)
         new_value_states_to_compress = value_states_to_compress[batch_indices, head_indices, all_indices].unsqueeze(0)
+        if quantizer is not None:
+            new_key_states_to_compress, new_value_states_to_compress = quantizer.apply(
+                layer_idx, key_states_to_compress, new_key_states_to_compress, new_value_states_to_compress,
+                all_indices)
         
         # Concatenate with system tokens
         new_k = torch.cat([key_states[:, :, :system_size, :], new_key_states_to_compress], dim=2)
@@ -231,5 +323,6 @@ def process_kv_cache(
 
         past_key_values.layers[layer_idx].keys = new_k
         past_key_values.layers[layer_idx].values = new_v
+        kept_indices.append(all_indices)
 
-    return past_key_values, None
+    return past_key_values, kept_indices
