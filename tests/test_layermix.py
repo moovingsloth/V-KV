@@ -335,7 +335,7 @@ class TestLayerMixScripts(unittest.TestCase):
         self.assertIn("--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 "
                       "--oscar_rotation_dir $ROT_DIR", text)
         # jobs of another commit (held d7dcf11 jobs) are not taken as "already queued"
-        self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${split}-${i}of${n}"', text)
+        self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${i}of${n}"', text)
 
     def test_submit_script_smoke_mode(self):
         """SMOKE=1: shard 0 of the first split, --max_samples, separate _smoke tag / -smoke job name"""
@@ -343,9 +343,50 @@ class TestLayerMixScripts(unittest.TestCase):
             text = f.read()
         self.assertIn('smoke_args=(--max_samples "$SMOKE_SAMPLES")', text)
         self.assertIn('((smoke)) && tag="${tag}_smoke"', text)
-        self.assertIn('((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${split}-smoke"', text)
+        self.assertIn('((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}-smoke"', text)
         self.assertIn('((smoke)) && idx=0', text)
         self.assertIn('${smoke_args[@]+"${smoke_args[@]}"}', text)
+
+    def test_submit_script_mlvu(self):
+        """DATASET=mlvu (2026-11-19): whole MLVU set, no --durations, MLVU_SHARDS shards, _mlvu_ tag / -mlvu- job name,
+        no calibration-video exclusion (2,174 questions); the default stays Video-MME with --durations"""
+        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+            text = f.read()
+        body = text.split("set -euo pipefail", 1)[1]
+        self.assertIn('DATASET="${DATASET:-videomme}"', body)
+        self.assertIn('MLVU_SHARDS="${MLVU_SHARDS:-8}"', body)
+        self.assertIn("mlvu) SPLITS=all ;;", body)
+        self.assertIn('split_args() { [[ "$DATASET" == mlvu ]] || echo "--durations $1"; }', body)
+        self.assertIn('split_tag() { if [[ "$DATASET" == mlvu ]]; then echo mlvu; else echo "vmme$1"; fi; }', body)
+        self.assertIn('DATASET="$DATASET" METHOD=infinipot-v', body)
+        self.assertNotIn("DATASET=videomme METHOD", body)
+        self.assertNotIn("--exclude_calibration_videos", body)
+
+    @unittest.skipUnless(os.path.isdir("/data/dlehddnjs245"), "seraph only (OSCAR rotations, git worktree)")
+    def test_submit_script_mlvu_dry_run(self):
+        """DRY_RUN=1 DATASET=mlvu on a clean checkout: MLVU_SHARDS jobs per condition, --dataset mlvu commands
+        without --durations; skipped when the checkout has modified tracked files (the script refuses them)"""
+        import subprocess
+        if subprocess.run(["git", "status", "--porcelain", "-uno"], cwd=ROOT, capture_output=True,
+                          text=True).stdout.strip():
+            self.skipTest("modified tracked files")
+        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
+                             text=True).stdout.strip()
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as out:
+            env = dict(os.environ, WT=ROOT, EXPECTED_SHA=sha, DRY_RUN="1", DATASET="mlvu", MLVU_SHARDS="3",
+                       CONDS="long4lo long16lo", OUTPUT_DIR=out)
+            r = subprocess.run(["bash", "scripts/submit_layermix_eval.sh"], cwd=ROOT, env=env, capture_output=True,
+                               text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmds = [line for line in r.stdout.splitlines() if line.startswith("(lmix-")]
+        self.assertEqual(len(cmds), 6)
+        for c in cmds:
+            self.assertIn("DATASET=mlvu", c)
+            self.assertIn("TOTAL_SHARDS=3", c)
+            self.assertNotIn("--durations", c)
+        self.assertTrue(any(f"layermix_long4lo_mlvu_6k_pool_{sha}" in c for c in cmds))
+        self.assertTrue(any(f"headmatch_long16lo_mlvu_6k_pool_{sha}" in c and "--head_bits" in c for c in cmds))
+        self.assertTrue(any(c.startswith(f"(lmix-{sha}-long4lo-mlvu-2of3)") for c in cmds))
 
     def test_summary_rows(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))

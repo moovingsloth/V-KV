@@ -28,7 +28,12 @@
 #   SPLITS=long (configs/headmix_matched/*.json via --head_bits, scripts/headmix_matched_assign.py; tag headmatch_*).
 #   Inverted (2026-11-18 23:11): CONDS="long16lo short16lo rand16lo_seed0 long56lo short56lo rand56lo_seed0" (those 16 / 56 KV heads 2-bit, rest 4-bit).
 # 4-layer 2-bit conditions (2026-11-18 23:07): CONDS="long4lo short4lo first4lo last4lo" (4 layers 2-bit OSCAR, other 24 4-bit).
-# Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/
+# MLVU (2026-11-19 07:09): DATASET=mlvu runs the same conditions on the whole MLVU eval set (2,174 questions; MLVU has
+#   no long-video split, so --durations is not passed and SPLITS is ignored), MLVU_SHARDS (default 8) video shards per
+#   condition, no --exclude_calibration_videos (the 2,156-question number without the 8 OSCAR calibration videos is
+#   computed afterwards from the per-question results). Tag <prefix>_<cond>_mlvu_6k_pool_<sha>, job name
+#   lmix-<sha>-<cond>-mlvu-<i>of<n>. all4 / all2 on MLVU: reuse 117403 / 117443 (same flags, 50092c4).
+# Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/ (DATASET=mlvu: _mlvu_ instead)
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
 set -euo pipefail
@@ -44,6 +49,8 @@ CONDS="${CONDS:-red4_blue2 blue4_red2 rand4_seed0}"
 SPLITS="${SPLITS:-long short}"
 LONG_SHARDS="${LONG_SHARDS:-4}"
 SHORT_SHARDS="${SHORT_SHARDS:-2}"
+DATASET="${DATASET:-videomme}"
+MLVU_SHARDS="${MLVU_SHARDS:-8}"
 TIME_LIMIT="${TIME_LIMIT:-06:00:00}"
 # OSCAR rotations of the 2-bit layers: the ones of the INT2 OSCAR baseline 117433 and of headmix
 ROT_DIR="${ROT_DIR:-/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/2bit-quantization-submodule-7fe1cc/results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096}"
@@ -56,11 +63,15 @@ MODEL=Qwen/Qwen2-VL-7B-Instruct
 for v in "$WT" "$OUTPUT_DIR" "$PYTHON_BIN" "$VIRTUAL_ENV" "$ROT_DIR"; do
     case "$v" in /data/dlehddnjs245/*|/home/dlehddnjs245/*) ;; *) die "path outside /data/dlehddnjs245: $v" ;; esac
 done
-for n in "$LONG_SHARDS" "$SHORT_SHARDS" "$MAX_JOBS" "$NICE" "$SMOKE_SAMPLES"; do
-    [[ "$n" =~ ^[0-9]+$ ]] || die "LONG_SHARDS / SHORT_SHARDS / MAX_JOBS / NICE / SMOKE_SAMPLES must be integers"
+for n in "$LONG_SHARDS" "$SHORT_SHARDS" "$MLVU_SHARDS" "$MAX_JOBS" "$NICE" "$SMOKE_SAMPLES"; do
+    [[ "$n" =~ ^[0-9]+$ ]] || die "LONG_SHARDS / SHORT_SHARDS / MLVU_SHARDS / MAX_JOBS / NICE / SMOKE_SAMPLES must be integers"
 done
-((LONG_SHARDS >= 1 && SHORT_SHARDS >= 1)) || die "LONG_SHARDS and SHORT_SHARDS must be >= 1"
-for s in $SPLITS; do [[ "$s" == long || "$s" == short || "$s" == medium ]] || die "unknown split $s"; done
+((LONG_SHARDS >= 1 && SHORT_SHARDS >= 1 && MLVU_SHARDS >= 1)) || die "LONG_SHARDS, SHORT_SHARDS and MLVU_SHARDS must be >= 1"
+case "$DATASET" in
+    videomme) for s in $SPLITS; do [[ "$s" == long || "$s" == short || "$s" == medium ]] || die "unknown split $s"; done ;;
+    mlvu) SPLITS=all ;;  # the whole eval set: MLVU has no duration split
+    *) die "DATASET must be videomme or mlvu (got $DATASET)" ;;
+esac
 [[ -z "${SHARDS_SUBSET:-}" || "$SHARDS_SUBSET" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "SHARDS_SUBSET must look like 0,2"
 
 cd "$WT" && [ "$(git rev-parse --short HEAD)" = "$EXPECTED_SHA" ] && [ "$(git status --porcelain -uno | wc -l)" = 0 ] \
@@ -89,7 +100,13 @@ cond_args() {
            echo "--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
     esac
 }
-shards_of() { if [[ "$1" == long ]]; then echo "$LONG_SHARDS"; else echo "$SHORT_SHARDS"; fi; }
+shards_of() {
+    if [[ "$DATASET" == mlvu ]]; then echo "$MLVU_SHARDS"
+    elif [[ "$1" == long ]]; then echo "$LONG_SHARDS"; else echo "$SHORT_SHARDS"; fi
+}
+# Tag part and extra arguments of a split: Video-MME vmme<split> + --durations <split>; MLVU mlvu, no filter
+split_tag() { if [[ "$DATASET" == mlvu ]]; then echo mlvu; else echo "vmme$1"; fi; }
+split_args() { [[ "$DATASET" == mlvu ]] || echo "--durations $1"; }
 
 sq=0; queued=""; n_jobs=0
 if ! ((dry || test_only)) && command -v squeue > /dev/null; then
@@ -108,7 +125,8 @@ for cond in $CONDS; do
     for split in $SPLITS; do
         n=$(shards_of "$split")
         prefix=layermix; [[ -f "configs/headmix_matched/$cond.json" ]] && prefix=headmatch
-        tag="${prefix}_${cond}_vmme${split}_6k_pool_${EXPECTED_SHA}"
+        tag="${prefix}_${cond}_$(split_tag "$split")_6k_pool_${EXPECTED_SHA}"
+        read -r -a sargs <<< "$(split_args "$split")"
         ((smoke)) && tag="${tag}_smoke"
         run_dir="$OUTPUT_DIR/${MODEL##*/}/$tag"
         idx=$(seq 0 $((n - 1)))
@@ -118,8 +136,9 @@ for cond in $CONDS; do
             shard=$(printf "shard_%02d_of_%02d" "$i" "$n")
             # The commit is part of the name: jobs of another commit (e.g. the held d7dcf11 jobs 123525-123527, KIVI
             # 2-bit) never count as "already queued" for this one
-            name="lmix-${EXPECTED_SHA}-${cond}-${split}-${i}of${n}"
-            ((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${split}-smoke"
+            sname="$split"; [[ "$DATASET" == mlvu ]] && sname=mlvu
+            name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${i}of${n}"
+            ((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}-smoke"
             if [[ -f "$run_dir/shards/$shard/results.json" ]]; then
                 table+=("$cond $split $shard $name done"); continue
             fi
@@ -128,12 +147,12 @@ for cond in $CONDS; do
             if ((capped)) || ((sq && n_jobs + 1 > MAX_JOBS)); then
                 capped=1; not_submitted+=("$name"); table+=("$cond $split $shard $name NOT-submitted(cap)"); continue
             fi
-            cmd=(env MODEL="$MODEL" DATASET=videomme METHOD=infinipot-v BLOCK_SIZE=46 COMPRESS_FRAMES=34
+            cmd=(env MODEL="$MODEL" DATASET="$DATASET" METHOD=infinipot-v BLOCK_SIZE=46 COMPRESS_FRAMES=34
                 MAX_FRAMES=768 EXP_TAG="$tag" OUTPUT_DIR="$OUTPUT_DIR" TOTAL_SHARDS="$n"
                 PYTHON_BIN="$PYTHON_BIN" VIRTUAL_ENV="$VIRTUAL_ENV"
                 sbatch --parsable --export=ALL --array="$i" --ntasks=1 --gpus-per-task=1 -t "$TIME_LIMIT"
                 -J "$name" --nice="$NICE" scripts/eval_ovu_slurm.sbatch
-                "${cargs[@]}" "${common[@]}" --durations "$split" ${smoke_args[@]+"${smoke_args[@]}"})
+                "${cargs[@]}" "${common[@]}" ${sargs[@]+"${sargs[@]}"} ${smoke_args[@]+"${smoke_args[@]}"})
             echo "($name) ${cmd[*]}"
             if ((dry)); then
                 job="<dry>"
