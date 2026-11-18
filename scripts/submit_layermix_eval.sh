@@ -28,6 +28,7 @@
 #   SPLITS=long (configs/headmix_matched/*.json via --head_bits, scripts/headmix_matched_assign.py; tag headmatch_*).
 #   Inverted (2026-11-18 23:11): CONDS="long16lo short16lo rand16lo_seed0 long56lo short56lo rand56lo_seed0" (those 16 / 56 KV heads 2-bit, rest 4-bit).
 # 4-layer 2-bit conditions (2026-11-18 23:07): CONDS="long4lo short4lo first4lo last4lo" (4 layers 2-bit OSCAR, other 24 4-bit).
+# Random 4-layer 2-bit control (2026-11-19 07:04): CONDS="rand4lo_seed0" (layers 7 13 16 21 = sorted default_rng(0).choice(28, 4)).
 # MLVU (2026-11-19 07:09): DATASET=mlvu runs the same conditions on the whole MLVU eval set (2,174 questions; MLVU has
 #   no long-video split, so --durations is not passed and SPLITS is ignored), MLVU_SHARDS (default 8) video shards per
 #   condition, no --exclude_calibration_videos (the 2,156-question number without the 8 OSCAR calibration videos is
