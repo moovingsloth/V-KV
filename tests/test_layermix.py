@@ -35,6 +35,10 @@ CONFIG_DIR = os.path.join(ROOT, "configs", "layermix")
 RED = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 22, 24]
 BLUE = [0, 12, 13, 15, 16, 17, 18, 19, 20, 21, 23, 25, 26, 27]
 RAND = [0, 1, 4, 5, 8, 10, 12, 13, 16, 19, 21, 22, 23, 27]
+# 2026-11-18 front / back conditions: the 4-bit layers of front2 (layers 0-13 at 2 bits) and back2 (layers 14-27)
+FRONT2_HIGH = list(range(14, 28))
+BACK2_HIGH = list(range(14))
+MIXED_CONDS = ("red4_blue2", "blue4_red2", "rand4_seed0", "front2", "back2")
 
 
 class TestLayerBitsSpec(unittest.TestCase):
@@ -81,6 +85,35 @@ class TestLayerBitsSpec(unittest.TestCase):
         self.assertEqual(sorted(np.random.default_rng(0).choice(28, 14, replace=False).tolist()), RAND)
         with self.assertRaises(ValueError):
             load_layer_bits(os.path.join(CONFIG_DIR, "red4_blue2.json"), 27)
+
+
+    def test_front_back_configs(self):
+        """front2 / back2: first / last 14 layers at 2 bits, 14 layers at 4 bits, mean 3 bits like the 11/17 conditions"""
+        for name, high in (("front2", FRONT2_HIGH), ("back2", BACK2_HIGH)):
+            with self.subTest(name=name):
+                with open(os.path.join(CONFIG_DIR, f"{name}.json")) as f:
+                    raw = json.load(f)
+                bits = load_layer_bits(os.path.join(CONFIG_DIR, f"{name}.json"), 28)
+                self.assertEqual([i for i in range(28) if bits[i] == 4], high)
+                self.assertEqual(raw["high_bit_layers"], high)
+                self.assertEqual(raw["avg_bits"], 3.0)
+                self.assertEqual(int((bits == 2).sum()), 14)
+        front = load_layer_bits(os.path.join(CONFIG_DIR, "front2.json"), 28).tolist()
+        back = load_layer_bits(os.path.join(CONFIG_DIR, "back2.json"), 28).tolist()
+        self.assertEqual(front, [2] * 14 + [4] * 14)
+        self.assertEqual(back, [4] * 14 + [2] * 14)
+
+    def test_same_budget_as_1117_conditions(self):
+        """Every mixed condition has the same multiset of layer bits (14 x 4, 14 x 2); each layer's storage depends only
+        on its own bit width (all its KV heads share it), so the nominal KV bytes per kept token are identical"""
+        from quant_kv import kivi_token_bytes, quant_token_bytes
+        per_bit = {4: kivi_token_bytes(128, 4, 64), 2: quant_token_bytes(128, 2)}
+        totals = {}
+        for name in MIXED_CONDS:
+            bits = load_layer_bits(os.path.join(CONFIG_DIR, f"{name}.json"), 28).tolist()
+            self.assertEqual(sorted(bits), [2] * 14 + [4] * 14, name)
+            totals[name] = sum(per_bit[b] for b in bits)
+        self.assertEqual(len(set(totals.values())), 1, totals)
 
 
 class TestLayerMixCache(unittest.TestCase):
@@ -186,7 +219,10 @@ class TestLayerMixEndToEnd(unittest.TestCase):
             path = os.path.join(d, "lb.json")
             with open(path, "w") as f:
                 json.dump({"layer_bits": [2, 4], "high_bit_layers": [1], "note": "x"}, f)
-            ev = self._evaluator("mixed", layer_bits=path)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ev = self._evaluator("mixed", layer_bits=path)
+            self.assertIn("[layermix] layer_bits=[2, 4] high_bit_layers=[1] two_bit_quantizer=oscar", out.getvalue())
             ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
                 eos_token_id=0, decode=lambda ids, **kw: "A"))
             ev.MAX_GEN_TOKENS = 2
@@ -300,6 +336,16 @@ class TestLayerMixScripts(unittest.TestCase):
                       "--oscar_rotation_dir $ROT_DIR", text)
         # jobs of another commit (held d7dcf11 jobs) are not taken as "already queued"
         self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${split}-${i}of${n}"', text)
+
+    def test_submit_script_smoke_mode(self):
+        """SMOKE=1: shard 0 of the first split, --max_samples, separate _smoke tag / -smoke job name"""
+        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+            text = f.read()
+        self.assertIn('smoke_args=(--max_samples "$SMOKE_SAMPLES")', text)
+        self.assertIn('((smoke)) && tag="${tag}_smoke"', text)
+        self.assertIn('((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${split}-smoke"', text)
+        self.assertIn('((smoke)) && idx=0', text)
+        self.assertIn('${smoke_args[@]+"${smoke_args[@]}"}', text)
 
     def test_summary_rows(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))

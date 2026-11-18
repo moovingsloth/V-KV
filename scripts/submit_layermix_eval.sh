@@ -20,6 +20,10 @@
 # Repeatable: a shard is skipped if its results.json exists or a job with its name is pending / running.
 # MAX_JOBS (default 32, seraph's per-user job cap incl. array tasks): stops before exceeding it and lists the rest.
 # NICE (default 0) is passed as --nice. TIME_LIMIT default 06:00:00.
+# SMOKE=1: one job per condition (first split of SPLITS, shard 0 only) on the first SMOKE_SAMPLES (default 2)
+#   questions (--max_samples), tag suffix _smoke and job name lmix-<sha>-<cond>-<split>-smoke; its log has the
+#   "[layermix] layer_bits=[...]" line of the run. Smoke results never mix with the full run dirs.
+# Front / back conditions (2026-11-18): CONDS="front2 back2" (configs/layermix/front2.json, back2.json).
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
@@ -41,13 +45,15 @@ TIME_LIMIT="${TIME_LIMIT:-06:00:00}"
 ROT_DIR="${ROT_DIR:-/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/2bit-quantization-submodule-7fe1cc/results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096}"
 MAX_JOBS="${MAX_JOBS:-32}"
 NICE="${NICE:-0}"
+SMOKE="${SMOKE:-0}"
+SMOKE_SAMPLES="${SMOKE_SAMPLES:-2}"
 MODEL=Qwen/Qwen2-VL-7B-Instruct
 
 for v in "$WT" "$OUTPUT_DIR" "$PYTHON_BIN" "$VIRTUAL_ENV" "$ROT_DIR"; do
     case "$v" in /data/dlehddnjs245/*|/home/dlehddnjs245/*) ;; *) die "path outside /data/dlehddnjs245: $v" ;; esac
 done
-for n in "$LONG_SHARDS" "$SHORT_SHARDS" "$MAX_JOBS" "$NICE"; do
-    [[ "$n" =~ ^[0-9]+$ ]] || die "LONG_SHARDS / SHORT_SHARDS / MAX_JOBS / NICE must be integers"
+for n in "$LONG_SHARDS" "$SHORT_SHARDS" "$MAX_JOBS" "$NICE" "$SMOKE_SAMPLES"; do
+    [[ "$n" =~ ^[0-9]+$ ]] || die "LONG_SHARDS / SHORT_SHARDS / MAX_JOBS / NICE / SMOKE_SAMPLES must be integers"
 done
 ((LONG_SHARDS >= 1 && SHORT_SHARDS >= 1)) || die "LONG_SHARDS and SHORT_SHARDS must be >= 1"
 for s in $SPLITS; do [[ "$s" == long || "$s" == short || "$s" == medium ]] || die "unknown split $s"; done
@@ -62,6 +68,7 @@ grep -q -- '"--durations"' qwen_inference_ovu.py || die "this checkout has no --
 
 dry=0; [[ "${DRY_RUN:-0}" == 1 ]] && dry=1
 test_only=0; [[ "${TEST_ONLY:-0}" == 1 ]] && test_only=1
+smoke=0; smoke_args=(); [[ "$SMOKE" == 1 ]] && { smoke=1; smoke_args=(--max_samples "$SMOKE_SAMPLES"); SPLITS="${SPLITS%% *}"; }
 
 # Arguments of each condition (the 117397 / 117433 settings). 4-bit: KIVI g64, residual 128 (default); 2-bit: OSCAR
 # with ROT_DIR, clip 0.96 / 0.92 and centered keys (defaults); the 2-bit format flag is not passed (default oscar).
@@ -93,14 +100,17 @@ for cond in $CONDS; do
     for split in $SPLITS; do
         n=$(shards_of "$split")
         tag="layermix_${cond}_vmme${split}_6k_pool_${EXPECTED_SHA}"
+        ((smoke)) && tag="${tag}_smoke"
         run_dir="$OUTPUT_DIR/${MODEL##*/}/$tag"
         idx=$(seq 0 $((n - 1)))
         [[ -n "${SHARDS_SUBSET:-}" ]] && idx=$(tr , '\n' <<< "$SHARDS_SUBSET" | awk -v n="$n" '$1 < n')
+        ((smoke)) && idx=0
         for i in $idx; do
             shard=$(printf "shard_%02d_of_%02d" "$i" "$n")
             # The commit is part of the name: jobs of another commit (e.g. the held d7dcf11 jobs 123525-123527, KIVI
             # 2-bit) never count as "already queued" for this one
             name="lmix-${EXPECTED_SHA}-${cond}-${split}-${i}of${n}"
+            ((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${split}-smoke"
             if [[ -f "$run_dir/shards/$shard/results.json" ]]; then
                 table+=("$cond $split $shard $name done"); continue
             fi
@@ -114,7 +124,7 @@ for cond in $CONDS; do
                 PYTHON_BIN="$PYTHON_BIN" VIRTUAL_ENV="$VIRTUAL_ENV"
                 sbatch --parsable --export=ALL --array="$i" --ntasks=1 --gpus-per-task=1 -t "$TIME_LIMIT"
                 -J "$name" --nice="$NICE" scripts/eval_ovu_slurm.sbatch
-                "${cargs[@]}" "${common[@]}" --durations "$split")
+                "${cargs[@]}" "${common[@]}" --durations "$split" ${smoke_args[@]+"${smoke_args[@]}"})
             echo "($name) ${cmd[*]}"
             if ((dry)); then
                 job="<dry>"

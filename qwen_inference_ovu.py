@@ -660,6 +660,9 @@ class OfflineVideoEval:
             bits = layer_bits_spec_to_tensor(layer_bits, num_layers)
         self.set_head_bits(layer_bits_to_head_bits(bits, num_kv_heads))
         self.layer_bits, self.layer_bits_path, self.layer_bits_sha256 = bits, path, sha
+        # One log line per run so a smoke job shows the per-layer bits it really used (docs/layermix.md)
+        print(f"[layermix] layer_bits={bits.tolist()} high_bit_layers={[i for i, b in enumerate(bits.tolist()) if b == 4]} "
+              f"two_bit_quantizer={self.mixed_2bit_quantizer} file={path} sha256={sha}", flush=True)
 
     def uses_quantizer(self, name):
         """Whether the INT storage (or fake quantization) uses quantizer `name` for some head"""
