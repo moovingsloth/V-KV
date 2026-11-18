@@ -1,0 +1,57 @@
+{
+ "axes": [
+  "layer",
+  "query_head",
+  "position_bin"
+ ],
+ "value": "average attention distance in tokens",
+ "per_video_reduction": "mean over position bins",
+ "dist_mean": "mean over the videos (unnormalised)",
+ "num_kv_heads": 4,
+ "inputs": [
+  {
+   "video": "slot00_mlvu",
+   "file": "avg_attn_dist_heads_slot00_mlvu.npy",
+   "sha256": "0b0b03222e0645971432337e6df396ac6e459ab7c368ba3a2b7dbe5af0be11ae",
+   "shape": [
+    28,
+    28,
+    256
+   ],
+   "dtype": "float32"
+  },
+  {
+   "video": "slot01_mlvu",
+   "file": "avg_attn_dist_heads_slot01_mlvu.npy",
+   "sha256": "c437e88a296e212d289b152b2e101e34cc1ccf44925ad73a0d00399f7e9ee65b",
+   "shape": [
+    28,
+    28,
+    256
+   ],
+   "dtype": "float32"
+  },
+  {
+   "video": "slot02_videomme",
+   "file": "avg_attn_dist_heads_slot02_videomme.npy",
+   "sha256": "4609252ff215745c6a3de83138daff7fd8dd8b99b5501a304d13f8d67ef446af",
+   "shape": [
+    28,
+    28,
+    256
+   ],
+   "dtype": "float32"
+  },
+  {
+   "video": "slot03_videomme",
+   "file": "avg_attn_dist_heads_slot03_videomme.npy",
+   "sha256": "75d232e5c6fef8d2d07959f636bf0abeda0febc1dad87c0c7310a929c90c7e90",
+   "shape": [
+    28,
+    28,
+    256
+   ],
+   "dtype": "float32"
+  }
+ ]
+}

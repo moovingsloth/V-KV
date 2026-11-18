@@ -46,6 +46,19 @@ none; a failure (e.g. a table without the calibration columns, or with them for 
 
 exits 0 if the assignment may be used (status ok, same file sha256, rule settings and source table), else 1 with the
 reason; scripts/submit_headmix_eval.sh runs it before the entropy25 wave.
+
+    python scripts/headmix_assign.py --rule longdist --dist_table data/headmix/avg_attn_dist_qheads_20261117.csv \
+        --out_dir <assign_dir>
+
+Long-distance rule "longdist" (Dongwon 11/18 11:00: protect the heads with long attention distance at the same
+budget): the table of scripts/headmix_dist_table.py (per layer x query head average attention distance, dist_mean =
+mean over the 4 videos of 11/17) is grouped per KV head (mean of dist_mean over the query heads sharing it,
+q_head // 7 for Qwen2-VL-7B), the 112 KV heads ranked by it descending (ties: flat index ascending), and the first
+round(ratio x 112) = 28 / 56 / 84 heads 4-bit (KIVI), the rest 2-bit (OSCAR), for 25 / 50 / 75 %: the budgets of
+top / rand. Writes headmix_longdist{25,50,75}.json (same format; source_dist_table and its sha256),
+longdist_rank.csv (all 112 KV heads in rank order with the per-video KV-head means and in_longdist<pct> flags) and
+longdist_summary.json. Existing headmix_longdist<pct>.json files are never rewritten (queued eval jobs may read
+them): kept if they select the same heads, otherwise the script exits before writing anything.
 """
 
 import argparse
@@ -322,6 +335,106 @@ def check_report(report_path: str, assignment_path: str) -> str:
     return "; ".join(problems)
 
 
+LONGDIST_RULE = "longdist"
+
+
+def read_dist_table(path: str, num_kv_heads: int):
+    """-> (kv-head means [layers, kv heads] of dist_mean, per-video kv-head means {video: [layers, kv heads]},
+    query heads per KV head)"""
+    with open(path) as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        sys.exit(f"{path} has no rows")
+    videos = [c[len("dist_"):] for c in rows[0] if c.startswith("dist_") and c != "dist_mean"]
+    if "dist_mean" not in rows[0] or not videos:
+        sys.exit(f"{path}: needs dist_<video> and dist_mean columns (scripts/headmix_dist_table.py)")
+    num_layers = max(int(r["layer"]) for r in rows) + 1
+    num_q = max(int(r["q_head"]) for r in rows) + 1
+    if num_q % num_kv_heads:
+        sys.exit(f"{path}: {num_q} query heads are not a multiple of {num_kv_heads} KV heads")
+    group = num_q // num_kv_heads
+    cols = ["dist_mean"] + [f"dist_{v}" for v in videos]
+    q = {c: np.full((num_layers, num_q), np.nan) for c in cols}
+    for r in rows:
+        layer, h = int(r["layer"]), int(r["q_head"])
+        if int(r["kv_head"]) != h // group:
+            sys.exit(f"{path}: layer {layer} q_head {h} has kv_head {r['kv_head']}, expected {h // group}")
+        for c in cols:
+            q[c][layer, h] = float(r[c])
+    if len(rows) != num_layers * num_q or any(np.isnan(a).any() for a in q.values()):
+        sys.exit(f"{path}: expected every (layer, q_head) of {num_layers} x {num_q} exactly once")
+    kv = {c: a.reshape(num_layers, num_kv_heads, group).mean(-1) for c, a in q.items()}
+    return kv["dist_mean"], {v: kv[f"dist_{v}"] for v in videos}, group
+
+
+def longdist_assignments(kv_mean, source: dict) -> tuple:
+    """-> (name -> assignment, rank order of flat heads): longdist25/50/75 = the longest-distance KV heads 4-bit"""
+    num_layers, num_kv_heads = kv_mean.shape
+    n = num_layers * num_kv_heads
+    flat = kv_mean.reshape(-1)
+    order = sorted(range(n), key=lambda h: (-float(flat[h]), h))
+    out = {}
+    for ratio in RATIOS:
+        k = round(n * ratio)
+        name = f"longdist{round(ratio * 100)}"
+        a = {"rule": LONGDIST_RULE, "metric": "kv_head_mean_avg_attn_dist", "heads_4bit": sorted(order[:k]), **source}
+        out[name] = _finish(a, name, num_layers, num_kv_heads)
+    return out, order
+
+
+def longdist_main(args) -> int:
+    kv_mean, per_video, group = read_dist_table(args.dist_table, args.num_kv_heads)
+    if kv_mean.shape[0] != args.num_layers:
+        sys.exit(f"{args.dist_table}: {kv_mean.shape[0]} layers, expected {args.num_layers}")
+    source = {"source_dist_table": os.path.abspath(args.dist_table),
+              "source_dist_table_sha256": sha256(args.dist_table), "videos": sorted(per_video),
+              "q_heads_per_kv_head": group}
+    assigns, order = longdist_assignments(kv_mean, source)
+    os.makedirs(args.out_dir, exist_ok=True)
+    # Existing files: keep if the same heads, else stop before writing anything
+    todo = {}
+    for name, a in assigns.items():
+        path = os.path.join(args.out_dir, f"headmix_{name}.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                old = json.load(f)
+            if old.get("heads_4bit") != a["heads_4bit"] or old.get("head_bits") != a["head_bits"]:
+                sys.exit(f"{path} exists with different heads (queued jobs may read it): not overwritten, "
+                         "nothing written")
+            print(f"{name}: kept {path}")
+        else:
+            todo[name] = (path, a)
+    for name, (path, a) in todo.items():
+        write_json(path, a)
+        print(f"{name}: {a['n_heads_4bit']} heads 4-bit, avg {a['avg_kv_bits']:.2f} bits -> {path}")
+    nk = kv_mean.shape[1]
+    flat = kv_mean.reshape(-1)
+    sets = {name: set(a["heads_4bit"]) for name, a in assigns.items()}
+    videos = sorted(per_video)
+    rank_path = os.path.join(args.out_dir, "longdist_rank.csv")
+    with open(rank_path + ".tmp", "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(["rank", "flat_head", "layer", "kv_head", "q_heads", "kv_dist_mean"]
+                   + [f"kv_dist_{v}" for v in videos] + [f"in_{name}" for name in assigns])
+        for i, h in enumerate(order):
+            layer, kvh = divmod(h, nk)
+            w.writerow([i + 1, h, layer, kvh, f"{kvh * group}-{kvh * group + group - 1}", f"{flat[h]:.4f}"]
+                       + [f"{per_video[v][layer, kvh]:.4f}" for v in videos]
+                       + [int(h in sets[name]) for name in assigns])
+    os.replace(rank_path + ".tmp", rank_path)
+    summary = {"rule": LONGDIST_RULE, **source, "rank_file": rank_path,
+               "assignments": {name: {"file": os.path.join(args.out_dir, f"headmix_{name}.json"),
+                                      "file_sha256": sha256(os.path.join(args.out_dir, f"headmix_{name}.json")),
+                                      "n_heads_4bit": a["n_heads_4bit"], "avg_kv_bits": a["avg_kv_bits"],
+                                      "heads_4bit_layer_kvhead": [[h // nk, h % nk] for h in a["heads_4bit"]],
+                                      "n_4bit_per_layer": [int(sum(1 for h in a["heads_4bit"] if h // nk == L))
+                                                           for L in range(kv_mean.shape[0])]}
+                               for name, a in assigns.items()}}
+    write_json(os.path.join(args.out_dir, "longdist_summary.json"), summary)
+    print(f"rank -> {rank_path}")
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--table", help="sensitivity_table.csv of scripts/headmix_aggregate.py (required)")
@@ -329,9 +442,10 @@ def main(argv=None):
     p.add_argument("--metric", default="kl_full_mean")
     p.add_argument("--tiebreak", default="attn_out_mse_mean")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--rule", default="sensitivity", choices=["sensitivity", "entropy", "random"],
+    p.add_argument("--rule", default="sensitivity", choices=["sensitivity", "entropy", "random", LONGDIST_RULE],
                    help="sensitivity: the six top / rand files (default); entropy: one file at --ratio; random: only "
                         "the three rand files, no table needed")
+    p.add_argument("--dist_table", help="--rule longdist: CSV of scripts/headmix_dist_table.py")
     p.add_argument("--num_layers", type=int, default=28, help="--rule random: layers (Qwen2-VL-7B: 28)")
     p.add_argument("--num_kv_heads", type=int, default=4, help="--rule random: KV heads per layer (Qwen2-VL-7B: 4)")
     p.add_argument("--ratio", type=float, default=0.25, help="--rule entropy: fraction of the heads selected")
@@ -351,6 +465,10 @@ def main(argv=None):
             print(reason)
             return 1
         return 0
+    if args.rule == LONGDIST_RULE:
+        if not args.dist_table or not args.out_dir:
+            p.error("--rule longdist needs --dist_table and --out_dir")
+        return longdist_main(args)
     if args.rule == "random":
         if not args.out_dir:
             p.error("--rule random needs --out_dir")

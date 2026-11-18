@@ -699,3 +699,29 @@ or answers). This branch adds `--kv_bits mixed` on top of 50092c4; without it no
 `head_bits` reproduce the INT4 / INT2 caches and logits bit for bit on CPU (`tests/test_headmix_e2e.py`). The
 expected order is INT2 ≤ randK ≤ topK ≤ INT4 in accuracy at `avg_kv_bits` 2 < 2.5 / 3 / 3.5 < 4, with the
 mixed runs keeping more tokens than INT4 in the same bytes; that is the hypothesis being tested, not a result.
+
+## Long-distance rule `longdist` (2026-11-18)
+
+Dongwon 11/18 11:00 (InfiniPot-V room): "그 다음으로는 동일한 budget에서 앞선 long distance를 보호하는 방법과 random한
+방법도 비교하는 실험 추가". One more selection rule at the top / rand budgets; random, top, all-4-bit and all-2-bit
+are the existing 91dafb6 runs and are not re-run.
+
+- Source: `avg_attn_dist_heads_<video>.npy` of the 11/17 attention-position figures, 4 videos (slot00 MLVU
+  egocentric, slot01 MLVU needle, slot02 Video-MME short, slot03 Video-MME long), each float32
+  `(28 layers, 28 query heads, 256 position bins)`: average attention distance in tokens. Reduced by
+  `scripts/headmix_dist_table.py` to `data/headmix/avg_attn_dist_qheads_20261117.csv` (mean over the bins per video,
+  then the plain mean over the 4 videos; input sha256 in the `.meta.json`).
+- Grouping: bits are per KV head (`head_bits [28][4]`), so a KV head's value is the mean of its 7 query heads
+  (`q_head // 7`, the GQA order of `repeat_kv`).
+- Selection: KV heads ranked by that value, longest first (ties: flat index), the first 28 / 56 / 84 of 112
+  (25 / 50 / 75 %) 4-bit KIVI, the rest 2-bit OSCAR. One ranking, so the three sets are nested.
+- `scripts/headmix_assign.py --rule longdist --dist_table <csv> --out_dir <dir>` writes
+  `headmix_longdist{25,50,75}.json`, `longdist_rank.csv`, `longdist_summary.json`.
+- Submission from a second worktree, only this wave (WAVE=all is unchanged and does not include it):
+
+      cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix-longdist && \
+      WT=$PWD RESULTS=$PWD/results/headmix_longdist_20261118 EXPECTED_SHA=<sha> WAVE=longdist \
+      bash scripts/submit_headmix_eval.sh
+
+  6 runs (3 ratios x Video-MME / MLVU-2156), each `--array=0-3` single-GPU shards (24 single-GPU tasks), nice 4000
+  (after the original waves), no dependency on the assign job.

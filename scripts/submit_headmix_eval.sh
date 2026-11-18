@@ -36,6 +36,12 @@
 #              the top25 wave (same file and EXP_TAG), not run twice. Without an assign job to wait for, the file
 #              is used only if entropy25_report.json has status "ok" and matches it (headmix_assign.py --check_report);
 #              otherwise the script refuses before submitting anything (WAVE=all: skipped if there is no file yet)
+#   longdist   headmix_longdist50, headmix_longdist25, headmix_longdist75 (scripts/headmix_assign.py --rule longdist:
+#              the KV heads with the longest average attention distance 4-bit, same budgets as top / rand; written
+#              from $DIST_TABLE into ASSIGN_DIR if missing, like the rand files; no dependency on the assign job).
+#              Wave index 4. NOT part of WAVE=all: its random / top / all-4 / all-2 controls are the runs of the
+#              original worktree (91dafb6), so from a second worktree run only WAVE=longdist (WAVE=all there would
+#              re-run the other configs under the new EXP_TAG sha)
 # CONFIGS=rand50,top50 / BENCHES=videomme,mlvu: only those configs / benchmarks of the selected waves.
 #
 # Queue cap (not in DRY_RUN / TEST_ONLY, nor without squeue): the user's jobs incl. array tasks are counted
@@ -72,13 +78,14 @@ SHARD_MODE="${SHARD_MODE:-single}"
 NICE_STEP="${NICE_STEP:-1000}"
 MAX_JOBS="${MAX_JOBS:-32}"
 CHAIN="${CHAIN:-0}"
+DIST_TABLE="${DIST_TABLE:-$WT/data/headmix/avg_attn_dist_qheads_20261117.csv}"
 MODEL=Qwen/Qwen2-VL-7B-Instruct
 SHARDS=4  # video shards per run (= GPUs)
 
 case "$WAVE" in
     all) WAVES=(top50 top25 top75 entropy25) ;;
-    top50|top25|top75|entropy25) WAVES=("$WAVE") ;;
-    *) die "WAVE must be top50, top25, top75, entropy25 or all (got $WAVE)" ;;
+    top50|top25|top75|entropy25|longdist) WAVES=("$WAVE") ;;
+    *) die "WAVE must be top50, top25, top75, entropy25, longdist or all (got $WAVE)" ;;
 esac
 [[ "$SHARD_MODE" == single || "$SHARD_MODE" == multi ]] || die "SHARD_MODE must be single or multi (got $SHARD_MODE)"
 [[ "$NICE_STEP" =~ ^[0-9]+$ ]] || die "NICE_STEP must be a non-negative integer (got $NICE_STEP)"
@@ -91,7 +98,7 @@ if [[ -n "${SHARDS_SUBSET:-}" ]]; then
     n_tasks=$(tr , '\n' <<< "$SHARDS_SUBSET" | sort -u | wc -l)
 fi
 for c in ${CONFIGS:+${CONFIGS//,/ }}; do
-    [[ " top25 top50 top75 rand25 rand50 rand75 entropy25 " == *" $c "* ]] || die "unknown config in CONFIGS: $c"
+    [[ " top25 top50 top75 rand25 rand50 rand75 entropy25 longdist25 longdist50 longdist75 " == *" $c "* ]] || die "unknown config in CONFIGS: $c"
 done
 for b in ${BENCHES:+${BENCHES//,/ }}; do
     [[ "$b" == videomme || "$b" == mlvu ]] || die "BENCHES must list videomme / mlvu (got $b)"
@@ -131,10 +138,11 @@ is_queued_id() { awk -v i="$1" '$1 == i || index($1, i "_") == 1 { f = 1 } END {
 wave_configs() {
     case "$1" in
         entropy25) echo entropy25 ;;
+        longdist) echo longdist50 longdist25 longdist75 ;;
         *) if [[ "$SHARD_MODE" == single ]]; then echo "rand${1#top} $1"; else echo "$1 rand${1#top}"; fi ;;
     esac
 }
-wave_index() { case "$1" in top50) echo 0 ;; top25) echo 1 ;; top75) echo 2 ;; entropy25) echo 3 ;; esac; }
+wave_index() { case "$1" in top50) echo 0 ;; top25) echo 1 ;; top75) echo 2 ;; entropy25) echo 3 ;; longdist) echo 4 ;; esac; }
 want() { [[ -z "${CONFIGS:-}" || ",$CONFIGS," == *",$1,"* ]]; }
 want_bench() { [[ -z "${BENCHES:-}" || ",$BENCHES," == *",$1,"* ]]; }
 
@@ -199,6 +207,22 @@ if ((missing_rand)); then
         echo "  not run (DRY_RUN / TEST_ONLY)"
     else
         "${gen[@]}" || die "writing the rand files failed"
+    fi
+fi
+
+# longdist: table-independent like rand, written now if missing (kept if the same heads, refused if different)
+missing_longdist=0
+for cfg in "${selected[@]}"; do
+    [[ "$cfg" == longdist* && ! -f "$ASSIGN_DIR/headmix_$cfg.json" ]] && missing_longdist=1
+done
+if ((missing_longdist)); then
+    [[ -f "$DIST_TABLE" ]] || die "longdist: no distance table $DIST_TABLE"
+    gen=("$PYTHON_BIN" scripts/headmix_assign.py --rule longdist --dist_table "$DIST_TABLE" --out_dir "$ASSIGN_DIR")
+    echo "(longdist) ${gen[*]}"
+    if ((dry || test_only)); then
+        echo "  not run (DRY_RUN / TEST_ONLY)"
+    else
+        "${gen[@]}" || die "writing the longdist files failed"
     fi
 fi
 
@@ -280,7 +304,7 @@ for wave in "${WAVES[@]}"; do
             if [[ "$SHARD_MODE" == single ]]; then
                 deps=()
                 [[ -n "${DEP:-}" ]] && deps+=("$DEP")
-                [[ "$cfg" != rand* && -n "$assign_id" ]] && deps+=("afterok:$assign_id")
+                [[ "$cfg" != rand* && "$cfg" != longdist* && -n "$assign_id" ]] && deps+=("afterok:$assign_id")
                 [[ "$CHAIN" == 1 && -n "$prev_wave_dep" ]] && deps+=("$prev_wave_dep")
                 dep=$(IFS=,; echo "${deps[*]}")
                 nice=$((widx * NICE_STEP)); gpus=$n_tasks; shards="$array_spec/$SHARDS"; need=$n_tasks
