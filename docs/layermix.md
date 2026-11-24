@@ -41,6 +41,10 @@ commit 0923788; short 0.7433, long 0.5356). All-2 INT2 OSCAR 6K pooling-on = job
 commit 0923788, same rotations / clip; short 0.7356, medium 0.6211, long 0.5156, mean 0.6241). Both are reused, not
 rerun; `CONDS=all2` (INT2 OSCAR, 6 jobs) and `CONDS=all4` exist only to rerun them on this commit if ever needed.
 
+Adaptive selection (2026-11-24): instead of a fixed list, `--layer_bits_adaptive probe_topk|probe_cap|dist_topk
+--adaptive_budget_low_layers K` picks the 2-bit layers per video at its first compression (docs/adaptive_layer_bits.md;
+conditions `ada_<method>_lo<K>` of scripts/submit_layermix_eval.sh).
+
 ## Running on seraph
 
 ```

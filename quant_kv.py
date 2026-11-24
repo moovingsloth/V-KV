@@ -366,6 +366,8 @@ class QuantKVLayer:
         self.head_ids = None
         # With cache.evict_recorder: (pooled VaN, TaR score, TaR picks) of the last InfiniPot-V ranking
         self.last_score_parts = None
+        # adaptive_bits.QueryTap (--layer_bits_adaptive): called with (layer_idx, query, scaling) by attend
+        self.query_tap = None
 
     # -- sizes --------------------------------------------------------------
     def num_fp(self) -> int:
@@ -513,6 +515,8 @@ class QuantKVLayer:
     # -- attention ----------------------------------------------------------
     def attend(self, query, scaling: float):
         """query [1, Hq, Sq, D] (the tokens just appended to the FP16 part) -> [1, Sq, Hq, D]"""
+        if self.query_tap is not None:
+            self.query_tap(self.layer_idx, query, scaling)
         cache = self.cache
         q = query.transpose(1, 2)
         k_fp, v_fp = self.fp_k.transpose(1, 2), self.fp_v.transpose(1, 2)

@@ -6,6 +6,10 @@ prefill_time, peak GPU memory (max peak_mem_allocated_gib / reserved over the qu
 (decode_tok_per_s_total) and questions per GPU-hour (questions / summed inference_time). Uniform baselines are given
 as --baseline <label>=<run dir or results.json> (rows filtered to the same durations, e.g. the INT4 KIVI g64 6K
 pooling-on run of job 117397). Writes <output_dir>/summary.md and summary.csv.
+Splits: Video-MME short / medium / long (the question's duration) and mlvu (MLVU runs, whose rows have no duration).
+Per row also the 2-bit layers per question (mean / min / max over the questions whose bits were decided, and the
+number undecided = no compression in the video; adaptive runs, docs/adaptive_layer_bits.md, else from layer_bits /
+high_bit_layers) and the mean retained vision tokens per head (all layers, 4-bit layers, 2-bit layers).
 
     python scripts/layermix_summary.py <output_dir> [--baseline all4=<run dir>] [--no_merge]
 """
@@ -21,7 +25,24 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIELDS = ["condition", "split", "n", "accuracy", "latency_s", "prefill_s", "peak_alloc_gib", "peak_reserved_gib",
-          "decode_tok_per_s", "questions_per_gpu_hour", "kv_quantizer", "high_bit_layers", "source"]
+          "decode_tok_per_s", "questions_per_gpu_hour", "n_2bit_layers_mean", "n_2bit_layers_min",
+          "n_2bit_layers_max", "n_undecided", "retained_vision_tokens", "retained_vision_tokens_4bit",
+          "retained_vision_tokens_2bit", "kv_quantizer", "high_bit_layers", "source"]
+RUN_RE = re.compile(r"(?:layermix|headmatch)_(.+)_(?:vmme(?:long|short|medium)|mlvu)_")
+
+
+def mean(values):
+    values = [v for v in values if v is not None]
+    return sum(values) / len(values) if values else None
+
+
+def n_2bit_of(row, config):
+    """2-bit layers of a question: logged per question (adaptive), else from the run's fixed layer bits"""
+    if "n_2bit_layers" in row:
+        return row["n_2bit_layers"]
+    if config.get("layer_bits") is not None:
+        return sum(b == 2 for b in config["layer_bits"])
+    return None
 
 
 def merge_complete(run_dir):
@@ -46,7 +67,8 @@ def rows_of(results_path, condition, splits=None):
     out = []
     by_split = {}
     for r in res["results"]:
-        by_split.setdefault(r.get("duration"), []).append(r)
+        split = r.get("duration") or ("mlvu" if config.get("dataset") == "mlvu" else None)
+        by_split.setdefault(split, []).append(r)
     for split, rs in sorted(by_split.items(), key=lambda kv: str(kv[0])):
         if splits and split not in splits:
             continue
@@ -56,6 +78,8 @@ def rows_of(results_path, condition, splits=None):
         pr = [r["peak_mem_reserved_gib"] for r in rs if r.get("peak_mem_reserved_gib") is not None]
         tok = [(r["decode_timed_tokens"], r["decode_time_s"]) for r in rs
                if r.get("decode_timed_tokens") is not None and r.get("decode_time_s")]
+        n2 = [n_2bit_of(r, config) for r in rs]
+        decided = [n for n in n2 if n is not None]
         out.append({
             "condition": condition, "split": split, "n": len(rs),
             "accuracy": sum(bool(r["is_correct"]) for r in rs) / len(rs),
@@ -64,6 +88,12 @@ def rows_of(results_path, condition, splits=None):
             "peak_alloc_gib": max(pa) if pa else None, "peak_reserved_gib": max(pr) if pr else None,
             "decode_tok_per_s": sum(n for n, _ in tok) / sum(t for _, t in tok) if tok else None,
             "questions_per_gpu_hour": len(inf) * 3600 / sum(inf) if inf else None,
+            "n_2bit_layers_mean": mean(decided), "n_2bit_layers_min": min(decided) if decided else None,
+            "n_2bit_layers_max": max(decided) if decided else None,
+            "n_undecided": len(n2) - len(decided) if any("n_2bit_layers" in r for r in rs) else None,
+            "retained_vision_tokens": mean([r.get("retained_vision_tokens_per_head") for r in rs]),
+            "retained_vision_tokens_4bit": mean([r.get("retained_vision_tokens_per_head_4bit") for r in rs]),
+            "retained_vision_tokens_2bit": mean([r.get("retained_vision_tokens_per_head_2bit") for r in rs]),
             "kv_quantizer": config.get("kv_quantizer"), "high_bit_layers": config.get("high_bit_layers"),
             "source": results_path,
         })
@@ -80,7 +110,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("output_dir")
     parser.add_argument("--baseline", action="append", default=[], help="label=<run dir or results.json>")
-    parser.add_argument("--splits", default="long,short")
+    parser.add_argument("--splits", default="short,medium,long,mlvu")
     parser.add_argument("--no_merge", action="store_true")
     args = parser.parse_args()
     splits = args.splits.split(",")
@@ -96,7 +126,7 @@ def main():
         path = os.path.join(run_dir, "results.json")
         if not os.path.exists(path):
             continue
-        m = re.match(r"layermix_(.+)_vmme(long|short|medium)_", os.path.basename(run_dir))
+        m = RUN_RE.match(os.path.basename(run_dir))
         rows += rows_of(path, m.group(1) if m else os.path.basename(run_dir), splits)
     rows.sort(key=lambda r: (splits.index(r["split"]) if r["split"] in splits else 9, r["condition"]))
     with open(os.path.join(args.output_dir, "summary.csv"), "w", newline="") as f:

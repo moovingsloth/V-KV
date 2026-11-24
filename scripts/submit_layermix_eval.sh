@@ -34,6 +34,12 @@
 #   condition, no --exclude_calibration_videos (the 2,156-question number without the 8 OSCAR calibration videos is
 #   computed afterwards from the per-question results). Tag <prefix>_<cond>_mlvu_6k_pool_<sha>, job name
 #   lmix-<sha>-<cond>-mlvu-<i>of<n>. all4 / all2 on MLVU: reuse 117403 / 117443 (same flags, 50092c4).
+# Adaptive layer bits (2026-11-24, docs/adaptive_layer_bits.md): CONDS="ada_<method>_lo<K>" with method probe_topk,
+#   probe_cap or dist_topk and K 2-bit layers per video (4: mean 3.714 bits like long4lo, 14: mean 3.0 like
+#   red4_blue2), e.g. CONDS="ada_probe_topk_lo4 ada_probe_topk_lo14 ada_probe_cap_lo14 ada_dist_topk_lo14"; passes
+#   --layer_bits_adaptive <method> --adaptive_budget_low_layers <K> instead of --layer_bits. Needs a checkout with
+#   that flag: WT=/data/dlehddnjs245/projects/InfiniPot-V-wt/adaptive-bits (or a merge of it). Works with DATASET=mlvu,
+#   SPLITS="short medium long" (medium uses SHORT_SHARDS), SMOKE=1; greedy unless GEN_SEED is set.
 # Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/ (DATASET=mlvu: _mlvu_ instead)
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
@@ -91,6 +97,9 @@ cd "$WT" && [ "$(git rev-parse --short HEAD)" = "$EXPECTED_SHA" ] && [ "$(git st
 grep -q -- '"--layer_bits"' qwen_inference_ovu.py || die "this checkout has no --layer_bits"
 grep -q -- '"--durations"' qwen_inference_ovu.py || die "this checkout has no --durations"
 [[ -d "$ROT_DIR" ]] || die "OSCAR rotations not found: $ROT_DIR"
+if [[ " $CONDS " == *" ada_"* ]]; then
+    grep -q -- '"--layer_bits_adaptive"' qwen_inference_ovu.py || die "this checkout has no --layer_bits_adaptive (ada_* conds)"
+fi
 
 dry=0; [[ "${DRY_RUN:-0}" == 1 ]] && dry=1
 test_only=0; [[ "${TEST_ONLY:-0}" == 1 ]] && test_only=1
@@ -107,6 +116,11 @@ cond_args() {
         long16|short16|rand16_seed0|long56|short56|rand56_seed0|long16lo|short16lo|rand16lo_seed0|long56lo|short56lo|rand56lo_seed0)
            [[ -f "configs/headmix_matched/$1.json" ]] || die "no configs/headmix_matched/$1.json"
            echo "--kv_bits mixed --head_bits $WT/configs/headmix_matched/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
+        # Adaptive layer bits (docs/adaptive_layer_bits.md): ada_<method>_lo<K>, the bits decided per video
+        ada_*)
+           [[ "$1" =~ ^ada_(probe_topk|probe_cap|dist_topk)_lo([0-9]+)$ ]] \
+               || die "adaptive condition must be ada_<probe_topk|probe_cap|dist_topk>_lo<K>, got $1"
+           echo "--kv_bits mixed --layer_bits_adaptive ${BASH_REMATCH[1]} --adaptive_budget_low_layers ${BASH_REMATCH[2]} --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
         *) [[ -f "configs/layermix/$1.json" ]] || die "no configs/layermix/$1.json"
            echo "--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
     esac
@@ -127,6 +141,9 @@ if ! ((dry || test_only)) && command -v squeue > /dev/null; then
     n_jobs=$(squeue -u "$user" -h -r | wc -l)
 fi
 queued_id_of() { awk -v n="$1" '$2 == n { print $1; exit }' <<< "$queued"; }
+
+# Unknown conditions fail here, in this shell (cond_args runs in a subshell inside the loop below)
+for cond in $CONDS; do cond_args "$cond" > /dev/null; done
 
 table=(); not_submitted=(); capped=0
 mkdir -p "$OUTPUT_DIR" logs

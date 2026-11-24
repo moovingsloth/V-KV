@@ -34,6 +34,9 @@ from quant_kv import (QuantizedKVCache, KeptKVQuantizer, FakeQuantEviction, inst
                       validate_head_bits, MIXED_KIVI_QUANTIZER, MIXED_2BIT_QUANTIZERS, mixed_bit_quantizer,
                       mixed_quantizer_label, load_layer_bits, layer_bits_spec_to_tensor, layer_bits_to_head_bits,
                       parse_layer_list)
+from adaptive_bits import (ADAPTIVE_METHODS, ADAPTIVE_VERSION, CAP_THRESHOLD, PROBE_METHODS, QUERY_FRAMES,
+                           SINK_FRAMES, QueryTap, decision_record, distance_scores, probe_scores, select_low_layers,
+                           transplant_fp16)
 from dataset_utils import ANSWER_MODES, EvalDataset, format_question, extract_answer, get_default_data_path
 
 
@@ -238,6 +241,16 @@ def _efficiency_summary(results):
         per_head = [r["retained_vision_tokens_per_kv_head"] for r in mixed if r.get("retained_vision_tokens_per_kv_head")]
         if per_head:
             summary["retained_vision_tokens_per_kv_head"] = torch.tensor(per_head, dtype=torch.float64).mean(0).tolist()
+        adaptive = [r for r in mixed if "n_2bit_layers" in r]
+        if adaptive:
+            # --layer_bits_adaptive: realized 2-bit layers per question (None: no compression, bits unused)
+            counts = [r["n_2bit_layers"] for r in adaptive if r["n_2bit_layers"] is not None]
+            summary["n_undecided"] = len(adaptive) - len(counts)
+            summary["n_2bit_layers_mean"] = sum(counts) / len(counts) if counts else None
+            summary["n_2bit_layers_min"] = min(counts) if counts else None
+            summary["n_2bit_layers_max"] = max(counts) if counts else None
+            times = [r["adaptive_decision_time_s"] for r in adaptive if r.get("adaptive_decision_time_s") is not None]
+            summary["adaptive_decision_time_s"] = sum(times) / len(times) if times else None
     summary.update(decode_summary(results))
     return summary
 
@@ -309,9 +322,15 @@ def save_results(final_results, dataset_name, output_path):
         for key in ("avg_kv_bits", "n_heads_4bit", "n_heads_2bit", "head_bits_path", "head_bits_sha256"):
             simple_results[key] = config.get(key)
         # Layer-wise mixed precision (--layer_bits / --high_bit_layers, docs/layermix.md): only when set
-        for key in ("mixed_2bit_quantizer", "high_bit_layers", "layer_bits_path", "layer_bits_sha256"):
+        for key in ("mixed_2bit_quantizer", "high_bit_layers", "layer_bits_path", "layer_bits_sha256",
+                    "layer_bits_adaptive"):
             if key in config:
                 simple_results[key] = config[key]
+        if "layer_bits_adaptive" in config:
+            # Realized 2-bit layer counts over the decided questions
+            eff = final_results["efficiency"]["overall"]
+            for key in ("n_2bit_layers_mean", "n_2bit_layers_min", "n_2bit_layers_max", "n_undecided"):
+                simple_results[key] = eff.get(key)
     if "durations" in config:
         # --durations: only the evaluated durations (the others have no question and would read 0)
         for duration in ("short", "medium", "long"):
@@ -483,7 +502,8 @@ class OfflineVideoEval:
                  mixed_2bit_quantizer="oscar", dump_retained_tokens=False, dump_keep_steps=False,
                  force_keep_indices_from=None, attn_sparsity_dir=None, attn_sparsity_mass=0.95,
                  answer_mode="letter", max_new_tokens=None, min_new_tokens=0, sys_fp16_tokens=None,
-                 value_4bit_layers=None):
+                 value_4bit_layers=None,
+                 layer_bits_adaptive=None, adaptive_budget_low_layers=None):
         """
         Initialize OfflineVideoEval class for Qwen2VL inference on video benchmarks
         
@@ -581,14 +601,31 @@ class OfflineVideoEval:
                 <|im_end|>, <|endoftext|>, <|im_start|>) are masked out of the argmax of the first min_new_tokens
                 steps. Reason mode needs it: Qwen2-VL-7B answers the letter and ends the turn (smoke job 123685: 2
                 tokens, "C" + <|im_end|>), so without it there is no explanation and one decode step
+            layer_bits_adaptive: kv_bits "mixed" only, instead of head_bits / layer_bits: decide the 2-bit layers per
+                video at its first compression (adaptive_bits.py, docs/adaptive_layer_bits.md): "probe_topk",
+                "probe_cap" or "dist_topk"
+            adaptive_budget_low_layers: with layer_bits_adaptive: K, the number of 2-bit layers per video (exactly K
+                for the topk methods, at most K for probe_cap); 1 <= K < layers
         """
         if kv_bits not in (16, 8, 4, 2, "mixed"):
             raise ValueError(f"kv_bits must be 16, 8, 4, 2 or mixed, got {kv_bits}")
         if mixed_2bit_quantizer not in MIXED_2BIT_QUANTIZERS:
             raise ValueError(f"mixed_2bit_quantizer must be one of {', '.join(MIXED_2BIT_QUANTIZERS)}, "
                              f"got {mixed_2bit_quantizer}")
+        if layer_bits_adaptive is not None:
+            if layer_bits_adaptive not in ADAPTIVE_METHODS:
+                raise ValueError(f"layer_bits_adaptive must be one of {', '.join(ADAPTIVE_METHODS)}, "
+                                 f"got {layer_bits_adaptive}")
+            if kv_bits != "mixed":
+                raise ValueError("layer_bits_adaptive needs kv_bits mixed")
+            if head_bits is not None or layer_bits is not None:
+                raise ValueError("layer_bits_adaptive decides the bits itself; do not give head_bits / layer_bits")
+            if adaptive_budget_low_layers is None:
+                raise ValueError("layer_bits_adaptive needs adaptive_budget_low_layers (2-bit layers per video)")
+        elif adaptive_budget_low_layers is not None:
+            raise ValueError("adaptive_budget_low_layers needs layer_bits_adaptive")
         if kv_bits == "mixed":
-            if head_bits is None and layer_bits is None:
+            if head_bits is None and layer_bits is None and layer_bits_adaptive is None:
                 raise ValueError("kv_bits mixed needs head_bits (a bit width per KV head) or layer_bits")
             if head_bits is not None and layer_bits is not None:
                 raise ValueError("head_bits and layer_bits are exclusive; give one")
@@ -719,6 +756,10 @@ class OfflineVideoEval:
         # kv_bits mixed with layer_bits: [layers] bits (set_layer_bits), its file and sha256; 2-bit INT format
         self.layer_bits = self.layer_bits_path = self.layer_bits_sha256 = None
         self.mixed_2bit_quantizer = mixed_2bit_quantizer
+        # --layer_bits_adaptive: {"method", "budget_low_layers"} (set_adaptive_layer_bits); last_adaptive: the
+        # decision of the latest prefill (adaptive_bits.decision_record)
+        self.adaptive = None
+        self.last_adaptive = None
         # --durations (Video-MME): the durations kept before sharding, recorded in the config (set by main)
         self.duration_filter = None
         # --exclude_calibration_videos: {"exclude_calibration_videos", "excluded_videos", "excluded_questions"} of
@@ -776,7 +817,9 @@ class OfflineVideoEval:
         if self.kv_quantizer == "oscar":
             self._load_oscar_rotations()
         if kv_bits == "mixed":
-            if layer_bits is not None:
+            if layer_bits_adaptive is not None:
+                self.set_adaptive_layer_bits(layer_bits_adaptive, adaptive_budget_low_layers)
+            elif layer_bits is not None:
                 self.set_layer_bits(layer_bits)
             else:
                 self.set_head_bits(head_bits)
@@ -841,10 +884,40 @@ class OfflineVideoEval:
         print(f"[layermix] layer_bits={bits.tolist()} high_bit_layers={[i for i, b in enumerate(bits.tolist()) if b == 4]} "
               f"two_bit_quantizer={self.mixed_2bit_quantizer} file={path} sha256={sha}", flush=True)
 
+    def set_adaptive_layer_bits(self, method, budget_low_layers):
+        """
+        kv_bits mixed, adaptive layer-wise bits (docs/adaptive_layer_bits.md): every video's bits are decided at its
+        first compression (_adaptive_decide). Until then the cache is built all 4-bit as a placeholder (nothing is
+        quantized before the first compression, so the placeholder never stores a code)
+        """
+        num_layers, num_kv_heads, _ = self._kv_shape()
+        k = int(budget_low_layers)
+        if not 1 <= k < num_layers:
+            raise ValueError(f"adaptive_budget_low_layers must be in 1..{num_layers - 1}, got {budget_low_layers}")
+        self.set_head_bits(torch.full((num_layers, num_kv_heads), 4, dtype=torch.int64))
+        if self.mixed_2bit_quantizer == "oscar" and self.oscar_rot_k is None:
+            if not self.oscar_rotation_dir:
+                raise ValueError("2-bit layers use OSCAR: layer_bits_adaptive needs oscar_rotation_dir")
+            self._load_oscar_rotations()
+        self.adaptive = {"method": method, "budget_low_layers": k}
+        print(f"[adaptive-bits] method={method} budget_low_layers={k} of {num_layers} "
+              f"two_bit_quantizer={self.mixed_2bit_quantizer} version={ADAPTIVE_VERSION}", flush=True)
+
+    def adaptive_config(self):
+        """Provenance of --layer_bits_adaptive: method, budget and the fixed constants of the rule"""
+        method = self.adaptive["method"]
+        return {"method": method, "budget_low_layers": self.adaptive["budget_low_layers"],
+                "version": ADAPTIVE_VERSION, "decision": "first compression of each video, fixed afterwards",
+                "query_frames": QUERY_FRAMES,
+                **({"cap_threshold": CAP_THRESHOLD} if method == "probe_cap" else {}),
+                **({"sink_frames": SINK_FRAMES} if method == "dist_topk" else {})}
+
     def uses_quantizer(self, name):
         """Whether the INT storage (or fake quantization) uses quantizer `name` for some head"""
         if self.kv_bits == "mixed":
             present = set(self.head_bits.flatten().tolist())
+            if self.adaptive is not None:
+                present.add(2)  # any layer may become 2-bit
             return any(mixed_bit_quantizer(self.mixed_2bit_quantizer)[b] == name for b in present)
         return self.kv_quantizer == name
 
@@ -1330,14 +1403,15 @@ class OfflineVideoEval:
         return (len(self.model.model.language_model.layers), text_config.num_key_value_heads,
                 text_config.hidden_size // text_config.num_attention_heads)
 
-    def _new_quant_cache(self, system_size, bits=None):
+    def _new_quant_cache(self, system_size, bits=None, head_bits=None):
+        """INT KV cache of the run; kv_bits mixed: with head_bits (default self.head_bits)"""
         num_layers, num_kv_heads, head_dim = self._kv_shape()
         if self.kv_bits == "mixed" and bits is None:
             return HeadMixKVCache(
                 num_layers=num_layers,
                 num_kv_heads=num_kv_heads,
                 head_dim=head_dim,
-                head_bits=self.head_bits,
+                head_bits=self.head_bits if head_bits is None else head_bits,
                 two_bit_quantizer=self.mixed_2bit_quantizer,
                 sys_len=system_size,
                 q_chunk=self.attn_q_chunk,
@@ -1439,6 +1513,14 @@ class OfflineVideoEval:
         video_grid_thw = inputs["video_grid_thw"]
         position_ids_full, _ = self.model.model.get_rope_index(input_ids, video_grid_thw=video_grid_thw)
 
+        # --layer_bits_adaptive: tap the first block's queries; the bits are decided before the first compression
+        tap = None
+        if self.adaptive is not None:
+            self.last_adaptive = decision_record(self.adaptive["method"], self.adaptive["budget_low_layers"],
+                                                 len(cache.layers), total_frames=total_frames)
+            tap = QueryTap(QUERY_FRAMES * T)
+            tap.attach(cache)
+
         self.last_block_log = []
         cur_frame = 0
         with torch.inference_mode():
@@ -1451,6 +1533,14 @@ class OfflineVideoEval:
                 if fit < min(remaining, step):
                     target = max(budget_post, budget_pre - remaining * frame_bytes)
                     target_frames = (target / token_bytes - system_size) / T
+                    if tap is not None:
+                        cache = self._adaptive_decide(
+                            cache, tap, budget_post=budget_post, token_per_frame=T, recent_frames=R,
+                            method="uniform" if self.uniform_select else self.compression_method,
+                            tar_share=functools.partial(tar_share_of_past, self.tar_ratio, target_frames),
+                            total_frames=total_frames, cur_frame=cur_frame,
+                            step=sum(e["compressed"] for e in self.last_block_log), block=len(self.last_block_log))
+                        tap = None
                     compress_start = time.time()
                     recent = R
                     if self.equal_bytes:
@@ -1515,10 +1605,52 @@ class OfflineVideoEval:
                 self.last_block_log.append(entry)
                 cur_frame = frame_end
 
+        if tap is not None:
+            tap.detach(cache)  # no compression in this video: the bits were never used
         if recorder is not None:
             self.last_evict_dump = recorder.finalize(cache)
             cache.set_evict_recorder(None)
         return cache, position_ids_full
+
+    def _adaptive_decide(self, cache, tap, budget_post, token_per_frame, recent_frames, method, tar_share,
+                         total_frames, cur_frame, step, block):
+        """
+        --layer_bits_adaptive: score every layer of the uncompressed cache (adaptive_bits), pick the 2-bit layers
+        within the budget and return a new HeadMixKVCache with those bits holding the same FP16 tokens. Records the
+        decision in self.last_adaptive and prints one [adaptive-bits] line. step: compressions before this one (0);
+        block: blocks prefilled before it; cur_frame: frames prefilled before it.
+        """
+        self._sync()
+        start = time.perf_counter()
+        tap.detach(cache)
+        num_layers, num_kv_heads, _ = self._kv_shape()
+        method_name, k = self.adaptive["method"], self.adaptive["budget_low_layers"]
+        T = token_per_frame
+        if method_name in PROBE_METHODS:
+            trials = {}
+            for b in (4, 2):
+                mix = self._new_quant_cache(cache.sys_len, head_bits=torch.full((num_layers, num_kv_heads), b))
+                trials[b] = mix.group_caches[(b, num_kv_heads)]
+                trials[b].frame_grid = cache.frame_grid
+            details = probe_scores(cache, trials, tap, per_layer_bytes=budget_post // num_layers, token_per_frame=T,
+                                   recent_frames=recent_frames, total_frames=total_frames, method=method,
+                                   tar_share=tar_share)
+            del trials
+        else:
+            details = distance_scores(cache, tap, T)
+        selection = select_low_layers(details["scores"], k, method_name)
+        bits = torch.tensor(selection["layer_bits"], dtype=torch.int64)
+        new = transplant_fp16(cache, self._new_quant_cache(cache.sys_len,
+                                                           head_bits=layer_bits_to_head_bits(bits, num_kv_heads)))
+        self._sync()
+        self.last_adaptive = decision_record(method_name, k, num_layers, selection, details, decision_step=step,
+                                             decision_block=block, decision_frame=cur_frame, total_frames=total_frames,
+                                             decision_time_s=time.perf_counter() - start)
+        print(f"[adaptive-bits] method={method_name} K={k} frame={cur_frame}/{total_frames} "
+              f"n_2bit={selection['n_2bit_layers']} low_bit_layers={selection['low_bit_layers']} "
+              f"scores={[round(x, 5) for x in details['scores']]}"
+              f"{' fallback=' + selection['fallback'] if selection['fallback'] else ''}", flush=True)
+        return new
 
     def _generation_stage(self, inputs, past_key_values, position_ids_full):
         """
@@ -1729,6 +1861,12 @@ class OfflineVideoEval:
             self.retained_pending = (self.retained_snapshot, position_ids_full, system_size, token_per_frame,
                                      total_frames, {"kv_steps": self.kv_steps, "keep_masks": self.keep_masks})
             self.retained_snapshot = None
+        if self.adaptive is not None and self.int_kv:
+            # Per question: the decision of this prefill (flat copies for the summaries)
+            rec = self.last_adaptive
+            self.last_stats.update(adaptive_layer_bits=rec, layer_bits=rec["layer_bits"],
+                                   low_bit_layers=rec["low_bit_layers"], n_2bit_layers=rec["n_2bit_layers"],
+                                   adaptive_decision_time_s=rec.get("decision_time_s"))
         self._print(f"KV stats: {kv_stats}")
 
         return response
@@ -2015,14 +2153,17 @@ class OfflineVideoEval:
             # Head-wise mixed precision only (kv_bits mixed)
             **({"head_bits": self.head_bits.tolist(), "head_bits_path": self.head_bits_path,
                 "head_bits_sha256": self.head_bits_sha256, **head_bits_summary(self.head_bits)}
-               if self.kv_bits == "mixed" else {}),
+               if self.kv_bits == "mixed" and self.adaptive is None else {}),
+            # Adaptive layer-wise bits only: the rule (the bits of each question are in its result row)
+            **({"layer_bits_adaptive": self.adaptive_config(), "mixed_2bit_quantizer": self.mixed_2bit_quantizer}
+               if self.adaptive is not None else {}),
             # Layer-wise mixed precision only (layer_bits), so that the head-wise configs stay as before
             **({"mixed_2bit_quantizer": self.mixed_2bit_quantizer, "layer_bits": self.layer_bits.tolist(),
                 "high_bit_layers": [i for i, b in enumerate(self.layer_bits.tolist()) if b == 4],
                 "layer_bits_path": self.layer_bits_path, "layer_bits_sha256": self.layer_bits_sha256}
                if self.layer_bits is not None else {}),
             **({"mixed_2bit_quantizer": self.mixed_2bit_quantizer}
-               if self.layer_bits is None and self.mixed_2bit_quantizer != "oscar" else {}),
+               if self.layer_bits is None and self.adaptive is None and self.mixed_2bit_quantizer != "oscar" else {}),
             # Only with --durations, so that the configs without it stay as before
             **({"durations": self.duration_filter} if self.duration_filter else {}),
             **({"dump_keep_steps": True} if self.dump_keep_steps else {}),
@@ -2213,10 +2354,13 @@ def resolve_kv_args(parser, args):
     --high_bit_layers becomes args.layer_bits = {"high_bit_layers", "high_bits", "low_bits"}. parser.error on a
     contradiction"""
     sources = [name for name, value in (("--head_bits", args.head_bits), ("--layer_bits", args.layer_bits),
-                                         ("--high_bit_layers", args.high_bit_layers)) if value is not None]
+                                         ("--high_bit_layers", args.high_bit_layers),
+                                         ("--layer_bits_adaptive", args.layer_bits_adaptive)) if value is not None]
+    if (args.layer_bits_adaptive is None) != (args.adaptive_budget_low_layers is None):
+        parser.error("--layer_bits_adaptive and --adaptive_budget_low_layers go together")
     if args.kv_bits == "mixed":
         if not sources:
-            parser.error("--kv_bits mixed needs --head_bits, --layer_bits or --high_bit_layers")
+            parser.error("--kv_bits mixed needs --head_bits, --layer_bits, --high_bit_layers or --layer_bits_adaptive")
         if len(sources) > 1:
             parser.error(f"give one of {' / '.join(sources)}")
         if args.kv_quantizer is not None:
@@ -2316,6 +2460,15 @@ def build_parser():
     parser.add_argument("--high_bit_layers", type=str, default=None,
                         help="With --kv_bits mixed: comma-separated layers at --high_bits, the rest at --low_bits "
                              "(same as a --layer_bits file with high_bit_layers)")
+    parser.add_argument("--layer_bits_adaptive", type=str, default=None, choices=list(ADAPTIVE_METHODS),
+                        help="With --kv_bits mixed, instead of --layer_bits: decide the 2-bit layers per video at its "
+                             "first compression (docs/adaptive_layer_bits.md). probe_topk: the K layers whose trial "
+                             "compression loses less attention-output accuracy at 2 than at 4 bits; probe_cap: every "
+                             "such layer with a positive gain, at most K; dist_topk: the K layers with the longest "
+                             "sink-removed attention distance")
+    parser.add_argument("--adaptive_budget_low_layers", type=int, default=None, metavar="K",
+                        help="With --layer_bits_adaptive: 2-bit layers per video (exactly K; probe_cap: at most K). "
+                             "14 = mean 3.0 bits (red4_blue2 etc.), 4 = mean 3.714 bits (long4lo etc.)")
     parser.add_argument("--high_bits", type=int, default=4, choices=[4, 2], help="Bits of --high_bit_layers")
     parser.add_argument("--low_bits", type=int, default=2, choices=[4, 2], help="Bits of the other layers")
     parser.add_argument("--mixed_2bit_quantizer", type=str, default="oscar", choices=list(MIXED_2BIT_QUANTIZERS),
@@ -2539,6 +2692,8 @@ def main():
         min_new_tokens=args.min_new_tokens,
         sys_fp16_tokens=args.sys_fp16_tokens,
         value_4bit_layers=args.value_4bit_layers,
+        layer_bits_adaptive=args.layer_bits_adaptive,
+        adaptive_budget_low_layers=args.adaptive_budget_low_layers,
     )
     evaluator.sampling = (dict(seed=args.gen_seed, temperature=args.temperature, top_p=args.top_p,
                                top_k=args.top_k) if args.do_sample else None)
