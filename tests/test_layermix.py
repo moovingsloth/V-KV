@@ -35,6 +35,12 @@ CONFIG_DIR = os.path.join(ROOT, "configs", "layermix")
 RED = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 22, 24]
 BLUE = [0, 12, 13, 15, 16, 17, 18, 19, 20, 21, 23, 25, 26, 27]
 RAND = [0, 1, 4, 5, 8, 10, 12, 13, 16, 19, 21, 22, 23, 27]
+# 2026-11-19 random 4-layer 2-bit control: sorted(default_rng(0).choice(28, 4, replace=False))
+RAND4LO = [7, 13, 16, 21]
+# 2026-11-18 front / back conditions: the 4-bit layers of front2 (layers 0-13 at 2 bits) and back2 (layers 14-27)
+FRONT2_HIGH = list(range(14, 28))
+BACK2_HIGH = list(range(14))
+MIXED_CONDS = ("red4_blue2", "blue4_red2", "rand4_seed0", "front2", "back2")
 
 
 class TestLayerBitsSpec(unittest.TestCase):
@@ -81,6 +87,53 @@ class TestLayerBitsSpec(unittest.TestCase):
         self.assertEqual(sorted(np.random.default_rng(0).choice(28, 14, replace=False).tolist()), RAND)
         with self.assertRaises(ValueError):
             load_layer_bits(os.path.join(CONFIG_DIR, "red4_blue2.json"), 27)
+
+
+    def test_four_layer_low_configs(self):
+        """long4lo / short4lo / first4lo / last4lo / rand4lo_seed0 (2026-11-18/19): 4 layers 2-bit, 24 layers 4-bit"""
+        import numpy as np
+        rand4lo = sorted(np.random.default_rng(0).choice(28, 4, replace=False).tolist())
+        self.assertEqual(rand4lo, RAND4LO)
+        expect = {"long4lo": [4, 5, 6, 7], "short4lo": [15, 16, 18, 27], "first4lo": [0, 1, 2, 3],
+                  "last4lo": [24, 25, 26, 27], "rand4lo_seed0": RAND4LO}
+        for name, low in expect.items():
+            with self.subTest(name=name):
+                with open(os.path.join(CONFIG_DIR, f"{name}.json")) as f:
+                    raw = json.load(f)
+                bits = load_layer_bits(os.path.join(CONFIG_DIR, f"{name}.json"), 28)
+                self.assertEqual([i for i in range(28) if bits[i] == 2], low)
+                self.assertEqual(raw["low_bit_layers"], low)
+                self.assertEqual(int((bits == 4).sum()), 24)
+                self.assertAlmostEqual(float(bits.double().mean()), 26 / 7)
+                self.assertEqual(raw["avg_bits"], 3.7143)
+
+    def test_front_back_configs(self):
+        """front2 / back2: first / last 14 layers at 2 bits, 14 layers at 4 bits, mean 3 bits like the 11/17 conditions"""
+        for name, high in (("front2", FRONT2_HIGH), ("back2", BACK2_HIGH)):
+            with self.subTest(name=name):
+                with open(os.path.join(CONFIG_DIR, f"{name}.json")) as f:
+                    raw = json.load(f)
+                bits = load_layer_bits(os.path.join(CONFIG_DIR, f"{name}.json"), 28)
+                self.assertEqual([i for i in range(28) if bits[i] == 4], high)
+                self.assertEqual(raw["high_bit_layers"], high)
+                self.assertEqual(raw["avg_bits"], 3.0)
+                self.assertEqual(int((bits == 2).sum()), 14)
+        front = load_layer_bits(os.path.join(CONFIG_DIR, "front2.json"), 28).tolist()
+        back = load_layer_bits(os.path.join(CONFIG_DIR, "back2.json"), 28).tolist()
+        self.assertEqual(front, [2] * 14 + [4] * 14)
+        self.assertEqual(back, [4] * 14 + [2] * 14)
+
+    def test_same_budget_as_1117_conditions(self):
+        """Every mixed condition has the same multiset of layer bits (14 x 4, 14 x 2); each layer's storage depends only
+        on its own bit width (all its KV heads share it), so the nominal KV bytes per kept token are identical"""
+        from quant_kv import kivi_token_bytes, quant_token_bytes
+        per_bit = {4: kivi_token_bytes(128, 4, 64), 2: quant_token_bytes(128, 2)}
+        totals = {}
+        for name in MIXED_CONDS:
+            bits = load_layer_bits(os.path.join(CONFIG_DIR, f"{name}.json"), 28).tolist()
+            self.assertEqual(sorted(bits), [2] * 14 + [4] * 14, name)
+            totals[name] = sum(per_bit[b] for b in bits)
+        self.assertEqual(len(set(totals.values())), 1, totals)
 
 
 class TestLayerMixCache(unittest.TestCase):
@@ -186,7 +239,10 @@ class TestLayerMixEndToEnd(unittest.TestCase):
             path = os.path.join(d, "lb.json")
             with open(path, "w") as f:
                 json.dump({"layer_bits": [2, 4], "high_bit_layers": [1], "note": "x"}, f)
-            ev = self._evaluator("mixed", layer_bits=path)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ev = self._evaluator("mixed", layer_bits=path)
+            self.assertIn("[layermix] layer_bits=[2, 4] high_bit_layers=[1] two_bit_quantizer=oscar", out.getvalue())
             ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
                 eos_token_id=0, decode=lambda ids, **kw: "A"))
             ev.MAX_GEN_TOKENS = 2
@@ -299,7 +355,58 @@ class TestLayerMixScripts(unittest.TestCase):
         self.assertIn("--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 "
                       "--oscar_rotation_dir $ROT_DIR", text)
         # jobs of another commit (held d7dcf11 jobs) are not taken as "already queued"
-        self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${split}-${i}of${n}"', text)
+        self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${i}of${n}"', text)
+
+    def test_submit_script_smoke_mode(self):
+        """SMOKE=1: shard 0 of the first split, --max_samples, separate _smoke tag / -smoke job name"""
+        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+            text = f.read()
+        self.assertIn('smoke_args=(--max_samples "$SMOKE_SAMPLES")', text)
+        self.assertIn('((smoke)) && tag="${tag}_smoke"', text)
+        self.assertIn('((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}-smoke"', text)
+        self.assertIn('((smoke)) && idx=0', text)
+        self.assertIn('${smoke_args[@]+"${smoke_args[@]}"}', text)
+
+    def test_submit_script_mlvu(self):
+        """DATASET=mlvu (2026-11-19): whole MLVU set, no --durations, MLVU_SHARDS shards, _mlvu_ tag / -mlvu- job name,
+        no calibration-video exclusion (2,174 questions); the default stays Video-MME with --durations"""
+        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+            text = f.read()
+        body = text.split("set -euo pipefail", 1)[1]
+        self.assertIn('DATASET="${DATASET:-videomme}"', body)
+        self.assertIn('MLVU_SHARDS="${MLVU_SHARDS:-8}"', body)
+        self.assertIn("mlvu) SPLITS=all ;;", body)
+        self.assertIn('split_args() { [[ "$DATASET" == mlvu ]] || echo "--durations $1"; }', body)
+        self.assertIn('split_tag() { if [[ "$DATASET" == mlvu ]]; then echo mlvu; else echo "vmme$1"; fi; }', body)
+        self.assertIn('DATASET="$DATASET" METHOD=infinipot-v', body)
+        self.assertNotIn("DATASET=videomme METHOD", body)
+        self.assertNotIn("--exclude_calibration_videos", body)
+
+    @unittest.skipUnless(os.path.isdir("/data/dlehddnjs245"), "seraph only (OSCAR rotations, git worktree)")
+    def test_submit_script_mlvu_dry_run(self):
+        """DRY_RUN=1 DATASET=mlvu on a clean checkout: MLVU_SHARDS jobs per condition, --dataset mlvu commands
+        without --durations; skipped when the checkout has modified tracked files (the script refuses them)"""
+        import subprocess
+        if subprocess.run(["git", "status", "--porcelain", "-uno"], cwd=ROOT, capture_output=True,
+                          text=True).stdout.strip():
+            self.skipTest("modified tracked files")
+        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True,
+                             text=True).stdout.strip()
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as out:
+            env = dict(os.environ, WT=ROOT, EXPECTED_SHA=sha, DRY_RUN="1", DATASET="mlvu", MLVU_SHARDS="3",
+                       CONDS="long4lo long16lo", OUTPUT_DIR=out)
+            r = subprocess.run(["bash", "scripts/submit_layermix_eval.sh"], cwd=ROOT, env=env, capture_output=True,
+                               text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmds = [line for line in r.stdout.splitlines() if line.startswith("(lmix-")]
+        self.assertEqual(len(cmds), 6)
+        for c in cmds:
+            self.assertIn("DATASET=mlvu", c)
+            self.assertIn("TOTAL_SHARDS=3", c)
+            self.assertNotIn("--durations", c)
+        self.assertTrue(any(f"layermix_long4lo_mlvu_6k_pool_{sha}" in c for c in cmds))
+        self.assertTrue(any(f"headmatch_long16lo_mlvu_6k_pool_{sha}" in c and "--head_bits" in c for c in cmds))
+        self.assertTrue(any(c.startswith(f"(lmix-{sha}-long4lo-mlvu-2of3)") for c in cmds))
 
     def test_summary_rows(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
