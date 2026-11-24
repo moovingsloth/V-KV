@@ -102,6 +102,33 @@ def decode_summary(results):
     return summary
 
 
+def sample_next_token(logits, sampling=None, generator=None):
+    """Next token of the block-path decode loop. sampling None: greedy argmax (unchanged default).
+    Otherwise a dict with temperature, top_p, top_k (0: off): temperature scaling, top-k, then nucleus (top-p)
+    filtering as in transformers' samplers, and one torch.multinomial draw from `generator`."""
+    if not sampling:
+        return logits.argmax(dim=-1).unsqueeze(1)
+    logits = logits.float() / max(float(sampling["temperature"]), 1e-8)
+    top_k = int(sampling.get("top_k") or 0)
+    if top_k > 0:
+        kth = torch.topk(logits, min(top_k, logits.shape[-1]), dim=-1).values[..., -1, None]
+        logits = logits.masked_fill(logits < kth, float("-inf"))
+    top_p = float(sampling.get("top_p", 1.0))
+    if top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(logits, descending=False, dim=-1)
+        cum = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+        remove = cum <= (1 - top_p)
+        remove[..., -1:] = False  # always keep the most likely token
+        logits = logits.masked_fill(remove.scatter(-1, sorted_idx, remove), float("-inf"))
+    probs = logits.softmax(dim=-1)
+    return torch.multinomial(probs, num_samples=1, generator=generator)
+
+
+def question_seed(base_seed, key):
+    """Per-question seed: independent of sharding and order, so a question gets the same draw in any shard."""
+    return (int(base_seed) * 1_000_003 + int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16)) % (2 ** 63)
+
+
 class FirstTokenTimer(BaseStreamer):
     """model.generate streamer that only takes a timestamp: generate puts the prompt first, then each new token;
     first_token_time is the perf_counter time (after a GPU synchronization) when the first new token arrives"""
@@ -382,6 +409,9 @@ class OfflineVideoEval:
     
     # Class constants
     MAX_GEN_TOKENS = 300
+    sampling = None  # set by main() with --do_sample
+    _gen = None
+    _qseed = 0
     DEFAULT_EOS_TOKEN_ID = 151645
     DEFAULT_MAX_PIXELS = 128 * 28 * 28
     VIDEO_FORMATS = [".mp4", ".avi", ".mov", ".mkv"]
@@ -845,7 +875,14 @@ class OfflineVideoEval:
             # forwards: decode_tok_per_s divides those (decode_timed_tokens) and is null for a one-token answer (the
             # block path's window also holds the forward emitting the first token: see block_process)
             timer = FirstTokenTimer(self._sync)
-            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS, streamer=timer)
+            gen_kwargs = {}
+            if self.sampling:
+                from transformers import set_seed
+                set_seed(self._qseed)
+                gen_kwargs = dict(do_sample=True, temperature=self.sampling["temperature"],
+                                  top_p=self.sampling["top_p"], top_k=self.sampling["top_k"])
+            generated_ids = self.model.generate(**inputs, max_new_tokens=self.MAX_GEN_TOKENS, streamer=timer,
+                                                **gen_kwargs)
             self._sync()
             decode_end = time.perf_counter()
 
@@ -1289,7 +1326,7 @@ class OfflineVideoEval:
                 outputs = self.model(input_ids_current, past_key_values=past_key_values, position_ids=position_ids)
             
             past_key_values = outputs[1]
-            next_token = outputs[0][:, -1, :].argmax(dim=-1).unsqueeze(1)
+            next_token = sample_next_token(outputs[0][:, -1, :], self.sampling, self._gen)
             
             input_ids_save = torch.cat([input_ids_save, next_token], dim=-1)
             input_ids_current = next_token
@@ -1507,6 +1544,7 @@ class OfflineVideoEval:
             "load_dumped": self.load_dumped,
             "per_frame": self.per_frame,
             "kv_bits": self.kv_bits,
+            "sampling": self.sampling,
             "fake_quant_bits": self.fake_quant_bits,
             "recent_fp16_frames": self.recent_fp16_frames if self.int_kv or self.fake_quant_bits else None,
             "low_mem_prefill": self.low_mem,
@@ -1595,6 +1633,9 @@ class OfflineVideoEval:
                 continue
             is_first_sample = (idx == 0)
             question_text = format_question(data_item, dataset_name)
+            if self.sampling:
+                self._qseed = question_seed(self.sampling["seed"], f"{data_item['video']}\n{question_text}")
+                self._gen = torch.Generator(device=self.model.device).manual_seed(self._qseed)
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
             inputs = self.prepare_video_input(data_item["video"], question_text, is_first_sample)
@@ -1881,6 +1922,12 @@ def build_parser():
                         help="Split the dataset by video into this many shards")
     parser.add_argument("--shard_index", type=int, default=0,
                         help="Shard evaluated by this process")
+    parser.add_argument("--do_sample", action="store_true",
+                        help="Sample answers instead of greedy decoding (repeat runs with --gen_seed)")
+    parser.add_argument("--gen_seed", type=int, default=0, help="Base sampling seed (with --do_sample)")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature (with --do_sample)")
+    parser.add_argument("--top_p", type=float, default=1.0, help="Nucleus top-p (with --do_sample; 1: off)")
+    parser.add_argument("--top_k", type=int, default=0, help="Top-k (with --do_sample; 0: off)")
     parser.add_argument("--max_samples", type=int, default=0,
                         help="Evaluate only the first N samples, in dataset order, after --video_list and sharding "
                              "(0: all; e.g. smoke runs)")
@@ -1942,6 +1989,8 @@ def main():
         layer_bits=args.layer_bits,
         mixed_2bit_quantizer=args.mixed_2bit_quantizer,
     )
+    evaluator.sampling = (dict(seed=args.gen_seed, temperature=args.temperature, top_p=args.top_p,
+                               top_k=args.top_k) if args.do_sample else None)
 
     # Load dataset
     dataset = evaluator.load_dataset(args.dataset, args.data_path)

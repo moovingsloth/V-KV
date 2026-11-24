@@ -59,6 +59,16 @@ MAX_JOBS="${MAX_JOBS:-32}"
 NICE="${NICE:-0}"
 SMOKE="${SMOKE:-0}"
 SMOKE_SAMPLES="${SMOKE_SAMPLES:-2}"
+# Sampled repeats (2026-11-24): GEN_SEED=<int> adds --do_sample --gen_seed with TEMPERATURE / TOP_P / TOP_K (all
+# required then), tag suffix _s<seed> and job-name suffix -s<seed>. Empty GEN_SEED: greedy, names unchanged.
+GEN_SEED="${GEN_SEED:-}"
+gen_args=(); seed_tag=""; seed_name=""
+if [[ -n "$GEN_SEED" ]]; then
+    [[ "$GEN_SEED" =~ ^[0-9]+$ ]] || die "GEN_SEED must be a non-negative integer"
+    : "${TEMPERATURE:?set TEMPERATURE with GEN_SEED}" "${TOP_P:?set TOP_P with GEN_SEED}" "${TOP_K:?set TOP_K with GEN_SEED}"
+    gen_args=(--do_sample --gen_seed "$GEN_SEED" --temperature "$TEMPERATURE" --top_p "$TOP_P" --top_k "$TOP_K")
+    seed_tag="_s$GEN_SEED"; seed_name="-s$GEN_SEED"
+fi
 MODEL=Qwen/Qwen2-VL-7B-Instruct
 
 for v in "$WT" "$OUTPUT_DIR" "$PYTHON_BIN" "$VIRTUAL_ENV" "$ROT_DIR"; do
@@ -126,7 +136,7 @@ for cond in $CONDS; do
     for split in $SPLITS; do
         n=$(shards_of "$split")
         prefix=layermix; [[ -f "configs/headmix_matched/$cond.json" ]] && prefix=headmatch
-        tag="${prefix}_${cond}_$(split_tag "$split")_6k_pool_${EXPECTED_SHA}"
+        tag="${prefix}_${cond}_$(split_tag "$split")_6k_pool_${EXPECTED_SHA}${seed_tag}"
         read -r -a sargs <<< "$(split_args "$split")"
         ((smoke)) && tag="${tag}_smoke"
         run_dir="$OUTPUT_DIR/${MODEL##*/}/$tag"
@@ -138,7 +148,7 @@ for cond in $CONDS; do
             # The commit is part of the name: jobs of another commit (e.g. the held d7dcf11 jobs 123525-123527, KIVI
             # 2-bit) never count as "already queued" for this one
             sname="$split"; [[ "$DATASET" == mlvu ]] && sname=mlvu
-            name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${i}of${n}"
+            name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${i}of${n}${seed_name}"
             ((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}-smoke"
             if [[ -f "$run_dir/shards/$shard/results.json" ]]; then
                 table+=("$cond $split $shard $name done"); continue
@@ -153,7 +163,7 @@ for cond in $CONDS; do
                 PYTHON_BIN="$PYTHON_BIN" VIRTUAL_ENV="$VIRTUAL_ENV"
                 sbatch --parsable --export=ALL --array="$i" --ntasks=1 --gpus-per-task=1 -t "$TIME_LIMIT"
                 -J "$name" --nice="$NICE" scripts/eval_ovu_slurm.sbatch
-                "${cargs[@]}" "${common[@]}" ${sargs[@]+"${sargs[@]}"} ${smoke_args[@]+"${smoke_args[@]}"})
+                "${cargs[@]}" "${common[@]}" ${gen_args[@]+"${gen_args[@]}"} ${sargs[@]+"${sargs[@]}"} ${smoke_args[@]+"${smoke_args[@]}"})
             echo "($name) ${cmd[*]}"
             if ((dry)); then
                 job="<dry>"
