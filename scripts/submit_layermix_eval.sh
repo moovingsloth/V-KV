@@ -34,7 +34,15 @@
 #   condition, no --exclude_calibration_videos (the 2,156-question number without the 8 OSCAR calibration videos is
 #   computed afterwards from the per-question results). Tag <prefix>_<cond>_mlvu_6k_pool_<sha>, job name
 #   lmix-<sha>-<cond>-mlvu-<i>of<n>. all4 / all2 on MLVU: reuse 117403 / 117443 (same flags, 50092c4).
-# Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/ (DATASET=mlvu: _mlvu_ instead)
+# KVTuner (2026-11-26, PLAN.md): CONDS=kvtuner_3p71 uses configs/kvtuner/kvtuner_3p71.json (scripts/kvtuner_search.py)
+#   with --layer_bits, tag prefix kvtuner. BUDGET=3k|6k|12k (default 6k) sets BLOCK_SIZE/COMPRESS_FRAMES 23/17 (job
+#   115749), 46/34 (117397) or 92/68 (115737), tag _<budget>_pool_; the job name gets -<budget> after the split only
+#   when BUDGET != 6k, so 6K tags and names are unchanged. EXCLUDE=<nodes> (e.g. aurora-g6) adds sbatch --exclude.
+#   WORKERS=<n> (default 1): n > 1 submits ONE sbatch per run (--array=0 --ntasks=n --gpus-per-task=1,
+#   TOTAL_SHARDS=n; eval_ovu_slurm.sbatch runs n workers on shards 0..n-1 and merges), job name
+#   lmix-<sha>-<cond>-<split>-<budget>-w<n>, to stay under the per-user job cap; the run is skipped if all n shards
+#   are done or the job is queued. LONG_SHARDS / SHORT_SHARDS / MLVU_SHARDS are then ignored; no SMOKE / SHARDS_SUBSET.
+# Results: $OUTPUT_DIR/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_<budget>_pool_<sha>/ (DATASET=mlvu: _mlvu_)
 # Refuses unless WT is at EXPECTED_SHA with no modified tracked file and PYTHON_BIN is executable.
 # Only /data/dlehddnjs245 paths are used.
 set -euo pipefail
@@ -69,14 +77,32 @@ if [[ -n "$GEN_SEED" ]]; then
     gen_args=(--do_sample --gen_seed "$GEN_SEED" --temperature "$TEMPERATURE" --top_p "$TOP_P" --top_k "$TOP_K")
     seed_tag="_s$GEN_SEED"; seed_name="-s$GEN_SEED"
 fi
+BUDGET="${BUDGET:-6k}"
+case "$BUDGET" in
+    3k) block=23; compress=17 ;;
+    6k) block=46; compress=34 ;;
+    12k) block=92; compress=68 ;;
+    *) die "BUDGET must be 3k, 6k or 12k (got $BUDGET)" ;;
+esac
+budget_name=""; [[ "$BUDGET" == 6k ]] || budget_name="-$BUDGET"
+EXCLUDE="${EXCLUDE:-}"
+exclude_args=()
+if [[ -n "$EXCLUDE" ]]; then
+    exclude_re='^[][A-Za-z0-9,-]+$'  # letters, digits, ",", "-", "[" and "]" (slurm hostlists)
+    [[ "$EXCLUDE" =~ $exclude_re ]] || die "EXCLUDE must be a node list like aurora-g6 or aurora-g[1,6] (got $EXCLUDE)"
+    exclude_args=(--exclude="$EXCLUDE")
+fi
+WORKERS="${WORKERS:-1}"
 MODEL=Qwen/Qwen2-VL-7B-Instruct
 
 for v in "$WT" "$OUTPUT_DIR" "$PYTHON_BIN" "$VIRTUAL_ENV" "$ROT_DIR"; do
     case "$v" in /data/dlehddnjs245/*|/home/dlehddnjs245/*) ;; *) die "path outside /data/dlehddnjs245: $v" ;; esac
 done
-for n in "$LONG_SHARDS" "$SHORT_SHARDS" "$MLVU_SHARDS" "$MAX_JOBS" "$NICE" "$SMOKE_SAMPLES"; do
-    [[ "$n" =~ ^[0-9]+$ ]] || die "LONG_SHARDS / SHORT_SHARDS / MLVU_SHARDS / MAX_JOBS / NICE / SMOKE_SAMPLES must be integers"
+for n in "$LONG_SHARDS" "$SHORT_SHARDS" "$MLVU_SHARDS" "$MAX_JOBS" "$NICE" "$SMOKE_SAMPLES" "$WORKERS"; do
+    [[ "$n" =~ ^[0-9]+$ ]] || die "LONG_SHARDS / SHORT_SHARDS / MLVU_SHARDS / MAX_JOBS / NICE / SMOKE_SAMPLES / WORKERS must be integers"
 done
+((WORKERS >= 1)) || die "WORKERS must be >= 1"
+((WORKERS == 1)) || [[ "$SMOKE" != 1 && -z "${SHARDS_SUBSET:-}" ]] || die "WORKERS > 1 does not support SMOKE or SHARDS_SUBSET"
 ((LONG_SHARDS >= 1 && SHORT_SHARDS >= 1 && MLVU_SHARDS >= 1)) || die "LONG_SHARDS, SHORT_SHARDS and MLVU_SHARDS must be >= 1"
 case "$DATASET" in
     videomme) for s in $SPLITS; do [[ "$s" == long || "$s" == short || "$s" == medium ]] || die "unknown split $s"; done ;;
@@ -107,12 +133,17 @@ cond_args() {
         long16|short16|rand16_seed0|long56|short56|rand56_seed0|long16lo|short16lo|rand16lo_seed0|long56lo|short56lo|rand56lo_seed0)
            [[ -f "configs/headmix_matched/$1.json" ]] || die "no configs/headmix_matched/$1.json"
            echo "--kv_bits mixed --head_bits $WT/configs/headmix_matched/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
-        *) [[ -f "configs/layermix/$1.json" ]] || die "no configs/layermix/$1.json"
+        *) if [[ -f "configs/kvtuner/$1.json" ]]; then
+               echo "--kv_bits mixed --layer_bits $WT/configs/kvtuner/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR"
+               return
+           fi
+           [[ -f "configs/layermix/$1.json" ]] || die "no configs/layermix/$1.json"
            echo "--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR" ;;
     esac
 }
 shards_of() {
-    if [[ "$DATASET" == mlvu ]]; then echo "$MLVU_SHARDS"
+    if ((WORKERS > 1)); then echo "$WORKERS"
+    elif [[ "$DATASET" == mlvu ]]; then echo "$MLVU_SHARDS"
     elif [[ "$1" == long ]]; then echo "$LONG_SHARDS"; else echo "$SHORT_SHARDS"; fi
 }
 # Tag part and extra arguments of a split: Video-MME vmme<split> + --durations <split>; MLVU mlvu, no filter
@@ -136,21 +167,32 @@ for cond in $CONDS; do
     for split in $SPLITS; do
         n=$(shards_of "$split")
         prefix=layermix; [[ -f "configs/headmix_matched/$cond.json" ]] && prefix=headmatch
-        tag="${prefix}_${cond}_$(split_tag "$split")_6k_pool_${EXPECTED_SHA}${seed_tag}"
+        [[ -f "configs/kvtuner/$cond.json" ]] && prefix=kvtuner
+        tag="${prefix}_${cond}_$(split_tag "$split")_${BUDGET}_pool_${EXPECTED_SHA}${seed_tag}"
         read -r -a sargs <<< "$(split_args "$split")"
         ((smoke)) && tag="${tag}_smoke"
         run_dir="$OUTPUT_DIR/${MODEL##*/}/$tag"
         idx=$(seq 0 $((n - 1)))
         [[ -n "${SHARDS_SUBSET:-}" ]] && idx=$(tr , '\n' <<< "$SHARDS_SUBSET" | awk -v n="$n" '$1 < n')
         ((smoke)) && idx=0
+        ((WORKERS > 1)) && idx=0  # one multi-worker job for the whole run
         for i in $idx; do
             shard=$(printf "shard_%02d_of_%02d" "$i" "$n")
             # The commit is part of the name: jobs of another commit (e.g. the held d7dcf11 jobs 123525-123527, KIVI
             # 2-bit) never count as "already queued" for this one
             sname="$split"; [[ "$DATASET" == mlvu ]] && sname=mlvu
-            name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${i}of${n}${seed_name}"
-            ((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}-smoke"
-            if [[ -f "$run_dir/shards/$shard/results.json" ]]; then
+            name="lmix-${EXPECTED_SHA}-${cond}-${sname}${budget_name}-${i}of${n}${seed_name}"
+            ((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}${budget_name}-smoke"
+            done_run=0
+            if ((WORKERS > 1)); then
+                shard=$(printf "shard_00-%02d_of_%02d" "$((n - 1))" "$n")
+                name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${BUDGET}-w${WORKERS}${seed_name}"
+                n_done=$(find "$run_dir/shards" -path "*_of_$(printf %02d "$n")/results.json" 2>/dev/null | wc -l)
+                { [[ -f "$run_dir/results.json" ]] || ((n_done == n)); } && done_run=1
+            else
+                [[ -f "$run_dir/shards/$shard/results.json" ]] && done_run=1
+            fi
+            if ((done_run)); then
                 table+=("$cond $split $shard $name done"); continue
             fi
             q=""; ((sq)) && q=$(queued_id_of "$name")
@@ -158,11 +200,11 @@ for cond in $CONDS; do
             if ((capped)) || ((sq && n_jobs + 1 > MAX_JOBS)); then
                 capped=1; not_submitted+=("$name"); table+=("$cond $split $shard $name NOT-submitted(cap)"); continue
             fi
-            cmd=(env MODEL="$MODEL" DATASET="$DATASET" METHOD=infinipot-v BLOCK_SIZE=46 COMPRESS_FRAMES=34
+            cmd=(env MODEL="$MODEL" DATASET="$DATASET" METHOD=infinipot-v BLOCK_SIZE="$block" COMPRESS_FRAMES="$compress"
                 MAX_FRAMES=768 EXP_TAG="$tag" OUTPUT_DIR="$OUTPUT_DIR" TOTAL_SHARDS="$n"
                 PYTHON_BIN="$PYTHON_BIN" VIRTUAL_ENV="$VIRTUAL_ENV"
-                sbatch --parsable --export=ALL --array="$i" --ntasks=1 --gpus-per-task=1 -t "$TIME_LIMIT"
-                -J "$name" --nice="$NICE" scripts/eval_ovu_slurm.sbatch
+                sbatch --parsable --export=ALL --array="$i" --ntasks="$WORKERS" --gpus-per-task=1 -t "$TIME_LIMIT"
+                -J "$name" --nice="$NICE" ${exclude_args[@]+"${exclude_args[@]}"} scripts/eval_ovu_slurm.sbatch
                 "${cargs[@]}" "${common[@]}" ${gen_args[@]+"${gen_args[@]}"} ${sargs[@]+"${sargs[@]}"} ${smoke_args[@]+"${smoke_args[@]}"})
             echo "($name) ${cmd[*]}"
             if ((dry)); then

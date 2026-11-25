@@ -1,10 +1,11 @@
 """
 Summary of the layer-wise mixed-precision runs (docs/layermix.md): merges every complete run under
-<output_dir>/Qwen2-VL-7B-Instruct/layermix_* that has no results.json yet (scripts/merge_shards.py), then one row per
-(condition, split): questions, accuracy, latency (mean inference_time per question = prefill + decode, s), mean
-prefill_time, peak GPU memory (max peak_mem_allocated_gib / reserved over the questions), decode throughput
-(decode_tok_per_s_total) and questions per GPU-hour (questions / summed inference_time). Uniform baselines are given
-as --baseline <label>=<run dir or results.json> (rows filtered to the same durations, e.g. the INT4 KIVI g64 6K
+<output_dir>/Qwen2-VL-7B-Instruct/layermix_* / kvtuner_* that has no results.json yet (scripts/merge_shards.py), then
+one row per (condition, split; a non-6k run gets _<budget>, e.g. kvtuner_3p71_12k): questions, accuracy, latency
+(mean inference_time per question = prefill + decode, s), mean prefill_time, peak GPU memory (max
+peak_mem_allocated_gib / reserved over the questions), decode throughput (decode_tok_per_s_total), questions per
+GPU-hour (questions / summed inference_time) and kv_mib (mean per-question kv_bytes / 2^20). Uniform baselines are
+given as --baseline <label>=<run dir or results.json> (rows filtered to the same durations, e.g. the INT4 KIVI g64 6K
 pooling-on run of job 117397). Writes <output_dir>/summary.md and summary.csv.
 
     python scripts/layermix_summary.py <output_dir> [--baseline all4=<run dir>] [--no_merge]
@@ -21,7 +22,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIELDS = ["condition", "split", "n", "accuracy", "latency_s", "prefill_s", "peak_alloc_gib", "peak_reserved_gib",
-          "decode_tok_per_s", "questions_per_gpu_hour", "kv_quantizer", "high_bit_layers", "source"]
+          "decode_tok_per_s", "questions_per_gpu_hour", "kv_mib", "kv_quantizer", "high_bit_layers", "source"]
 
 
 def merge_complete(run_dir):
@@ -56,6 +57,7 @@ def rows_of(results_path, condition, splits=None):
         pr = [r["peak_mem_reserved_gib"] for r in rs if r.get("peak_mem_reserved_gib") is not None]
         tok = [(r["decode_timed_tokens"], r["decode_time_s"]) for r in rs
                if r.get("decode_timed_tokens") is not None and r.get("decode_time_s")]
+        kvb = [r["kv_bytes"] for r in rs if r.get("kv_bytes") is not None]
         out.append({
             "condition": condition, "split": split, "n": len(rs),
             "accuracy": sum(bool(r["is_correct"]) for r in rs) / len(rs),
@@ -64,6 +66,7 @@ def rows_of(results_path, condition, splits=None):
             "peak_alloc_gib": max(pa) if pa else None, "peak_reserved_gib": max(pr) if pr else None,
             "decode_tok_per_s": sum(n for n, _ in tok) / sum(t for _, t in tok) if tok else None,
             "questions_per_gpu_hour": len(inf) * 3600 / sum(inf) if inf else None,
+            "kv_mib": sum(kvb) / len(kvb) / 2**20 if kvb else None,
             "kv_quantizer": config.get("kv_quantizer"), "high_bit_layers": config.get("high_bit_layers"),
             "source": results_path,
         })
@@ -90,14 +93,16 @@ def main():
         if os.path.isdir(path):
             path = os.path.join(path, "results.json")
         rows += rows_of(path, label, splits)
-    for run_dir in sorted(glob.glob(os.path.join(args.output_dir, "*", "layermix_*"))):
+    run_dirs = [d for pat in ("layermix_*", "kvtuner_*") for d in glob.glob(os.path.join(args.output_dir, "*", pat))]
+    for run_dir in sorted(run_dirs):
         if not args.no_merge:
             merge_complete(run_dir)
         path = os.path.join(run_dir, "results.json")
         if not os.path.exists(path):
             continue
-        m = re.match(r"layermix_(.+)_vmme(long|short|medium)_", os.path.basename(run_dir))
-        rows += rows_of(path, m.group(1) if m else os.path.basename(run_dir), splits)
+        m = re.match(r"(?:layermix|kvtuner)_(.+)_vmme(?:long|short|medium)_(\d+k)_", os.path.basename(run_dir))
+        cond = (m.group(1) + ("" if m.group(2) == "6k" else f"_{m.group(2)}")) if m else os.path.basename(run_dir)
+        rows += rows_of(path, cond, splits)
     rows.sort(key=lambda r: (splits.index(r["split"]) if r["split"] in splits else 9, r["condition"]))
     with open(os.path.join(args.output_dir, "summary.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, FIELDS)
