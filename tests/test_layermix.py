@@ -355,7 +355,7 @@ class TestLayerMixScripts(unittest.TestCase):
         self.assertIn("--kv_bits mixed --layer_bits $WT/configs/layermix/$1.json --kivi_group_size 64 "
                       "--oscar_rotation_dir $ROT_DIR", text)
         # jobs of another commit (held d7dcf11 jobs) are not taken as "already queued"
-        self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${i}of${n}"', text)
+        self.assertIn('name="lmix-${EXPECTED_SHA}-${cond}-${sname}${budget_name}-${i}of${n}${seed_name}"', text)
 
     def test_submit_script_smoke_mode(self):
         """SMOKE=1: shard 0 of the first split, --max_samples, separate _smoke tag / -smoke job name"""
@@ -363,7 +363,7 @@ class TestLayerMixScripts(unittest.TestCase):
             text = f.read()
         self.assertIn('smoke_args=(--max_samples "$SMOKE_SAMPLES")', text)
         self.assertIn('((smoke)) && tag="${tag}_smoke"', text)
-        self.assertIn('((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}-smoke"', text)
+        self.assertIn('((smoke)) && name="lmix-${EXPECTED_SHA}-${cond}-${sname}${budget_name}-smoke"', text)
         self.assertIn('((smoke)) && idx=0', text)
         self.assertIn('${smoke_args[@]+"${smoke_args[@]}"}', text)
 
