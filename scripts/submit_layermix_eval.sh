@@ -187,7 +187,10 @@ for cond in $CONDS; do
             if ((WORKERS > 1)); then
                 shard=$(printf "shard_00-%02d_of_%02d" "$((n - 1))" "$n")
                 name="lmix-${EXPECTED_SHA}-${cond}-${sname}-${BUDGET}-w${WORKERS}${seed_name}"
-                n_done=$(find "$run_dir/shards" -path "*_of_$(printf %02d "$n")/results.json" 2>/dev/null | wc -l)
+                n_done=0  # find on a missing dir would fail the pipeline (pipefail)
+                if [[ -d "$run_dir/shards" ]]; then
+                    n_done=$(find "$run_dir/shards" -path "*_of_$(printf %02d "$n")/results.json" | wc -l)
+                fi
                 { [[ -f "$run_dir/results.json" ]] || ((n_done == n)); } && done_run=1
             else
                 [[ -f "$run_dir/shards/$shard/results.json" ]] && done_run=1
