@@ -47,7 +47,8 @@ def git_repo_state(path=None):
 GIB = 2 ** 30
 EFFICIENCY_KEYS = ["peak_mem_allocated_gib", "peak_mem_reserved_gib", "prefill_time", "decode_time",
                    "retained_vision_tokens_per_head", "quant_tokens_per_head", "fp16_tokens", "kv_bytes",
-                   "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct"]
+                   "kv_bytes_if_fp16", "kv_bytes_if_quantized", "compress_time_s", "compress_overhead_pct",
+                   "compression_ratio"]
 # kv_bits mixed only (HeadMixKVCache.stats): means over the samples, next to EFFICIENCY_KEYS
 HEADMIX_EFFICIENCY_KEYS = ["effective_kv_bits", "kv_bytes_4bit", "kv_bytes_2bit", "effective_kv_bits_4bit",
                            "effective_kv_bits_2bit", "retained_vision_tokens_per_head_4bit",
@@ -500,8 +501,8 @@ class OfflineVideoEval:
             mixed_2bit_quantizer: kv_bits "mixed" only: INT format of the 2-bit heads, "oscar" (default, headmix) or
                 "kivi" (every head KIVI with kivi_group_size / kivi_residual; no oscar_rotation_dir needed)
         """
-        if kv_bits not in (16, 4, 2, "mixed"):
-            raise ValueError(f"kv_bits must be 16, 4, 2 or mixed, got {kv_bits}")
+        if kv_bits not in (16, 8, 4, 2, "mixed"):
+            raise ValueError(f"kv_bits must be 16, 8, 4, 2 or mixed, got {kv_bits}")
         if mixed_2bit_quantizer not in MIXED_2BIT_QUANTIZERS:
             raise ValueError(f"mixed_2bit_quantizer must be one of {', '.join(MIXED_2BIT_QUANTIZERS)}, "
                              f"got {mixed_2bit_quantizer}")
@@ -526,6 +527,9 @@ class OfflineVideoEval:
         elif kv_quantizer in (HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER):
             raise ValueError(f"kv_quantizer {kv_quantizer} is set by kv_bits mixed")
         int_kv = kv_bits != 16  # the INT KV storage path (QuantizedKVCache / HeadMixKVCache)
+        if kv_bits == 8:  # 2026-12-01 table row: INT8 is new, not in the INT4 baselines' commits
+            print(f"[kivi8] kv_bits=8 kv_quantizer={kv_quantizer} kivi_group_size={kivi_group_size} "
+                  f"commit={git_repo_state().get('commit', '')[:7]} (INT4 baselines: 117397@0923788, 117403@50092c4)")
         if low_mem_prefill not in ("auto", "on", "off"):
             raise ValueError(f"low_mem_prefill must be auto, on or off, got {low_mem_prefill}")
         if equal_bytes and kv_bits == 16:
@@ -1720,13 +1724,13 @@ class OfflineVideoEval:
 
 
 def kv_bits_arg(value):
-    """--kv_bits value: 16, 4 or 2 (int) or the string mixed"""
+    """--kv_bits value: 16, 8, 4 or 2 (int) or the string mixed"""
     if value == "mixed":
         return value
     try:
         return int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"--kv_bits must be 16, 4, 2 or mixed, got {value!r}") from None
+        raise argparse.ArgumentTypeError(f"--kv_bits must be 16, 8, 4, 2 or mixed, got {value!r}") from None
 
 
 def resolve_kv_args(parser, args):
@@ -1810,8 +1814,9 @@ def build_parser():
                         help="Verbose output")
 
     # Mixed-precision KV storage
-    parser.add_argument("--kv_bits", type=kv_bits_arg, default=16, choices=[16, 4, 2, "mixed"],
-                        help="16: FP16 eviction (original). 4 / 2: keep the selected past tokens in INT4 / INT2 and "
+    parser.add_argument("--kv_bits", type=kv_bits_arg, default=16, choices=[16, 8, 4, 2, "mixed"],
+                        help="16: FP16 eviction (original). 8 / 4 / 2: keep the selected past tokens in INT8 / INT4 / "
+                             "INT2 (8: KIVI table row, 2026-12-01) and "
                              "the recent frames in FP16; block_size / compress_frame_num become FP16-equivalent "
                              "byte budgets before / after compression. mixed: INT path with a bit width per KV "
                              "head from --head_bits (4: KIVI, 2: OSCAR; docs/headmix.md)")

@@ -917,7 +917,7 @@ class QuantizedKVCache:
         tar, van: InfiniPot-V ranking components (ablations). tar=False: no TaR, the whole past budget by VaN;
             van=False: no VaN, the whole past budget by TaR (needs recent frames as TaR queries)
         """
-        assert bits in (2, 4), f"kv bits must be 2 or 4, got {bits}"
+        assert bits in (2, 4, 8), f"kv bits must be 2, 4 or 8, got {bits}"
         if not (tar or van):
             raise ValueError("tar and van cannot both be off; use method 'uniform' for selection without scores")
         if quantizer == "oscar":
@@ -1064,6 +1064,10 @@ class QuantizedKVCache:
             "retained_vision_tokens_per_head": n_fp - min(self.sys_len, n_fp) + n_q,
             "kv_bytes": self.nbytes(),
         }
+        # FP16 bytes of the same retained tokens (28 layers x 4 KV heads x 128 x K,V x 2 B = 57,344 B/token for
+        # Qwen2-VL-7B, docs/int4_vs_fp16_eviction.md) and Compression Ratio = that / kv_bytes (2026-12-01)
+        stats["kv_bytes_if_fp16"] = stats["retained_tokens_per_head"] * self.fp16_token_bytes
+        stats["compression_ratio"] = stats["kv_bytes_if_fp16"] / stats["kv_bytes"] if stats["kv_bytes"] else None
         if self.quantizer == "kivi":
             stats.update(kivi_key_groups=0 if layer.k_groups is None else layer.k_groups.numel(),
                          kivi_fp16_carry_tokens=layer.fp_carry,
