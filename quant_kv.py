@@ -1064,9 +1064,11 @@ class QuantizedKVCache:
             "retained_vision_tokens_per_head": n_fp - min(self.sys_len, n_fp) + n_q,
             "kv_bytes": self.nbytes(),
         }
-        # FP16 bytes of the same retained tokens (28 layers x 4 KV heads x 128 x K,V x 2 B = 57,344 B/token for
-        # Qwen2-VL-7B, docs/int4_vs_fp16_eviction.md) and Compression Ratio = that / kv_bytes (2026-12-01)
-        stats["kv_bytes_if_fp16"] = stats["retained_tokens_per_head"] * self.fp16_token_bytes
+        # FP16 bytes of the same retained tokens, summed per layer (layers may keep different counts; uniform:
+        # retained_tokens_per_head x 57,344 B for Qwen2-VL-7B = 28 layers x 4 KV heads x 128 x K,V x 2 B,
+        # docs/int4_vs_fp16_eviction.md) and Compression Ratio = that / kv_bytes (2026-12-01)
+        per_layer_fp16 = 2 * self.num_kv_heads * self.head_dim * self.fp_elem_bytes
+        stats["kv_bytes_if_fp16"] = sum((l.num_fp() + l.num_quant()) * per_layer_fp16 for l in self.layers)
         stats["compression_ratio"] = stats["kv_bytes_if_fp16"] / stats["kv_bytes"] if stats["kv_bytes"] else None
         if self.quantizer == "kivi":
             stats.update(kivi_key_groups=0 if layer.k_groups is None else layer.k_groups.numel(),

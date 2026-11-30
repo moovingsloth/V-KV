@@ -37,6 +37,17 @@ class TestKivi8(unittest.TestCase):
         cache = QuantizedKVCache(28, 4, 128, 8, sys_len=0, quantizer="kivi", kivi_group_size=64)
         self.assertEqual(cache.bits, 8)
         self.assertEqual(cache.fp16_token_bytes, 57344)
+        # stats(): per-layer FP16 bytes of the retained tokens, unequal counts per layer
+        counts = [(10, 100), (10, 50)] + [(10, 0)] * 26
+        for layer, (n_fp, n_q) in zip(cache.layers, counts):
+            layer.num_fp = (lambda v: lambda: v)(n_fp)
+            layer.num_quant = (lambda v: lambda: v)(n_q)
+        cache.nbytes = lambda: 1_000_000
+        st = cache.stats()
+        expect = sum(a + b for a, b in counts) * 57344 // 28
+        self.assertEqual(st["kv_bytes_if_fp16"], expect)
+        self.assertAlmostEqual(st["compression_ratio"], expect / 1_000_000)
+        self.assertEqual(st["retained_tokens_per_head"], 110)  # layer 0, as before
         with self.assertRaises(AssertionError):
             QuantizedKVCache(28, 4, 128, 3, sys_len=0, quantizer="kivi", kivi_group_size=64)
 
