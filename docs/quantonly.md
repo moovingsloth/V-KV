@@ -9,7 +9,7 @@ attention of every decoding step in each condition?
 
 - **Reference**: the FP16 6K pooling-on InfiniPot-V run with per-step keep masks, job 121800 (commit 46ffb8a,
   `--kv_bits 16 --dump_retained_tokens --dump_keep_steps`), run dir
-  `/data/dlehddnjs245/projects/InfiniPot-V-wt/eqtok-shardmerge/results/ovu/Qwen2-VL-7B-Instruct/eqtok1111b_vmme_6k_pool_fp16ref_46ffb8a`
+  `<WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/eqtok1111b_vmme_6k_pool_fp16ref_46ffb8a`
   (merged `retained_tokens/`, one npz per question).
 - **Replay** (`--force_keep_indices_from <ref>`, force_keep.py): the same blocks as the FP16 path
   (`_block_wise_prefill`, BLOCK 46 / COMPRESS 34, 768 frames); at every compression step every layer and KV head keeps
@@ -142,7 +142,7 @@ slightly pessimistic after subtracting; for pure latency use a run with `SPARSIT
 ## Commands (seraph login node)
 
 ```bash
-cd /data/dlehddnjs245/projects/InfiniPot-V-wt/quantonly        # this branch, clean tree
+cd <WORKTREE>        # this branch, clean tree
 EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/submit_quantonly_eval.sh   # 30 commands, checks REF_DIR
 EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/submit_quantonly_eval.sh
 EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_eval.sh             # submits (reason, 128-512 tokens, NICE 0)
@@ -154,7 +154,7 @@ ANSWER_MODE= MAX_NEW_TOKENS= EXPECTED_SHA=... bash scripts/submit_quantonly_eval
 # tables (after the runs merged; unfinished runs are read from their shards)
 $PYTHON_BIN scripts/quantonly_summary.py results/quantonly_20261117 \
     --baseline int4_121812=<121812 run dir> --baseline int2_121813=<121813 run dir> \
-    --baseline fp16_121800=/data/dlehddnjs245/projects/InfiniPot-V-wt/eqtok-shardmerge/results/ovu/Qwen2-VL-7B-Instruct/eqtok1111b_vmme_6k_pool_fp16ref_46ffb8a
+    --baseline fp16_121800=<WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/eqtok1111b_vmme_6k_pool_fp16ref_46ffb8a
 ```
 
 The submit script refuses unless `scripts/check_ref_coverage.py` finds a reference dump for every one of the 900

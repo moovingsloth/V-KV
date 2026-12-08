@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Download Qwen-VL checkpoints into /data/dlehddnjs245/datasets/hub on the login node (compute nodes run offline).
+# Download Qwen-VL checkpoints into HF_HUB_CACHE (default: ~/.cache/huggingface/hub).
 #   bash scripts/download_models.sh [repo id ...]   (default: Qwen2-VL-7B and Qwen2.5-VL-7B Instruct)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source env.sh
-export HF_HUB_CACHE=/data/dlehddnjs245/datasets/hub
+export HF_HUB_CACHE="${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}"
 export HF_XET_CHUNK_CACHE_SIZE_BYTES=0
 
 models=("$@")

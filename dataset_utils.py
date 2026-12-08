@@ -301,7 +301,7 @@ def get_default_data_path(dataset_name):
         Default data path string
     """
     # Layout produced by scripts/prepare_data.py
-    data_root = os.environ.get("INFINIPOT_DATA", "/data/dlehddnjs245/datasets/InfiniPot-V")
+    data_root = os.environ.get("INFINIPOT_DATA", os.path.join(os.path.dirname(os.path.abspath(__file__)), "datasets"))
     default_paths = {
         "mlvu": os.path.join(data_root, "MLVU"),
         "ego": os.path.join(data_root, "egoschema"),

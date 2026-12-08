@@ -6,9 +6,8 @@
 # detection and the results/<model name>/ layout of qwen_inference_ovu.py.
 _repo_dir="models--${1//\//--}"
 _snapshot=
-for _hub in /data/dlehddnjs245/datasets/hub \
-            /data/dlehddnjs245/datasets/.cache/huggingface/hub \
-            /data/dlehddnjs245/.cache/huggingface/hub; do
+for _hub in "${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}" \
+            "${HF_HOME:-$HOME/.cache/huggingface}/hub"; do
     [[ -f "$_hub/$_repo_dir/refs/main" ]] || continue
     _candidate="$_hub/$_repo_dir/snapshots/$(< "$_hub/$_repo_dir/refs/main")"
     if [[ -f "$_candidate/model.safetensors.index.json" ]] \
@@ -18,11 +17,11 @@ for _hub in /data/dlehddnjs245/datasets/hub \
     fi
 done
 if [[ -z "$_snapshot" ]]; then
-    echo "Model $1 is not in any /data hub cache. Download it on the login node first (scripts/download_models.sh)." >&2
+    echo "Model $1 is not in HF_HUB_CACHE. Download it first (scripts/download_models.sh)." >&2
     unset _repo_dir _snapshot _hub _candidate
     return 1 2>/dev/null || exit 1
 fi
-_links=/data/dlehddnjs245/datasets/InfiniPot-V/models
+_links="${INFINIPOT_DATA:-./datasets}/models"
 mkdir -p "$_links"
 # Only relink when stale: array tasks source this concurrently while other workers read the link.
 [[ "$(readlink "$_links/${1##*/}")" == "$_snapshot" ]] || ln -sfn "$_snapshot" "$_links/${1##*/}"

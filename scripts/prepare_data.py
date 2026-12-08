@@ -7,7 +7,7 @@ Videos are symlinked, never copied. Only metadata (JSON) is written.
     <out>/videomme/videomme/test-*.parquet                   <out>/videomme/video/<youtube id>.mp4
     <out>/egoschema/{questions,subset_answers}.json          <out>/egoschema/video/<q_uid>.mp4
 
-Sources are the HF snapshots from /data/dlehddnjs245/datasets/download_*.sh
+Sources are raw downloaded dataset directories under --src (e.g. ./raw_datasets).
 (sy1998/MLVU_dev, lmms-lab/Video-MME, lmms-lab/egoschema Subset).
 """
 
@@ -96,8 +96,8 @@ def prepare_egoschema(src, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--src", default="/data/dlehddnjs245/datasets")
-    parser.add_argument("--out", default=os.environ.get("INFINIPOT_DATA", "/data/dlehddnjs245/datasets/InfiniPot-V"))
+    parser.add_argument("--src", default=os.environ.get("V_KV_RAW_DATA", "./raw_datasets"))
+    parser.add_argument("--out", default=os.environ.get("INFINIPOT_DATA", "./datasets"))
     parser.add_argument("--datasets", nargs="+", default=["mlvu", "videomme", "egoschema"],
                         choices=["mlvu", "videomme", "egoschema"])
     args = parser.parse_args()

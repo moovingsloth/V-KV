@@ -1,7 +1,6 @@
 # Adaptive layer-wise 2-bit / 4-bit KV (layermix, `--layer_bits_adaptive`)
 
-Owner order (Dongwon, 2026-11-24 20:00 KST): "top-k 방식 말고 adaptive하게 선정하는 방법을 고안해서 실험까지 진행."
-Design, hypotheses, budgets and success criteria: `docs/adaptive_layer_bits_plan.md`. Code: `adaptive_bits.py`.
+Code: `adaptive_bits.py`.
 
 ## Idea in plain words
 
@@ -59,7 +58,7 @@ decision; they should agree (GPU nondeterminism could flip near-ties).
 ## Commands (seraph, from this worktree or a checkout containing it)
 
 ```
-WT=/data/dlehddnjs245/projects/InfiniPot-V-wt/adaptive-bits
+WT=/path/to/V-KV
 CONDS="ada_probe_topk_lo4 ada_probe_topk_lo14 ada_probe_cap_lo14 ada_dist_topk_lo14"
 # check
 WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" SPLITS="short medium long" DRY_RUN=1 bash scripts/submit_layermix_eval.sh

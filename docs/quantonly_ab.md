@@ -62,7 +62,7 @@ pooled into a `long_short` row (before, a `_reasonmin128` folder fell back to it
 ## Commands (seraph login node)
 
 ```bash
-cd /data/dlehddnjs245/projects/InfiniPot-V-wt/quantonly-ab                 # this branch, clean tree
+cd <WORKTREE>                 # this branch, clean tree
 EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/submit_quantonly_ab.sh      # 20 commands
 EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/submit_quantonly_ab.sh    # sbatch --test-only
 EXPECTED_SHA=$(git rev-parse --short HEAD) SMOKE=1 bash scripts/submit_quantonly_ab.sh        # smoke: 2 x 2 (cond, split), 2 questions
@@ -71,7 +71,7 @@ EXPECTED_SHA=$(git rev-parse --short HEAD) SMOKE=1 CONDS=tok-all2-v4l14to27 SPLI
 EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_ab.sh                # the 20 jobs
 
 # tables, with the c86fd3a baselines (run dirs of the 30 c86fd3a jobs, under the quantonly worktree)
-B=/data/dlehddnjs245/projects/InfiniPot-V-wt/quantonly/results/quantonly_20261117/Qwen2-VL-7B-Instruct
+B=<WORKTREE>/results/quantonly_20261117/Qwen2-VL-7B-Instruct
 $PYTHON_BIN scripts/quantonly_summary.py results/quantonly_ab_20261118 \
     --baseline tok-all4=$B/quantonly_tok-all4_vmmelong_6k_pool_reasonmin128_c86fd3a \
     --baseline tok-all4=$B/quantonly_tok-all4_vmmeshort_6k_pool_reasonmin128_c86fd3a \

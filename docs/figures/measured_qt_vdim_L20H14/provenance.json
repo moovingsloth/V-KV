@@ -4,7 +4,7 @@
     "branch": "exp/attn-qt-vdim-1117",
     "dirty": false
   },
-  "source_dump": "/data/dlehddnjs245/tmp/attn_kv_1117_qt_vdim/slot01_mlvu/fullkv",
+  "source_dump": "<DUMP_DIR>/slot01_mlvu/fullkv",
   "layer": 20,
   "query_head": 14,
   "kv_head": 2,

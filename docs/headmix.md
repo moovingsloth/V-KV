@@ -235,7 +235,7 @@ A task killed while appending leaves an incomplete last line. The next run drops
 file without it (and with a final newline) before appending; an invalid line anywhere else is an error.
 
 `<OUT_DIR>` = `$OUT_DIR` or `--out_dir`, default
-`/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/sensitivity/`.
+`<WORKTREE>/results/headmix_20261117/sensitivity/`.
 
 ### Submission, log and time limit
 
@@ -352,7 +352,7 @@ A file with the same heads (`heads_4bit` and `head_bits`) is kept as it is, even
 example the source fields of an older file). A file with different heads makes the script exit before it writes
 anything: the sensitivity rule also leaves the top files unwritten, so the chained assign job fails loudly.
 
-`ASSIGN_DIR` default: `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix/results/headmix_20261117/assign/`.
+`ASSIGN_DIR` default: `<WORKTREE>/results/headmix_20261117/assign/`.
 
 ### Entropy selection (next step): `--rule entropy --ratio 0.25`
 
@@ -405,8 +405,8 @@ environment and arguments. The default since round 5 is `SHARD_MODE=single`: eac
 4-GPU job per run, with the waves chained. Both modes use the same 4 shards, settings and EXP_TAG.
 
 ```
-env PYTHON_BIN=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python \
-    VIRTUAL_ENV=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv \
+env PYTHON_BIN=<WORKTREE>/.venv/bin/python \
+    VIRTUAL_ENV=<WORKTREE>/.venv \
     MODEL=Qwen/Qwen2-VL-7B-Instruct DATASET=<videomme|mlvu> METHOD=infinipot-v BLOCK_SIZE=46 COMPRESS_FRAMES=34 \
     MAX_FRAMES=768 EXP_TAG=headmix_<cfg>_<videomme|mlvu2156>_6k_pool_<shortsha> \
   sbatch --parsable --export=ALL --array=0 --ntasks=4 --gpus-per-task=1 -t 30:00:00 -J ipv-6k-<tag> \
@@ -416,7 +416,7 @@ env PYTHON_BIN=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/py
     --query_ratio 0.125 --tar_ratio 0.5 [--exclude_calibration_videos 8   (MLVU only)]
 ```
 
-`<mlvu_v8_t4096>` = `/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/2bit-quantization-submodule-7fe1cc/results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096`
+`<mlvu_v8_t4096>` = `<WORKTREE>/results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096`
 (the INT2 baselines' rotations). Results: `<worktree>/results/ovu/Qwen2-VL-7B-Instruct/<EXP_TAG>/`.
 
 One run = one job with `--array=0 --ntasks=4 --gpus-per-task=1`: `eval_ovu_slurm.sbatch`'s worker mode,
@@ -487,14 +487,14 @@ wave). It ends with a table: wave, config, dataset, GPUs, shards, EXP_TAG, job.
 | stage 3, per wave | ~4.2–4.5 h, 16 GPUs | one 4-shard run (117397 / 117403 / 117433 elapsed above) |
 | stage 3, all waves | ~12.5–13.5 h + queue (+ ~4.5 h entropy25) | waves in sequence |
 
-## Commands (seraph login node; paths under /data/dlehddnjs245 only)
+## Commands (seraph login node; paths under <DATA_ROOT> only)
 
 These are the round 4 commands, which use chained waves. Since round 5 the default is `SHARD_MODE=single`; its
 commands are in "Seraph procedure (single-GPU backfill)". To get the chained behaviour described here, add
 `SHARD_MODE=multi` to the `submit_headmix_eval.sh` lines.
 
 ```
-cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix
+cd <WORKTREE>
 SHA=$(git rev-parse --short HEAD)                 # the commit that runs every stage
 git status --porcelain -uno                       # must print nothing
 
@@ -511,7 +511,7 @@ EXPECTED_SHA=$SHA WAVE=entropy25 DEP=afterany:$(awk -F'\t' '$5=="top75"{print $1
     results/headmix_20261117/submitted_eval_jobs.tsv | paste -sd:) bash scripts/submit_headmix_eval.sh
 
 # ... or by hand after stage 1 finished
-PY=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python
+PY=<WORKTREE>/.venv/bin/python
 $PY scripts/headmix_aggregate.py --sens_dir results/headmix_20261117/sensitivity
 $PY scripts/headmix_assign.py --table results/headmix_20261117/sensitivity/sensitivity_table.csv \
     --out_dir results/headmix_20261117/assign
@@ -523,7 +523,7 @@ EXPECTED_SHA=$SHA WAVE=all bash scripts/submit_headmix_eval.sh       # or WAVE=t
 
 # Same bytes as the INT4 baseline, question by question (exit 1 on any violation)
 $PY scripts/headmix_check_bytes.py results/ovu/Qwen2-VL-7B-Instruct/headmix_top50_videomme_6k_pool_$SHA \
-    --baseline /data/dlehddnjs245/projects/InfiniPot-V-wt/kivi-layer-stats/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int4_kivi_g64_6k_pool_0923788_m
+    --baseline <WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int4_kivi_g64_6k_pool_0923788_m
 ```
 
 (`results/` and `logs/` are git-ignored, so outputs do not dirty the tree.)
@@ -568,14 +568,14 @@ How a run behaves:
   depend on it. If it ended without writing the file, the script refuses.
 - **Filters.** `CONFIGS=rand50,top50` and `BENCHES=videomme,mlvu` limit the runs.
 
-All commands run from `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix`, at the new commit:
+All commands run from `<WORKTREE>`, at the new commit:
 
 ```
-cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix
+cd <WORKTREE>
 # 1) the new commit (only while none of this worktree's jobs is queued or running, see below)
 git fetch origin && git checkout --detach <sha>
 SHA=$(git rev-parse --short HEAD); git status --porcelain -uno     # must print nothing
-PY=/data/dlehddnjs245/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python
+PY=<WORKTREE>/.venv/bin/python
 # 2) the random controls: nothing to do, step 4 writes headmix_rand{25,50,75}.json if missing (by hand:
 #    $PY scripts/headmix_assign.py --rule random --out_dir results/headmix_20261117/assign)
 # 3) stage 1: 16 single-GPU array tasks
@@ -612,7 +612,7 @@ they start, not when they were submitted. A later commit belongs in a second wor
 
 ## Seraph procedure (round 4, SHARD_MODE=multi)
 
-Which case applies depends on whether stage 1 was already submitted from `/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix`
+Which case applies depends on whether stage 1 was already submitted from `<WORKTREE>`
 at a517597 (the commit before round 4: share-filtered entropy rule, no latency / memory fields). These are the round
 4 commands. At round 5 and later, `submit_headmix_eval.sh` defaults to `SHARD_MODE=single`: prefix the eval commands
 below with `SHARD_MODE=multi` to get the behaviour described here, or use the single-GPU procedure above.
@@ -620,7 +620,7 @@ below with `SHARD_MODE=multi` to get the behaviour described here, or use the si
 ### (a) Stage 1 not submitted yet: everything at the new commit
 
 ```
-cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix
+cd <WORKTREE>
 git fetch origin && git merge --ff-only origin/exp/headmix-kv-1117   # only while none of its jobs is queued/running
 SHA=$(git rev-parse --short HEAD); git status --porcelain -uno   # must print nothing
 EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_sensitivity.sh
@@ -644,8 +644,8 @@ shortfall report; the old chain submitted no entropy25 wave). A second worktree 
 entropy rule after it:
 
 ```
-O=/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix                     # original worktree: never check out here
-E=/data/dlehddnjs245/projects/InfiniPot-V-wt/headmix-ent                 # second worktree, new commit
+O=<WORKTREE>                     # original worktree: never check out here
+E=<WORKTREE>                 # second worktree, new commit
 RES=$O/results/headmix_20261117
 git -C $O fetch origin                                                     # updates refs only, not $O's files
 git -C $O worktree add --detach $E <new sha>   # detached: the branch is checked out in $O
@@ -719,7 +719,7 @@ are the existing 91dafb6 runs and are not re-run.
   `headmix_longdist{25,50,75}.json`, `longdist_rank.csv`, `longdist_summary.json`.
 - Submission from a second worktree, only this wave (WAVE=all is unchanged and does not include it):
 
-      cd /data/dlehddnjs245/projects/InfiniPot-V-wt/headmix-longdist && \
+      cd <WORKTREE> && \
       WT=$PWD RESULTS=$PWD/results/headmix_longdist_20261118 EXPECTED_SHA=<sha> WAVE=longdist \
       bash scripts/submit_headmix_eval.sh
 

@@ -1,11 +1,10 @@
-# Source from anywhere: keeps the interpreter, packages, caches, and temp files under /data/dlehddnjs245.
+# Source from anywhere: keeps packages, caches, and temp files under V_KV_DATA_ROOT (or ~/.cache/v-kv).
 #   source env.sh
-# Compute nodes cannot read the login node's /home, so nothing here may point outside /data/dlehddnjs245.
-ROOT=/data/dlehddnjs245
+ROOT="${V_KV_DATA_ROOT:-${INFINIPOT_DATA_ROOT:-$HOME/.cache/v-kv}}"
 export INFINIPOT_ROOT="${INFINIPOT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
 # Benchmarks re-laid out for dataset_utils.py by scripts/prepare_data.py (videos are symlinks).
-export INFINIPOT_DATA="${INFINIPOT_DATA:-$ROOT/datasets/InfiniPot-V}"
+export INFINIPOT_DATA="${INFINIPOT_DATA:-$INFINIPOT_ROOT/datasets}"
 
 export UV_CACHE_DIR=$ROOT/cache/uv
 export UV_PYTHON_INSTALL_DIR=$ROOT/cache/uv-python

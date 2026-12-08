@@ -41,7 +41,7 @@ shards) and dumps the positions of every video; the runs are chained so that onl
 | INT4 `infinipot-v-coverage` 3K | − coverage-rand: whether the score still matters once coverage is fixed |
 
 ```bash
-export PYTHON_BIN=/data/dlehddnjs245/projects/InfiniPot-V/.claude/worktrees/videomme-paper-repro/.venv/bin/python
+export PYTHON_BIN=<WORKTREE>/.venv/bin/python
 PAPER="--video_max_pixels 0 --video_total_pixels $((24576*28*28))"
 COMMON="--tar_ratio 0.5 --query_ratio 0.125 --kv_bits 4 --dump_positions 1000"
 dep=()

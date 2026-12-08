@@ -35,9 +35,9 @@ Source of red / blue: box `/workspace/infinipot-v/figures/attn_tokenpos_20261117
 = red. Selected on MLVU, evaluated on Video-MME.
 
 Baselines: all-4 INT4 KIVI g64 6K pooling-on = job 117397
-(`/data/dlehddnjs245/projects/InfiniPot-V-wt/kivi-layer-stats/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int4_kivi_g64_6k_pool_0923788_m`,
+(`<WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int4_kivi_g64_6k_pool_0923788_m`,
 commit 0923788; short 0.7433, long 0.5356). All-2 INT2 OSCAR 6K pooling-on = job 117433
-(`/data/dlehddnjs245/projects/InfiniPot-V-wt/kivi-layer-stats/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int2_oscar_6k_pool_0923788_m`,
+(`<WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int2_oscar_6k_pool_0923788_m`,
 commit 0923788, same rotations / clip; short 0.7356, medium 0.6211, long 0.5156, mean 0.6241). Both are reused, not
 rerun; `CONDS=all2` (INT2 OSCAR, 6 jobs) and `CONDS=all4` exist only to rerun them on this commit if ever needed.
 
