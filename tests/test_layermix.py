@@ -337,6 +337,7 @@ class TestUniformKiviTwoBitStorage(unittest.TestCase):
 class TestLayerMixScripts(unittest.TestCase):
     def test_shard_table_covers_split(self):
         sys.path.insert(0, os.path.join(ROOT, "scripts", "eval"))
+        from layermix_shards import shard_table
         data = [{"video": f"v{v}", "duration": d, "question_id": f"{v}-{q}"}
                 for v, d in enumerate(["long"] * 10 + ["short"] * 6) for q in range(3)]
         rows = shard_table(data, [("long", 4), ("short", 2)])
