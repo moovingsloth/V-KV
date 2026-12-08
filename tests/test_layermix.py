@@ -24,7 +24,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import (HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER, HeadMixKVCache, QuantizedKVCache,  # noqa: E402
+from vkv.quant_kv import (HEADMIX_QUANTIZER, MIXED_KIVI_QUANTIZER, HeadMixKVCache, QuantizedKVCache,  # noqa: E402
                       layer_bits_from_high_layers,
                       layer_bits_spec_to_tensor, layer_bits_to_head_bits, load_layer_bits, parse_layer_list,
                       validate_layer_bits)
@@ -126,7 +126,7 @@ class TestLayerBitsSpec(unittest.TestCase):
     def test_same_budget_as_1117_conditions(self):
         """Every mixed condition has the same multiset of layer bits (14 x 4, 14 x 2); each layer's storage depends only
         on its own bit width (all its KV heads share it), so the nominal KV bytes per kept token are identical"""
-        from quant_kv import kivi_token_bytes, quant_token_bytes
+        from vkv.quant_kv import kivi_token_bytes, quant_token_bytes
         per_bit = {4: kivi_token_bytes(128, 4, 64), 2: quant_token_bytes(128, 2)}
         totals = {}
         for name in MIXED_CONDS:
@@ -156,7 +156,7 @@ class TestLayerMixCache(unittest.TestCase):
 class TestLayerMixEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
@@ -233,7 +233,7 @@ class TestLayerMixEndToEnd(unittest.TestCase):
         import hashlib
         import types
 
-        from qwen_inference_ovu import save_results, summarize_results
+        from vkv.qwen_inference_ovu import save_results, summarize_results
         inputs, _, _, _ = tiny_inputs(frames=40, grid_h=8, grid_w=12)
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             path = os.path.join(d, "lb.json")
@@ -303,7 +303,7 @@ class TestLayerMixEndToEnd(unittest.TestCase):
             self._evaluator(4, kv_quantizer=MIXED_KIVI_QUANTIZER)
 
     def test_cli(self):
-        from qwen_inference_ovu import build_parser, resolve_kv_args
+        from vkv.qwen_inference_ovu import build_parser, resolve_kv_args
         parser = build_parser()
 
         def parse(*extra, dataset="videomme"):
@@ -336,8 +336,7 @@ class TestUniformKiviTwoBitStorage(unittest.TestCase):
 
 class TestLayerMixScripts(unittest.TestCase):
     def test_shard_table_covers_split(self):
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
-        from layermix_shards import shard_table
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "eval"))
         data = [{"video": f"v{v}", "duration": d, "question_id": f"{v}-{q}"}
                 for v, d in enumerate(["long"] * 10 + ["short"] * 6) for q in range(3)]
         rows = shard_table(data, [("long", 4), ("short", 2)])
@@ -346,8 +345,8 @@ class TestLayerMixScripts(unittest.TestCase):
         self.assertEqual(rows[0]["first_question_id"], "0-0")
 
     def test_submit_script_uses_oscar_for_2bit(self):
-        """scripts/submit_layermix_eval.sh: mixed and all2 conditions store 2-bit layers in OSCAR, never KIVI 2-bit"""
-        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+        """scripts/eval/submit_layermix_eval.sh: mixed and all2 conditions store 2-bit layers in OSCAR, never KIVI 2-bit"""
+        with open(os.path.join(ROOT, "scripts", "eval", "submit_layermix_eval.sh")) as f:
             text = f.read()
         self.assertNotIn("--mixed_2bit_quantizer", text.split("set -euo pipefail", 1)[1])
         self.assertNotIn("--kv_bits 2 --kv_quantizer kivi", text)
@@ -360,7 +359,7 @@ class TestLayerMixScripts(unittest.TestCase):
 
     def test_submit_script_smoke_mode(self):
         """SMOKE=1: shard 0 of the first split, --max_samples, separate _smoke tag / -smoke job name"""
-        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+        with open(os.path.join(ROOT, "scripts", "eval", "submit_layermix_eval.sh")) as f:
             text = f.read()
         self.assertIn('smoke_args=(--max_samples "$SMOKE_SAMPLES")', text)
         self.assertIn('((smoke)) && tag="${tag}_smoke"', text)
@@ -371,7 +370,7 @@ class TestLayerMixScripts(unittest.TestCase):
     def test_submit_script_mlvu(self):
         """DATASET=mlvu (2026-11-19): whole MLVU set, no --durations, MLVU_SHARDS shards, _mlvu_ tag / -mlvu- job name,
         no calibration-video exclusion (2,174 questions); the default stays Video-MME with --durations"""
-        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+        with open(os.path.join(ROOT, "scripts", "eval", "submit_layermix_eval.sh")) as f:
             text = f.read()
         body = text.split("set -euo pipefail", 1)[1]
         self.assertIn('DATASET="${DATASET:-videomme}"', body)
@@ -396,7 +395,7 @@ class TestLayerMixScripts(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as out:
             env = dict(os.environ, WT=ROOT, EXPECTED_SHA=sha, DRY_RUN="1", DATASET="mlvu", MLVU_SHARDS="3",
                        CONDS="long4lo long16lo", OUTPUT_DIR=out)
-            r = subprocess.run(["bash", "scripts/submit_layermix_eval.sh"], cwd=ROOT, env=env, capture_output=True,
+            r = subprocess.run(["bash", "scripts/eval/submit_layermix_eval.sh"], cwd=ROOT, env=env, capture_output=True,
                                text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         cmds = [line for line in r.stdout.splitlines() if line.startswith("(lmix-")]
@@ -410,7 +409,7 @@ class TestLayerMixScripts(unittest.TestCase):
         self.assertTrue(any(c.startswith(f"(lmix-{sha}-long4lo-mlvu-2of3)") for c in cmds))
 
     def test_summary_rows(self):
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
         from layermix_summary import rows_of
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             path = os.path.join(d, "results.json")

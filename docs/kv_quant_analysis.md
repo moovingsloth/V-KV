@@ -2,7 +2,7 @@
 
 Measured on Qwen2-VL-7B, paper sampling, 9 Video-MME videos (3 short, 3 medium, 3 long; 22K–46K vision tokens), all
 28 layers. After a full-KV prefill, the question tokens attend once while a hook compares their attention against the
-FP16 cache (`scripts/analyze_kv_quant.py`, figures by `scripts/plot_kv_quant.py`, job 110338). Quantization uses the
+FP16 cache (`scripts/analysis/analyze_kv_quant.py`, figures by `scripts/plotting/plot_kv_quant.py`, job 110338). Quantization uses the
 exact `quant_kv` routines: asymmetric min-max in groups of 64, keys normalized per channel first.
 
 ## 1. Keys have outlier channels; channel normalization removes them

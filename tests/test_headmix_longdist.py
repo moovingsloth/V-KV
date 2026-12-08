@@ -1,6 +1,6 @@
 """
-Tests for the "longdist" head-wise mixed-precision rule: scripts/headmix_dist_table.py, scripts/headmix_assign.py
---rule longdist and WAVE=longdist of scripts/submit_headmix_eval.sh (DRY_RUN)
+Tests for the "longdist" head-wise mixed-precision rule: scripts/calibration/headmix_dist_table.py, scripts/calibration/headmix_assign.py
+--rule longdist and WAVE=longdist of scripts/eval/submit_headmix_eval.sh (DRY_RUN)
 
     python -m pytest tests/test_headmix_longdist.py -v
 """
@@ -16,7 +16,7 @@ import unittest
 import numpy as np
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SCRIPTS = os.path.join(ROOT, "scripts")
+SCRIPTS = os.path.join(ROOT, "scripts", "calibration")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

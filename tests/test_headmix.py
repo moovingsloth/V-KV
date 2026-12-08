@@ -23,7 +23,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import (  # noqa: E402
+from vkv.quant_kv import (  # noqa: E402
     OSCAR_K_ROTATION, OSCAR_V_ROTATION, EvictionRecorder, HeadMixKVCache, MixedKVLayer, QuantizedKVCache,
     _attention_math, cache_vision_mask, head_bits_summary, load_head_bits, tar_share_of_past, validate_head_bits,
 )

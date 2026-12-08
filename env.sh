@@ -3,7 +3,7 @@
 ROOT="${V_KV_DATA_ROOT:-${INFINIPOT_DATA_ROOT:-$HOME/.cache/v-kv}}"
 export INFINIPOT_ROOT="${INFINIPOT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
-# Benchmarks re-laid out for dataset_utils.py by scripts/prepare_data.py (videos are symlinks).
+# Benchmarks re-laid out for vkv/dataset_utils.py by scripts/setup/prepare_data.py (videos are symlinks).
 export INFINIPOT_DATA="${INFINIPOT_DATA:-$INFINIPOT_ROOT/datasets}"
 
 export UV_CACHE_DIR=$ROOT/cache/uv
@@ -15,7 +15,7 @@ export XDG_CACHE_HOME=$ROOT/cache
 export XDG_CONFIG_HOME=$ROOT/config
 export XDG_DATA_HOME=$ROOT/cache/xdg-data
 
-# Qwen2.5-VL-7B lives in datasets/hub; scripts/resolve_model.sh points HF_HUB_CACHE at the cache holding a model.
+# Qwen2.5-VL-7B lives in datasets/hub; scripts/setup/resolve_model.sh points HF_HUB_CACHE at the cache holding a model.
 export HF_HOME=$ROOT/datasets/.cache/huggingface
 export HF_HUB_CACHE="${HF_HUB_CACHE:-$ROOT/datasets/hub}"
 export HUGGINGFACE_HUB_CACHE=$HF_HUB_CACHE

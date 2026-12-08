@@ -18,8 +18,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from dataset_utils import EvalDataset  # noqa: E402
-from qwen_inference_ovu import finished_keys, is_finished, item_resume_key, resume_key  # noqa: E402
+from vkv.dataset_utils import EvalDataset  # noqa: E402
+from vkv.qwen_inference_ovu import finished_keys, is_finished, item_resume_key, resume_key  # noqa: E402
 
 Q = "Where did I kept the brown packet?"
 

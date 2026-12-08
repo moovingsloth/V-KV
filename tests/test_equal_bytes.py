@@ -21,7 +21,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import QuantizedKVCache  # noqa: E402
+from vkv.quant_kv import QuantizedKVCache  # noqa: E402
 from test_kivi import _stream  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -129,7 +129,7 @@ class TestFillRecentFrames(unittest.TestCase):
 class TestEqualBytesPrefill(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
 
@@ -183,7 +183,7 @@ class TestEqualBytesPrefill(unittest.TestCase):
             self._evaluator(kv_bits=16, equal_bytes=True)
 
     def test_cli(self):
-        from qwen_inference_ovu import build_parser
+        from vkv.qwen_inference_ovu import build_parser
         base = ["--dataset", "videomme", "--model_path", "m"]
         self.assertFalse(build_parser().parse_args(base).equal_bytes)
         self.assertTrue(build_parser().parse_args(base + ["--equal_bytes"]).equal_bytes)

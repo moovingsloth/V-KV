@@ -8,7 +8,7 @@ import torch
 
 
 spec = importlib.util.spec_from_file_location(
-    "tokpos_aux", Path(__file__).resolve().parents[1] / "scripts/tokpos_aux.py")
+    "tokpos_aux", Path(__file__).resolve().parents[1] / "scripts/analysis/tokpos_aux.py")
 aux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(aux)
 

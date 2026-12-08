@@ -24,8 +24,8 @@ OSCAR_ROTATION = os.path.join(ROOT, "third_party", "OSCAR", "rotation")
 sys.path.insert(0, OSCAR_ROTATION)
 
 import compute_kv_rotation as oscar_rot  # noqa: E402
-from kvcache_utils import process_kv_cache  # noqa: E402
-from quant_kv import (  # noqa: E402
+from vkv.kvcache_utils import process_kv_cache  # noqa: E402
+from vkv.quant_kv import (  # noqa: E402
     OSCAR_K_ROTATION, OSCAR_V_ROTATION, FakeQuantEviction, QuantizedKVCache, dequantize_groups, load_oscar_rotations,
     oscar_clip_index, oscar_dequantize, oscar_quantize, quant_token_bytes, quantize_groups,
 )
@@ -305,12 +305,12 @@ class TestFakeQuantEviction(unittest.TestCase):
 
 class TestCalibrationCapture(unittest.TestCase):
     def test_capture_matches_kv_cache(self):
-        """scripts/oscar_calibrate.py records post-RoPE q / k / v; its keys and values are the cached ones"""
+        """scripts/calibration/oscar_calibrate.py records post-RoPE q / k / v; its keys and values are the cached ones"""
         from transformers import DynamicCache
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "calibration"))
         from oscar_calibrate import QKVCapture
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
 
         model = test_quant_kv.tiny_qwen25vl()
         saved = {n: ALL_ATTENTION_FUNCTIONS[n] for n in ("flash_attention_2", "sdpa")}

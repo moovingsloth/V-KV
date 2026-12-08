@@ -24,7 +24,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import (  # noqa: E402
+from vkv.quant_kv import (  # noqa: E402
     KIVI_GROUP, KIVI_RESIDUAL, FakeQuantEviction, QuantizedKVCache, _attention_math, dequantize_groups,
     kivi_dequantize_keys, kivi_group_bytes, kivi_quantize_keys, kivi_token_bytes, quantize_groups, tar_share_of_past,
 )
@@ -387,7 +387,7 @@ class TestKiviCache(unittest.TestCase):
 class TestKiviEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
 
@@ -396,7 +396,7 @@ class TestKiviEndToEnd(unittest.TestCase):
         return self.Eval("tiny/Qwen2.5-VL-tiny", model=self.model, processor=object(), kv_bits=kv_bits, **kw)
 
     def test_int8_cli_and_prefill(self):
-        from qwen_inference_ovu import build_parser
+        from vkv.qwen_inference_ovu import build_parser
 
         args = build_parser().parse_args(["--dataset", "mlvu", "--kv_bits", "8", "--kv_quantizer", "kivi"])
         self.assertEqual(args.kv_bits, 8)

@@ -26,7 +26,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import HEADMIX_QUANTIZER, HeadMixKVCache  # noqa: E402
+from vkv.quant_kv import HEADMIX_QUANTIZER, HeadMixKVCache  # noqa: E402
 from test_headmix import TEST_TMP, _assert_same_layer, write_rotation_dir  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -34,7 +34,7 @@ from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 class TestHeadMixEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
@@ -127,7 +127,7 @@ class TestHeadMixEndToEnd(unittest.TestCase):
         import hashlib
         import types
 
-        from qwen_inference_ovu import save_results, summarize_results
+        from vkv.qwen_inference_ovu import save_results, summarize_results
         inputs, _, _, _ = tiny_inputs(frames=40, grid_h=8, grid_w=12)
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             path = os.path.join(d, "bits.json")
@@ -151,7 +151,7 @@ class TestHeadMixEndToEnd(unittest.TestCase):
             for i in range(2):
                 save_results(summarize_results([row], "mlvu", dict(config)), "mlvu",
                              os.path.join(run, "shards", f"shard_{i:02d}_of_02"))
-            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "merge_shards.py"), run], check=True,
+            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "eval", "merge_shards.py"), run], check=True,
                            capture_output=True)
             for out in (run, os.path.join(run, "shards", "shard_00_of_02")):
                 with open(os.path.join(out, "accuracy.json")) as f:
@@ -164,7 +164,7 @@ class TestHeadMixEndToEnd(unittest.TestCase):
                 self.assertEqual(res["efficiency"]["overall"]["num_samples"], 2 if out == run else 1)
 
     def test_accuracy_json_unchanged_without_head_bits(self):
-        from qwen_inference_ovu import save_results, summarize_results
+        from vkv.qwen_inference_ovu import save_results, summarize_results
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             config = self._evaluator(4, kv_quantizer="kivi").experiment_config("mlvu")
             self.assertNotIn("head_bits", config)
@@ -212,7 +212,7 @@ class TestHeadMixEndToEnd(unittest.TestCase):
             self._evaluator(3)
 
     def test_cli(self):
-        from qwen_inference_ovu import build_parser, resolve_kv_args
+        from vkv.qwen_inference_ovu import build_parser, resolve_kv_args
         parser = build_parser()
 
         def parse(*extra):

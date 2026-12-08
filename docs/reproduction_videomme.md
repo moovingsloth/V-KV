@@ -6,7 +6,7 @@ Table 2 (Video-MME S/M/L; the average is the mean of the three, which equals Tab
 
 ## Paper-matched setting
 
-| | Paper (App. A.2, B.1) | Repository defaults (`scripts/run_ovu.sh`) | Used here |
+| | Paper (App. A.2, B.1) | Repository defaults (`scripts/eval/run_ovu.sh`) | Used here |
 |---|---|---|---|
 | Frame sampling | 768 frames max, `VIDEO_MIN/MAX_PIXEL = 128×28×28 / 768×28×28`, "384 frames × 130 tokens = 49,920" | `max_pixels = 128×28×28` for every video | `--video_max_pixels 0 --video_total_pixels $((24576*28*28))` |
 | TaR / VaN ratio α | 0.5 | 0.5 | 0.5 |
@@ -75,7 +75,7 @@ Running the released code:
 - The Video-MME loader iterated over a `DatasetDict` (split names instead of rows) and required the Hub;
   it reads the local parquet now.
 - transformers 4.57.3 queries the Hub while loading a tokenizer by repo id even with `HF_HUB_OFFLINE=1`;
-  jobs pass a local snapshot directory named after the repo (`scripts/resolve_model.sh`).
+  jobs pass a local snapshot directory named after the repo (`scripts/setup/resolve_model.sh`).
 - Dump paths were hard-coded to MLVU; they follow `<root>/video_sampled_qwen_<frames>[_maxpx…_totpx…]/`
   and are written atomically.
 
@@ -97,20 +97,20 @@ Matching the paper and fitting a 24 GB GPU:
 ## How to run
 
 ```bash
-bash scripts/setup_env.sh
-.venv/bin/python scripts/prepare_data.py --datasets videomme
-bash scripts/download_models.sh Qwen/Qwen2-VL-7B-Instruct
-sbatch scripts/smoke_test.sbatch
+bash scripts/setup/setup_env.sh
+.venv/bin/python scripts/setup/prepare_data.py --datasets videomme
+bash scripts/setup/download_models.sh Qwen/Qwen2-VL-7B-Instruct
+sbatch scripts/eval/smoke_test.sbatch
 
 PAPER="--video_max_pixels 0 --video_total_pixels $((24576*28*28))"
 IPV="--tar_ratio 0.5 --query_ratio 0.125 --adaptive_pooling"
 M=Qwen/Qwen2-VL-7B-Instruct
 # Full KV
 MODEL=$M METHOD=none BLOCK_SIZE=32 COMPRESS_FRAMES=0 EXP_TAG=paper_fullkv \
-    sbatch -t 03:00:00 --mem-per-cpu=3G scripts/eval_ovu_slurm.sbatch $PAPER
+    sbatch -t 03:00:00 --mem-per-cpu=3G scripts/eval/eval_ovu_slurm.sbatch $PAPER
 # InfiniPot-V 3K (frame budget); 6K: BLOCK_SIZE=46 COMPRESS_FRAMES=34, or --kv_budget 6000
 MODEL=$M BLOCK_SIZE=23 COMPRESS_FRAMES=17 EXP_TAG=paper_ipv_3k_frames \
-    sbatch -t 03:00:00 --mem-per-cpu=3G scripts/eval_ovu_slurm.sbatch $PAPER $IPV
+    sbatch -t 03:00:00 --mem-per-cpu=3G scripts/eval/eval_ovu_slurm.sbatch $PAPER $IPV
 ```
 
 Qwen2.5-VL-7B (not evaluated in the paper), repository defaults, block 32 / 24: 72.0 / 59.4 / 50.9, avg 60.8.

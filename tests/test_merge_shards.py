@@ -13,8 +13,8 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from force_keep import reference_dir
-from scripts import merge_shards
+from vkv.force_keep import reference_dir
+from scripts.eval import merge_shards
 
 
 @pytest.fixture(params=[2, 3])

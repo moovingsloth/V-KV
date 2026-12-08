@@ -1,5 +1,5 @@
 """
-Tests for scripts/submit_headmix_eval.sh (DRY_RUN in a scratch git repo: commands, order, refusals) and the
+Tests for scripts/eval/submit_headmix_eval.sh (DRY_RUN in a scratch git repo: commands, order, refusals) and the
 syntax of the head-wise mixed-precision sbatch files (docs/headmix.md)
 
     python -m pytest tests/test_headmix_submit.py -v
@@ -14,9 +14,10 @@ import tempfile
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SCRIPTS = os.path.join(ROOT, "scripts")
+SCRIPTS_EVAL = os.path.join(ROOT, "scripts", "eval")
+SCRIPTS_CAL = os.path.join(ROOT, "scripts", "calibration")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, SCRIPTS)
+sys.path.insert(0, SCRIPTS_CAL)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from test_headmix import TEST_TMP  # noqa: E402
@@ -24,10 +25,14 @@ from test_headmix import TEST_TMP  # noqa: E402
 
 class TestSubmitScripts(unittest.TestCase):
     def test_sbatch_syntax(self):
-        for name in ("headmix_sensitivity.sbatch", "headmix_assign.sbatch", "submit_headmix_eval.sh",
-                     "submit_headmix_sensitivity.sh"):
-            subprocess.run(["bash", "-n", os.path.join(SCRIPTS, name)], check=True)
-        with open(os.path.join(SCRIPTS, "headmix_sensitivity.sbatch")) as f:
+        for path in (
+            os.path.join(SCRIPTS_CAL, "headmix_sensitivity.sbatch"),
+            os.path.join(SCRIPTS_CAL, "headmix_assign.sbatch"),
+            os.path.join(SCRIPTS_EVAL, "submit_headmix_eval.sh"),
+            os.path.join(SCRIPTS_EVAL, "submit_headmix_sensitivity.sh"),
+        ):
+            subprocess.run(["bash", "-n", path], check=True)
+        with open(os.path.join(SCRIPTS_CAL, "headmix_sensitivity.sbatch")) as f:
             text = f.read()
         for line in ("#SBATCH --array=0-15", "#SBATCH --gpus-per-task=1", "#SBATCH -p batch_ugrad",
                      "#SBATCH -t 02:00:00", "#SBATCH -o logs/headmix-sens-%A_%a.out"):
@@ -36,7 +41,7 @@ class TestSubmitScripts(unittest.TestCase):
 
     def test_assign_sbatch_one_cpu(self):
         """seraph limits jobs without a GPU to 1 CPU: the assign job asks for exactly that, 4G, one BLAS thread"""
-        with open(os.path.join(SCRIPTS, "headmix_assign.sbatch")) as f:
+        with open(os.path.join(SCRIPTS_CAL, "headmix_assign.sbatch")) as f:
             text = f.read()
         directives = [line for line in text.splitlines() if line.startswith("#SBATCH")]
         for line in ("#SBATCH --ntasks=1", "#SBATCH --cpus-per-task=1", "#SBATCH --mem-per-cpu=4G",
@@ -61,13 +66,13 @@ class TestSubmitScripts(unittest.TestCase):
     def test_stage1_submit(self):
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             repo, sha, _ = self._repo(d)
-            script = os.path.join(SCRIPTS, "submit_headmix_sensitivity.sh")
+            script = os.path.join(SCRIPTS_EVAL, "submit_headmix_sensitivity.sh")
             out = os.path.join(d, "res", "sensitivity")
             env = {**os.environ, "PYTHON_BIN": "/bin/true", "WT": repo, "OUT_DIR": out}
             res = subprocess.run(["bash", script], capture_output=True, text=True, env={**env, "DRY_RUN": "1",
                                                                                        "EXPECTED_SHA": sha})
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("(stage1) sbatch --parsable --export=ALL scripts/headmix_sensitivity.sbatch", res.stdout)
+            self.assertIn("(stage1) sbatch --parsable --export=ALL scripts/calibration/headmix_sensitivity.sbatch", res.stdout)
             self.assertFalse(os.path.exists(os.path.join(repo, "logs")))  # DRY_RUN creates nothing
             log = os.path.join(d, "sbatch.log")
             env.update(PATH=self._fake_sbatch(d) + os.pathsep + os.environ["PATH"], SBATCH_LOG=log)
@@ -84,12 +89,16 @@ class TestSubmitScripts(unittest.TestCase):
 
     def _repo(self, d):
         repo = os.path.join(d, "wt")
-        os.makedirs(os.path.join(repo, "scripts"))
-        with open(os.path.join(repo, "qwen_inference_ovu.py"), "w") as f:
+        os.makedirs(os.path.join(repo, "vkv"))
+        os.makedirs(os.path.join(repo, "scripts", "eval"))
+        os.makedirs(os.path.join(repo, "scripts", "calibration"))
+        with open(os.path.join(repo, "vkv", "qwen_inference_ovu.py"), "w") as f:
             f.write('parser.add_argument("--head_bits")\nparser.add_argument("--exclude_calibration_videos")\n')
-        for name in ("eval_ovu_slurm.sbatch", "headmix_assign.sbatch", "headmix_sensitivity.sbatch"):
-            open(os.path.join(repo, "scripts", name), "w").close()
-        shutil.copy(os.path.join(SCRIPTS, "headmix_assign.py"), os.path.join(repo, "scripts"))  # --check_report
+        open(os.path.join(repo, "scripts", "eval", "eval_ovu_slurm.sbatch"), "w").close()
+        for name in ("headmix_assign.sbatch", "headmix_sensitivity.sbatch"):
+            open(os.path.join(repo, "scripts", "calibration", name), "w").close()
+        shutil.copy(os.path.join(SCRIPTS_CAL, "headmix_assign.py"),
+                    os.path.join(repo, "scripts", "calibration"))  # --check_report
         git = ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(["git", "init", "-q", repo], check=True)
         subprocess.run(git + ["add", "."], check=True)
@@ -108,7 +117,7 @@ class TestSubmitScripts(unittest.TestCase):
         base.pop("SHARD_MODE", None)
         if not default_mode:
             base["SHARD_MODE"] = "multi"
-        return subprocess.run(["bash", os.path.join(SCRIPTS, "submit_headmix_eval.sh")], capture_output=True,
+        return subprocess.run(["bash", os.path.join(SCRIPTS_EVAL, "submit_headmix_eval.sh")], capture_output=True,
                               text=True, check=False, env={**base, **env})
 
     def _cmds(self, stdout):
@@ -128,7 +137,7 @@ class TestSubmitScripts(unittest.TestCase):
             for c in cmds:
                 for part in ("MODEL=Qwen/Qwen2-VL-7B-Instruct", "METHOD=infinipot-v", "BLOCK_SIZE=46",
                              "COMPRESS_FRAMES=34", "MAX_FRAMES=768", "--array=0 --ntasks=4 --gpus-per-task=1",
-                             "-t 30:00:00", "scripts/eval_ovu_slurm.sbatch --kv_bits mixed --head_bits",
+                             "-t 30:00:00", "scripts/eval/eval_ovu_slurm.sbatch --kv_bits mixed --head_bits",
                              ("--kivi_group_size 64 --oscar_rotation_dir /data/dlehddnjs245/projects/InfiniPot-V/"
                               ".claude/worktrees/2bit-quantization-submodule-7fe1cc/results/oscar/Qwen2-VL-7B-Instruct/"
                               "mlvu_v8_t4096"),
@@ -169,8 +178,8 @@ class TestSubmitScripts(unittest.TestCase):
                                STAGE1_JOB="4242")
             self.assertEqual(res.returncode, 0, res.stderr)
             cmds = self._cmds(res.stdout)
-            self.assertIn("--dependency=afterok:4242 scripts/headmix_assign.sbatch", cmds[0])
-            self.assertIn("--dependency=afterok:<assign> scripts/eval_ovu_slurm.sbatch", cmds[1])
+            self.assertIn("--dependency=afterok:4242 scripts/calibration/headmix_assign.sbatch", cmds[0])
+            self.assertIn("--dependency=afterok:<assign> scripts/eval/eval_ovu_slurm.sbatch", cmds[1])
             self.assertEqual(len(cmds), 13)
             self.assertIn("(entropy25) wave skipped: assignment is written by the chained job", res.stdout)
 
@@ -285,11 +294,11 @@ class TestSubmitScripts(unittest.TestCase):
             os.remove(os.path.join(assign, "headmix_rand75.json"))
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top75")
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn(f"scripts/headmix_assign.py --rule random --out_dir {assign} --seed 0", res.stdout)
+            self.assertIn(f"scripts/calibration/headmix_assign.py --rule random --out_dir {assign} --seed 0", res.stdout)
             self.assertFalse(os.path.exists(os.path.join(assign, "headmix_rand75.json")))
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1", WAVE="top50")
             self.assertEqual(res.returncode, 0, res.stderr)  # only the wave's own files are needed
-            with open(os.path.join(repo, "qwen_inference_ovu.py"), "a") as f:
+            with open(os.path.join(repo, "vkv", "qwen_inference_ovu.py"), "a") as f:
                 f.write("# dirty\n")
             res = self._submit(WT=repo, EXPECTED_SHA=sha, ASSIGN_DIR=assign, DRY_RUN="1")
             self.assertNotEqual(res.returncode, 0)
@@ -311,7 +320,7 @@ class TestSubmitScripts(unittest.TestCase):
             os.makedirs(assign)
             self._entropy_assignment(d, assign)
             # cwd is not the worktree: everything must run in WT
-            res = subprocess.run(["bash", os.path.join(SCRIPTS, "submit_headmix_eval.sh")], capture_output=True,
+            res = subprocess.run(["bash", os.path.join(SCRIPTS_EVAL, "submit_headmix_eval.sh")], capture_output=True,
                                  text=True, cwd=d, env={**os.environ, "PYTHON_BIN": sys.executable, "WT": repo,
                                                         "SHARD_MODE": "multi",
                                                         "RESULTS": results, "EXPECTED_SHA": sha, "DRY_RUN": "1",
@@ -390,7 +399,7 @@ class TestSubmitScripts(unittest.TestCase):
                 if cfg.startswith("rand"):
                     self.assertNotIn("--dependency", c)
                 else:
-                    self.assertIn("--dependency=afterok:555 scripts/eval_ovu_slurm.sbatch", c)
+                    self.assertIn("--dependency=afterok:555 scripts/eval/eval_ovu_slurm.sbatch", c)
                 self.assertEqual("--exclude_calibration_videos 8" in c, "DATASET=mlvu" in c)
             table = res.stdout[res.stdout.index("wave "):].splitlines()
             self.assertEqual(table[1].split()[:8], ["top50", "rand50", "videomme", "4", "0-3/4", "0", "-",
@@ -432,7 +441,7 @@ class TestSubmitScripts(unittest.TestCase):
                                STAGE1_JOB="4242")
             self.assertEqual(res.returncode, 0, res.stderr)
             cmds = self._cmds(res.stdout)
-            self.assertIn("--dependency=afterok:4242 scripts/headmix_assign.sbatch", cmds[0])
+            self.assertIn("--dependency=afterok:4242 scripts/calibration/headmix_assign.sbatch", cmds[0])
             self.assertEqual(len(cmds), 15)
             self.assertNotIn("--dependency", cmds[1])
             self.assertIn("--dependency=afterok:<assign> ", cmds[3])
@@ -540,16 +549,19 @@ class TestSubmitScripts(unittest.TestCase):
             self.assertEqual(rows[0][5], "single:0-3")
 
     def test_eval_sbatch_total_shards(self):
-        """scripts/eval_ovu_slurm.sbatch honors a pre-set TOTAL_SHARDS (shard = array task id x workers + worker);
+        """scripts/eval/eval_ovu_slurm.sbatch honors a pre-set TOTAL_SHARDS (shard = array task id x workers + worker);
         unset: the old array-count x workers split; the last shard merges"""
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             sub = os.path.join(d, "submit")
-            os.makedirs(os.path.join(sub, "scripts"))
-            for name in ("env.sh", "qwen_inference_ovu.py", os.path.join("scripts", "merge_shards.py")):
+            os.makedirs(os.path.join(sub, "vkv"))
+            os.makedirs(os.path.join(sub, "scripts", "eval"))
+            os.makedirs(os.path.join(sub, "scripts", "setup"))
+            for name in ("env.sh", os.path.join("vkv", "qwen_inference_ovu.py"),
+                         os.path.join("scripts", "eval", "merge_shards.py")):
                 open(os.path.join(sub, name), "w").close()
-            with open(os.path.join(sub, "scripts", "resolve_model.sh"), "w") as f:
+            with open(os.path.join(sub, "scripts", "setup", "resolve_model.sh"), "w") as f:
                 f.write("export MODEL_PATH=/stub/model\n")
-            with open(os.path.join(SCRIPTS, "eval_ovu_slurm.sbatch")) as f:
+            with open(os.path.join(SCRIPTS_EVAL, "eval_ovu_slurm.sbatch")) as f:
                 text = f.read()
             self.assertIn("export TMPDIR=/data/dlehddnjs245/tmp/slurm-", text)
             script = os.path.join(sub, "job.sbatch")
@@ -562,11 +574,11 @@ class TestSubmitScripts(unittest.TestCase):
                 "srun": 'n=1; while (($#)) && [[ "$1" != bash ]]; do [[ "$1" == --ntasks=* ]] && n=${1#--ntasks=}; '
                         'shift; done\nfor ((i = 0; i < n; i++)); do SLURM_PROCID=$i "$@" || exit 1; done\n',
                 # python: the eval writes its shard's results.json, merge_shards.py marks the run merged
-                "python": 'if [[ "$1" == qwen_inference_ovu.py ]]; then shift\n'
+                "python": 'if [[ "$1" == "-m" && "$2" == "vkv.qwen_inference_ovu" ]]; then shift 2\n'
                           '  while (($#)); do case "$1" in --num_shards) n=$2 ;; --shard_index) i=$2 ;; esac; shift; done\n'
                           '  s=$(printf "shard_%02d_of_%02d" "$i" "$n"); mkdir -p "$RUN_DIR/shards/$s"\n'
                           '  echo "$s" >> "$RUN_DIR/ran"; echo {} > "$RUN_DIR/shards/$s/results.json"\n'
-                          'elif [[ "$1" == scripts/merge_shards.py ]]; then echo merged > "$2/merged"; fi\n',
+                          'elif [[ "$1" == scripts/eval/merge_shards.py ]]; then echo merged > "$2/merged"; fi\n',
             }
             for name, body in stubs.items():
                 with open(os.path.join(bindir, name), "w") as f:
@@ -610,15 +622,15 @@ class TestSubmitScripts(unittest.TestCase):
                 self.assertIn("TOTAL_SHARDS=", res.stderr)
 
     def _assign_job(self, d, sens, assign, **env):
-        """scripts/headmix_assign.sbatch run as SLURM would (no sbatch): a scratch submit dir with the real
+        """scripts/calibration/headmix_assign.sbatch run as SLURM would (no sbatch): a scratch submit dir with the real
         headmix_assign.py, a headmix_aggregate.py stub that only logs its call, TMPDIR moved off /data"""
         sub = os.path.join(d, "submit")
-        os.makedirs(os.path.join(sub, "scripts"), exist_ok=True)
+        os.makedirs(os.path.join(sub, "scripts", "calibration"), exist_ok=True)
         open(os.path.join(sub, "env.sh"), "w").close()
-        shutil.copy(os.path.join(SCRIPTS, "headmix_assign.py"), os.path.join(sub, "scripts"))
-        with open(os.path.join(sub, "scripts", "headmix_aggregate.py"), "w") as f:
+        shutil.copy(os.path.join(SCRIPTS_CAL, "headmix_assign.py"), os.path.join(sub, "scripts", "calibration"))
+        with open(os.path.join(sub, "scripts", "calibration", "headmix_aggregate.py"), "w") as f:
             f.write("import sys\nopen(sys.argv[0] + '.called', 'w').write(' '.join(sys.argv[1:]))\n")
-        with open(os.path.join(SCRIPTS, "headmix_assign.sbatch")) as f:
+        with open(os.path.join(SCRIPTS_CAL, "headmix_assign.sbatch")) as f:
             text = f.read()
         self.assertIn("export TMPDIR=/data/dlehddnjs245/tmp/slurm-", text)
         script = os.path.join(sub, "job.sbatch")
@@ -627,7 +639,7 @@ class TestSubmitScripts(unittest.TestCase):
         res = subprocess.run(["bash", script], capture_output=True, text=True, cwd=sub, env={
             **os.environ, "SLURM_SUBMIT_DIR": sub, "SLURM_JOB_ID": "77", "PYTHON_BIN": sys.executable,
             "SENS_DIR": sens, "ASSIGN_DIR": assign, **env})
-        return res, os.path.exists(os.path.join(sub, "scripts", "headmix_aggregate.py.called"))
+        return res, os.path.exists(os.path.join(sub, "scripts", "calibration", "headmix_aggregate.py.called"))
 
     def test_assign_entropy_only(self):
         """ENTROPY_ONLY=1: no aggregation, no top / rand files, only the entropy rule on the existing table"""

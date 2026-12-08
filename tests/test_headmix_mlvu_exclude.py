@@ -16,10 +16,10 @@ import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "eval"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from qwen_inference_ovu import (build_parser, calibration_exclusion, calibration_items, exclude_videos,  # noqa: E402
+from vkv.qwen_inference_ovu import (build_parser, calibration_exclusion, calibration_items, exclude_videos,  # noqa: E402
                                 save_results, shard_by_video, summarize_results, video_key)
 from test_headmix import TEST_TMP  # noqa: E402
 
@@ -44,7 +44,7 @@ def mlvu_like(root="/data/MLVU", videos_per_task=5, seed=0):
 
 
 def old_pick_videos(dataset, num_videos):
-    """scripts/oscar_calibrate.py pick_videos as of 8c2a765 (the code that picked mlvu_v8_t4096's videos)"""
+    """scripts/calibration/oscar_calibrate.py pick_videos as of 8c2a765 (the code that picked mlvu_v8_t4096's videos)"""
     by_task = {}
     for item in dataset.data:
         by_task.setdefault(item["task_type"], {}).setdefault(item["video"], item)
@@ -135,7 +135,7 @@ class TestCalibrationExclusion(unittest.TestCase):
                          .exclude_calibration_videos, 8)
 
     def test_in_experiment_config(self):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         from test_quant_kv import tiny_qwen25vl
         ev = OfflineVideoEval("tiny/Qwen2.5-VL-tiny", model=tiny_qwen25vl(), processor=object(), kv_bits=4,
                               kv_quantizer="kivi", block_size=8, compress_frame_num=6)
@@ -157,7 +157,7 @@ class TestCalibrationExclusion(unittest.TestCase):
                 config = {"dataset": "mlvu", **excluded}
                 save_results(summarize_results(rows, "mlvu", config), "mlvu",
                              os.path.join(run, "shards", f"shard_{s:02d}_of_02"))
-            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "merge_shards.py"), run], check=True,
+            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "eval", "merge_shards.py"), run], check=True,
                            capture_output=True)
             with open(os.path.join(run, "accuracy.json")) as f:
                 acc = json.load(f)

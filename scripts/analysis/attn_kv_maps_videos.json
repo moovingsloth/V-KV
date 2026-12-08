@@ -1,0 +1,33 @@
+{
+  "description": "Array slots for scripts/analysis/dump_attn_kv_maps.py. Slot 0 is the verification video (MLVU 3_ego/ego_82.mp4). Paths are resolved on seraph against INFINIPOT_DATA (default /data/dlehddnjs245/datasets/InfiniPot-V). Video-MME entries pick the first item of that duration in dataset order (same rule as scripts/analysis/analyze_kv_quant.py).",
+  "videos": [
+    {
+      "slot": 0,
+      "dataset": "mlvu",
+      "video_rel": "3_ego/ego_82.mp4",
+      "question_index": 0,
+      "reason": "정성 실험(116934, Figure A1과 같은 부엌·빵 접시 장면)에 쓴 MLVU 영상. 배열 0번 검증용."
+    },
+    {
+      "slot": 1,
+      "dataset": "mlvu",
+      "video_rel": "2_needle/needle_11.mp4",
+      "question_index": 0,
+      "reason": "다른 MLVU 과제(needle). 질문과 관련된 구간과 관련 없는 구간을 고르기 쉬운 바늘 찾기 영상. 기존 predecode 검증 목록(ego_21, count_143, needle_11, xiaoliyu_4)에 있음."
+    },
+    {
+      "slot": 2,
+      "dataset": "videomme",
+      "duration": "short",
+      "index_in_duration": 0,
+      "reason": "Video-MME short 구간에서 데이터셋 등장 순 첫 영상."
+    },
+    {
+      "slot": 3,
+      "dataset": "videomme",
+      "duration": "long",
+      "index_in_duration": 0,
+      "reason": "Video-MME long 구간에서 데이터셋 등장 순 첫 영상. short와 길이 대비를 위해 고름."
+    }
+  ]
+}

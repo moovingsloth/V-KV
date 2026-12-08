@@ -1,5 +1,5 @@
 """
-Tests for --dump_retained_tokens, the results.json provenance and scripts/retained_token_summary.py
+Tests for --dump_retained_tokens, the results.json provenance and scripts/analysis/retained_token_summary.py
 
     python -m unittest tests/test_retained_tokens.py -v
 
@@ -22,9 +22,9 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "analysis"))
 
-from qwen_inference_ovu import retained_dump_layers, vision_token_grid, filter_by_question_list  # noqa: E402
+from vkv.qwen_inference_ovu import retained_dump_layers, vision_token_grid, filter_by_question_list  # noqa: E402
 from retained_token_summary import gini, normalized_entropy, summarize_run  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -52,7 +52,7 @@ class TestHelpers(unittest.TestCase):
 class TestRetainedTokens(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
 

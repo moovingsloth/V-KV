@@ -11,13 +11,13 @@ attention of every decoding step in each condition?
   `--kv_bits 16 --dump_retained_tokens --dump_keep_steps`), run dir
   `<WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/eqtok1111b_vmme_6k_pool_fp16ref_46ffb8a`
   (merged `retained_tokens/`, one npz per question).
-- **Replay** (`--force_keep_indices_from <ref>`, force_keep.py): the same blocks as the FP16 path
+- **Replay** (`--force_keep_indices_from <ref>`, vkv/force_keep.py): the same blocks as the FP16 path
   (`_block_wise_prefill`, BLOCK 46 / COMPRESS 34, 768 frames); at every compression step every layer and KV head keeps
   exactly the reference's tokens (no TaR / VaN / pooling scoring), and the kept tokens older than the recent frames are
   stored INT. Before every step the run checks that its cache holds the reference's tokens, and after prefill the final
   set (`ForceKeepReplay`); any difference raises `ForceKeepMismatch`. Per question `force_keep_ok`,
   `force_keep_steps`, `force_keep_vision_tokens_per_head` go to the results.
-- **Conditions** (scripts/submit_quantonly_eval.sh): `tok-all4` = `--kv_bits 4 --kv_quantizer kivi --kivi_group_size
+- **Conditions** (scripts/eval/submit_quantonly_eval.sh): `tok-all4` = `--kv_bits 4 --kv_quantizer kivi --kivi_group_size
   64`; `tok-all2` = `--kv_bits 2 --kv_quantizer oscar --oscar_rotation_dir <117433 rotations>`; `tok-red4_blue2` =
   `--kv_bits mixed --layer_bits configs/layermix/red4_blue2.json --kivi_group_size 64 --oscar_rotation_dir ...`
   (4-bit layers 1-11, 14, 22, 24 KIVI g64; the other 14 OSCAR 2-bit); each with `--force_keep_indices_from <ref>`.
@@ -25,14 +25,14 @@ attention of every decoding step in each condition?
   only as an FP16 sparsity baseline. tok-all4 / tok-all2 repeat the replays 121812 / 121813 (commit 46ffb8a,
   force_keep_ok on all 2700 questions, 8253.9 retained vision tokens per head = FP16) on this commit, now with
   attention sparsity; their accuracy should match those jobs.
-- **Mixed replay** (`HeadMixKVCache.compress_forced`, quant_kv.py): a layer whose heads share one bit width is that
+- **Mixed replay** (`HeadMixKVCache.compress_forced`, vkv/quant_kv.py): a layer whose heads share one bit width is that
   format's `QuantKVLayer`, so it replays exactly like the uniform cache of that format (tests: all-4 mixed == uniform
   KIVI replay and all-2 mixed == uniform OSCAR replay, tensor for tensor and in the answer; red4_blue2 layer 0 equals
   the uniform KIVI replay's layer 0). A head-mixed layer (`--head_bits`, not used here) runs the replay per head group
   (`MixedKVLayer.compress_forced`). `--dump_retained_tokens` is not supported with `--kv_bits mixed`
   (NotImplementedError); `force_keep_ok` already checks the final kept set of every layer and head.
 - **Recent FP16 frames** (same as the uniform forced path): at every compression the last `recent_fp16_frames` frames
-  stay FP16 (default `int(query_ratio * block_size)` = int(0.125 x 46) = 5, qwen_inference_ovu.py:664); KIVI raises
+  stay FP16 (default `int(query_ratio * block_size)` = int(0.125 x 46) = 5, vkv/qwen_inference_ovu.py:664); KIVI raises
   them to cover its residual (`ceil(kivi_residual / tokens per frame)`, residual 128). In a mixed cache each layer uses
   its own format's count, i.e. KIVI layers may keep more frames FP16 than OSCAR layers, exactly as the uniform runs do.
   The reference must keep those frames whole at every step (TaR keeps its query frames whole), else
@@ -56,20 +56,20 @@ for forced runs.
 The question tokens (vision_end + the question / options / instruction, fed after the video) and every generated token
 go only to the FP16 part of the cache and are never quantized:
 
-- qwen_inference_ovu.py:1444: `_generation_stage` takes the tokens after the last video token (`post_input_ids =
+- vkv/qwen_inference_ovu.py:1444: `_generation_stage` takes the tokens after the last video token (`post_input_ids =
   input_ids[:, inst_start:]`) and runs them, then each generated token, through the model with the prefilled cache
-  (qwen_inference_ovu.py:1467). It is called once prefill is over (qwen_inference_ovu.py:1584).
+  (vkv/qwen_inference_ovu.py:1467). It is called once prefill is over (vkv/qwen_inference_ovu.py:1584).
 - The model's attention calls `past_key_values.update` (transformers `Qwen2VLAttention.forward`), which is
-  quant_kv.py:1162 `QuantizedKVCache.update` -> quant_kv.py:379 `QuantKVLayer.append`: a plain
-  `torch.cat([self.fp_k, key_states])` into the FP16 tensors (quant_kv.py:384). For `--kv_bits mixed`,
-  quant_kv.py:1772 `HeadMixKVCache.update` -> quant_kv.py:1620 `MixedKVLayer.append` -> `QuantKVLayer.append` per head
-  group (quant_kv.py:1622); single-width layers are `QuantKVLayer`s directly.
-- Quantization happens only in compressions: `compress_forced` (quant_kv.py:607 `QuantKVLayer`, 1201
+  vkv/quant_kv.py:1162 `QuantizedKVCache.update` -> vkv/quant_kv.py:379 `QuantKVLayer.append`: a plain
+  `torch.cat([self.fp_k, key_states])` into the FP16 tensors (vkv/quant_kv.py:384). For `--kv_bits mixed`,
+  vkv/quant_kv.py:1772 `HeadMixKVCache.update` -> vkv/quant_kv.py:1620 `MixedKVLayer.append` -> `QuantKVLayer.append` per head
+  group (vkv/quant_kv.py:1622); single-width layers are `QuantKVLayer`s directly.
+- Quantization happens only in compressions: `compress_forced` (vkv/quant_kv.py:607 `QuantKVLayer`, 1201
   `QuantizedKVCache`, 1663 `MixedKVLayer`, 1813 `HeadMixKVCache`) and the byte-budget `compress`, called only inside the
-  prefill block loops, e.g. the replay at qwen_inference_ovu.py:1135 / 1148 / 1228 (never after the last block).
+  prefill block loops, e.g. the replay at vkv/qwen_inference_ovu.py:1135 / 1148 / 1228 (never after the last block).
   Nothing in `_generation_stage` compresses.
-- Attention (quant_kv.py:472 `QuantKVLayer.attend`) reads the FP16 part, question and answer tokens included, as is
-  (quant_kv.py:479) and dequantizes only the stored INT tokens.
+- Attention (vkv/quant_kv.py:472 `QuantKVLayer.attend`) reads the FP16 part, question and answer tokens included, as is
+  (vkv/quant_kv.py:479) and dequantizes only the stored INT tokens.
 - Test: tests/test_force_keep_mixed.py `TestTinyModelMixed.test_question_kv_stays_fp16` (forced INT4 KIVI, INT2 OSCAR,
   layer-mixed and head-mixed): during `_generation_stage` the quantizers and compressions are patched to fail, no stored
   INT tensor changes, the FP16 part only grows, by exactly the fed tokens (question + generated - 1), in the model dtype.
@@ -84,10 +84,10 @@ Off by default. On: for every forward of the generation loop, every decoder laye
 - p = softmax over ALL keys the query attends: system tokens, the kept vision tokens (INT parts dequantized as the
   model's attention uses them), the question tokens, the generated tokens so far, itself. N = their number.
 - k_mass = the smallest k whose k largest p sum to >= mass (k95 at the default mass), sparsity = 1 - k_mass / N
-  (attn_sparsity.py `mass_count`, cumulative sum in float64).
+  (vkv/attn_sparsity.py `mass_count`, cumulative sum in float64).
 
-Implementation: the attention wrapper (quant_kv.py:2017 `_wrap`, also installed for FP16 runs when the option is on)
-calls `ATTN_OBSERVER` (attn_sparsity.py `AttnSparsityRecorder`) for every decoder layer while the generation loop runs.
+Implementation: the attention wrapper (vkv/quant_kv.py:2017 `_wrap`, also installed for FP16 runs when the option is on)
+calls `ATTN_OBSERVER` (vkv/attn_sparsity.py `AttnSparsityRecorder`) for every decoder layer while the generation loop runs.
 The probabilities come from a side computation on the same query and keys: the dense keys for FP16 (`DynamicCache`)
 layers, `QuantKVLayer.last_query_logits` / `MixedKVLayer.last_query_logits` for INT layers (the FP16 part plus the INT
 part dequantized tile by tile, `k_tile` tokens at a time, as `attend` does; logits [28, N] fp32, about 1 MB per layer).
@@ -100,18 +100,18 @@ Per question `DIR/<question_id>.npz`: `sparsity` [S, 28, 28] float16, `sparsity_
 head-mixed layer's groups keep different counts), `mass`, `video_name`, `question_id`, `condition` (the exp tag),
 `gen_token_ids`, `kv_bits`, `kv_quantizer`, `force_keep`. Results: `attn_sparsity_time_s` (the side computation with
 its GPU synchronizations; inside `inference_time`, `decode_time` and `decode_time_s`) and `attn_sparsity_steps`.
-scripts/quantonly_summary.py reports latency, questions per GPU-hour and decode tok/s with and without it. The
+scripts/analysis/quantonly_summary.py reports latency, questions per GPU-hour and decode tok/s with and without it. The
 synchronizations also stop the CPU from queueing ahead during decoding, so decode timings of sparsity runs are still
 slightly pessimistic after subtracting; for pure latency use a run with `SPARSITY=0`.
 
 ## Decode length
 
-- `--max_new_tokens` defaults to 300 (`MAX_GEN_TOKENS`, qwen_inference_ovu.py:414), unchanged.
-- The Video-MME prompt asks for the letter alone (dataset_utils.py:207, "Respond with only the letter (A, B, C, or D)
+- `--max_new_tokens` defaults to 300 (`MAX_GEN_TOKENS`, vkv/qwen_inference_ovu.py:414), unchanged.
+- The Video-MME prompt asks for the letter alone (vkv/dataset_utils.py:207, "Respond with only the letter (A, B, C, or D)
   of the correct option."); the observed answers are gen_tokens = 2 (the letter and EOS). So S = 2 sparsity steps per
   question: the question forward and the letter's forward.
 - Decision (Dongwon 11/17 18:57, "이유 설명까지 길게 생성하는 설정으로 해."): this experiment runs `--answer_mode reason
-  --max_new_tokens 512` (the defaults of scripts/submit_quantonly_eval.sh; qwen_inference_ovu.py keeps `letter` / 300 as
+  --max_new_tokens 512` (the defaults of scripts/eval/submit_quantonly_eval.sh; vkv/qwen_inference_ovu.py keeps `letter` / 300 as
   its own defaults so other experiments do not change). reason (Video-MME only) replaces the instruction with
   "Respond with the letter (A, B, C, or D) of the correct option first, then explain why it is the correct answer."
   (dataset_utils.VIDEOMME_REASON_INSTRUCTION). The prediction is the FIRST standalone option letter of the response
@@ -143,21 +143,21 @@ slightly pessimistic after subtracting; for pure latency use a run with `SPARSIT
 
 ```bash
 cd <WORKTREE>        # this branch, clean tree
-EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/submit_quantonly_eval.sh   # 30 commands, checks REF_DIR
-EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/submit_quantonly_eval.sh
-EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_eval.sh             # submits (reason, 128-512 tokens, NICE 0)
-SMOKE=1 CONDS=tok-red4_blue2 SPLITS=long EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh  # 1 job, 2 questions
+EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/eval/submit_quantonly_eval.sh   # 30 commands, checks REF_DIR
+EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/eval/submit_quantonly_eval.sh
+EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/eval/submit_quantonly_eval.sh             # submits (reason, 128-512 tokens, NICE 0)
+SMOKE=1 CONDS=tok-red4_blue2 SPLITS=long EXPECTED_SHA=... bash scripts/eval/submit_quantonly_eval.sh  # 1 job, 2 questions
 # optional FP16 sparsity baseline / long answers:
-CONDS=tok-fp16 EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh
-ANSWER_MODE= MAX_NEW_TOKENS= EXPECTED_SHA=... bash scripts/submit_quantonly_eval.sh  # short letter answers instead
+CONDS=tok-fp16 EXPECTED_SHA=... bash scripts/eval/submit_quantonly_eval.sh
+ANSWER_MODE= MAX_NEW_TOKENS= EXPECTED_SHA=... bash scripts/eval/submit_quantonly_eval.sh  # short letter answers instead
 
 # tables (after the runs merged; unfinished runs are read from their shards)
-$PYTHON_BIN scripts/quantonly_summary.py results/quantonly_20261117 \
+$PYTHON_BIN scripts/analysis/quantonly_summary.py results/quantonly_20261117 \
     --baseline int4_121812=<121812 run dir> --baseline int2_121813=<121813 run dir> \
     --baseline fp16_121800=<WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/eqtok1111b_vmme_6k_pool_fp16ref_46ffb8a
 ```
 
-The submit script refuses unless `scripts/check_ref_coverage.py` finds a reference dump for every one of the 900
+The submit script refuses unless `scripts/analysis/check_ref_coverage.py` finds a reference dump for every one of the 900
 questions per split (a question without one makes the replay raise `FileNotFoundError` and ends that shard's job;
 the shard can be resubmitted after the dump is fixed, finished questions resume from partial.jsonl).
 
@@ -166,13 +166,13 @@ results.json / accuracy.json / efficiency.json and `attn_sparsity/shard_XX/<ques
 `quantonly_summary.csv` (one row per condition x split and long_short) and `quantonly_sparsity.csv` (condition, split,
 video_name, question_id, decode_step, layer, sparsity_head_mean).
 
-The last shard of a run calls `scripts/merge_shards.py`. `--attn_sparsity_dir` is set per shard
+The last shard of a run calls `scripts/eval/merge_shards.py`. `--attn_sparsity_dir` is set per shard
 (`.../attn_sparsity/shard_XX`), so the merge skips that path (and `weights_mem_gib`) when comparing
 `experiment_config` and writes the shard paths as a list on the merged `results.json`. To merge a finished
 run offline (for example from a checkout that already has this fix, without touching a running worktree):
 
 ```bash
-$PYTHON_BIN scripts/merge_shards.py <run_dir>
+$PYTHON_BIN scripts/eval/merge_shards.py <run_dir>
 ```
 
 ## Runtime estimate
@@ -190,11 +190,11 @@ Partial results resume from partial.jsonl if a shard is resubmitted.
 ## Open points to review
 
 1. The common arguments (`--adaptive_pooling --video_max_pixels 0 --video_total_pixels 19267584 --query_ratio 0.125
-   --tar_ratio 0.5`, BLOCK 46 / COMPRESS 34 / 768 frames) are those of scripts/submit_layermix_eval.sh; they must equal
+   --tar_ratio 0.5`, BLOCK 46 / COMPRESS 34 / 768 frames) are those of scripts/eval/submit_layermix_eval.sh; they must equal
    the reference 121800's, else the replay raises at the first question (other blocks / frames).
 2. tok-all4 / tok-all2 accuracy on long / short should equal 121812 / 121813 (same replay code path for single-width
    caches; the only new code on that path is the sparsity observer, which does not change outputs).
 3. Sparsity counts the system and question tokens as keys (N includes them), as specified.
 
 Conditions A (only the first system token FP16) and B (late-layer values INT4): docs/quantonly_ab.md,
-scripts/submit_quantonly_ab.sh.
+scripts/eval/submit_quantonly_ab.sh.

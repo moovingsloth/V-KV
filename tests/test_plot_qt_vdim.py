@@ -10,7 +10,7 @@ import numpy as np
 
 
 spec = importlib.util.spec_from_file_location(
-    "plot_qt_vdim", Path(__file__).resolve().parents[1] / "scripts/plot_qt_vdim.py")
+    "plot_qt_vdim", Path(__file__).resolve().parents[1] / "scripts/plotting/plot_qt_vdim.py")
 plot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plot)
 

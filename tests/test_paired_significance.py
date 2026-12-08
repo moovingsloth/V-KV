@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 
 spec = importlib.util.spec_from_file_location(
-    "paired_significance", Path(__file__).resolve().parents[1] / "scripts" / "paired_significance.py")
+    "paired_significance", Path(__file__).resolve().parents[1] / "scripts" / "analysis" / "paired_significance.py")
 stats = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stats)
 

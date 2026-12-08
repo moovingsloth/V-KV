@@ -13,16 +13,16 @@ the 112 KV heads of Qwen2-VL-7B (28 layers x 4) its own bit width: heads whose I
 
 The experiment has three stages:
 
-1. **Sensitivity** (`scripts/headmix_sensitivity.py`, 16 GPU tasks): for each KV head `h`, how much the answer
+1. **Sensitivity** (`scripts/calibration/headmix_sensitivity.py`, 16 GPU tasks): for each KV head `h`, how much the answer
    changes when only `h` is 2-bit OSCAR and the other 111 heads are 4-bit KIVI, on the 8 MLVU OSCAR calibration
    videos. The baseline pass also measures every head's video attention share and temporal entropy on those videos
    and dumps the InfiniPot-V eviction score of every video token for all 28 layers. Every run records its wall
    time and peak GPU memory.
-2. **Assignment** (`scripts/headmix_aggregate.py`, `scripts/headmix_assign.py`, CPU): one row per head, then
+2. **Assignment** (`scripts/calibration/headmix_aggregate.py`, `scripts/calibration/headmix_assign.py`, CPU): one row per head, then
    six `--head_bits` files: the 25 / 50 / 75 % most sensitive heads 4-bit (`top25/50/75`) and the same counts
    at random (`rand25/50/75`); for the next step also `entropy25` (all 112 heads ranked by temporal entropy, no
    video share filter).
-3. **Evaluation** (`scripts/submit_headmix_eval.sh`) in three 16-GPU waves, top50 → top25 → top75, each the
+3. **Evaluation** (`scripts/eval/submit_headmix_eval.sh`) in three 16-GPU waves, top50 → top25 → top75, each the
    selected file and its random control on Video-MME (2,700 questions) and MLVU (2,156 = 2,174 without the 8
    calibration videos), with the baseline arguments plus `--kv_bits mixed --head_bits <file>`; then entropy25.
 
@@ -33,7 +33,7 @@ cache is capped at the FP16 bytes of system + 46 frames, and the mixed runs fill
 ## CLI
 
 ```
-python qwen_inference_ovu.py ... --kv_bits mixed --head_bits headmix_top50.json \
+python vkv/qwen_inference_ovu.py ... --kv_bits mixed --head_bits headmix_top50.json \
     --kivi_group_size 64 --oscar_rotation_dir <mlvu_v8_t4096>
 ```
 
@@ -136,7 +136,7 @@ mixed cache is either counted or in that list.
 bits per K / V element, statistics and FP16 part included (FP16 = 16; uniform INT4 KIVI g64 and INT2 OSCAR come out
 above 4 and 2). `avg_kv_bits` is only the mean nominal width over the 112 heads.
 
-`scripts/headmix_check_bytes.py <run dir | results.json> [--baseline <run>]` recomputes the cap of every question
+`scripts/calibration/headmix_check_bytes.py <run dir | results.json> [--baseline <run>]` recomputes the cap of every question
 from the model shape and the run's `block_size`, and exits 1 if the recorded cap differs, the largest prefill cache
 (`max_kv_bytes_before_compress`) or the final cache exceeds it, `kv_budget_ok` is false, 4-bit + 2-bit bytes ≠ total,
 a `--baseline` run (uniform INT, or FP16 through the same formula) has another cap for the same question, or there
@@ -144,7 +144,7 @@ is nothing to check. Run it on every mixed run against its INT4 baseline (comman
 
 ## Stage 1: sensitivity
 
-`scripts/headmix_sensitivity.py` (CPU test: `tests/test_headmix_sensitivity.py`).
+`scripts/calibration/headmix_sensitivity.py` (CPU test: `tests/test_headmix_sensitivity.py`).
 
 - Model Qwen2-VL-7B-Instruct; InfiniPot-V 6K pooling on: block 46, compress 34, `max_frames` 768,
   `video_total_pixels` 19267584, `video_max_pixels` 0, `query_ratio` 0.125, `tar_ratio` 0.5, adaptive pooling,
@@ -193,7 +193,7 @@ the effect of head `h`'s cache alone; later layers also see the changed hidden s
 
 In the baseline (all-4-bit) answer-prefix forward, the compressed cache of each layer is read once more for the
 question tokens (`VideoAttention`, `frame_attention_mass`), with the definitions of the 11/16 full-KV dump
-(`scripts/dump_attn_kv_maps.py` at attn-kv-maps `b9040df`, `attn.npz` `query_mean`, used for
+(`scripts/analysis/dump_attn_kv_maps.py` at attn-kv-maps `b9040df`, `attn.npz` `query_mean`, used for
 `data/headmix/vis_share_kvhead_1116.csv` and the 11/17 offline analysis):
 
 | quantity | definition |
@@ -239,8 +239,8 @@ file without it (and with a final newline) before appending; an invalid line any
 
 ### Submission, log and time limit
 
-`scripts/submit_headmix_sensitivity.sh` (`EXPECTED_SHA`, `DRY_RUN`, `TEST_ONLY` as the eval submitter) creates
-`logs/` in the worktree and submits `scripts/headmix_sensitivity.sbatch`; it prints the job id for `STAGE1_JOB`. The
+`scripts/eval/submit_headmix_sensitivity.sh` (`EXPECTED_SHA`, `DRY_RUN`, `TEST_ONLY` as the eval submitter) creates
+`logs/` in the worktree and submits `scripts/calibration/headmix_sensitivity.sbatch`; it prints the job id for `STAGE1_JOB`. The
 log is `logs/headmix-sens-<job>_<task>.out`, relative to the submit directory as in `eval_ovu_slurm.sbatch`. SLURM
 opens it before the script runs, and `logs/` is gitignored (a fresh checkout has none), hence the `mkdir -p logs` in
 the wrapper; submitting the sbatch by hand needs the same `mkdir -p logs` first.
@@ -286,7 +286,7 @@ size of each dump and stores them in the baseline row (`evict_dump_raw_bytes`, `
 
 ## Stage 2: assignment
 
-`scripts/headmix_aggregate.py --sens_dir <OUT_DIR>` writes into `<OUT_DIR>`:
+`scripts/calibration/headmix_aggregate.py --sens_dir <OUT_DIR>` writes into `<OUT_DIR>`:
 
 - `sensitivity_long.csv`: one row per (video, head) with every metric.
 - `sensitivity_table.csv`: one row per KV head: `layer, kv_head, flat_head, n_videos`, `<metric>_mean` and
@@ -324,14 +324,14 @@ It exits **2 without writing a table** (and removes its earlier `sensitivity_tab
 Tolerance: the copies are the same computation, bit-identical on the CPU (tested), so 1e-3 only leaves room for
 GPU kernel nondeterminism; a material difference such as (0.9, 0.1) vs (0.6, 0.4) is rejected. If a real run is
 rejected by differences just above 1e-3 that are explained by the GPU (e.g. tasks on different GPU models), inspect
-the listed values and rerun with an explicit `--baseline_tol`, recording why. The chained `scripts/headmix_assign.sbatch` passes `--baseline_tol ${BASELINE_TOL:-0.02}` so that GPU-model
+the listed values and rerun with an explicit `--baseline_tol`, recording why. The chained `scripts/calibration/headmix_assign.sbatch` passes `--baseline_tol ${BASELINE_TOL:-0.02}` so that GPU-model
 noise does not stall the overnight chain (each variant is measured against its own task's baseline, so small
 cross-shard baseline noise does not bias the per-head metrics); answer-letter disagreement still fails.
 
 A shard whose last record is incomplete is read without it (that pair counts as missing) with a warning; the
 aggregator does not modify the shard (the resuming task repairs it), so it is safe to run while tasks still append.
 
-`scripts/headmix_assign.py --table <OUT_DIR>/sensitivity_table.csv --out_dir <ASSIGN_DIR>` writes
+`scripts/calibration/headmix_assign.py --table <OUT_DIR>/sensitivity_table.csv --out_dir <ASSIGN_DIR>` writes
 `headmix_{top,rand}{25,50,75}.json` and `assign_summary.csv`:
 
 - `topK`: the round(112 K / 100) = 28 / 56 / 84 most sensitive heads 4-bit, the rest 2-bit. Sensitivity
@@ -344,7 +344,7 @@ aggregator does not modify the shard (the resuming task repairs it), so it is sa
   `randK` files have seed and draw, and since round 5 no table field, because the draw does not use the table.
   `assign_summary.csv` leaves the source columns of the rand rows empty.
 
-`scripts/headmix_assign.py --rule random --out_dir <ASSIGN_DIR> [--seed 0]` writes only the three `randK` files,
+`scripts/calibration/headmix_assign.py --rule random --out_dir <ASSIGN_DIR> [--seed 0]` writes only the three `randK` files,
 for 28 x 4 heads (`--num_layers`, `--num_kv_heads`). It needs no stage-1 table, so the random controls can run
 before stage 1 has finished. Both rules write the rand files with one function, so the files are byte-identical
 for the same seed (tested). Neither rule ever rewrites an existing rand file, because queued eval jobs may read it.
@@ -361,7 +361,7 @@ The 11/17 offline analysis found that the rank of the normalized temporal entrop
 the middle-80 % mass are not. The design owner (11/17, round 4) dropped the share filter: every head is ranked.
 
 ```
-python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <OUT_DIR>/sensitivity_table.csv --out_dir <ASSIGN_DIR>
+python scripts/calibration/headmix_assign.py --rule entropy --ratio 0.25 --table <OUT_DIR>/sensitivity_table.csv --out_dir <ASSIGN_DIR>
 ```
 
 - Rule `entropy_nofilter`: **all 112 KV heads**, no video share filter, ranked by `cal_entropy_mean` (normalized
@@ -393,13 +393,13 @@ python scripts/headmix_assign.py --rule entropy --ratio 0.25 --table <OUT_DIR>/s
   exits 0 only if the report says ok and matches the file (sha256 and `rule`, `ratio`, `selected_bits`,
   `num_videos`, `source_table_sha256`), else 1 with the reason. An assignment or report of the old filtered rule
   (`rule` `entropy`) does not match a new one.
-- `scripts/headmix_assign.sbatch` runs the rule after the six files. With `ENTROPY_ONLY=1` it skips the
+- `scripts/calibration/headmix_assign.sbatch` runs the rule after the six files. With `ENTROPY_ONLY=1` it skips the
   aggregation and the six files and runs only the entropy rule on `$SENS_DIR/sensitivity_table.csv` (CPU only; see
   "Seraph procedure (round 4, SHARD_MODE=multi)", case b).
 
 ## Stage 3: evaluation in waves
 
-`scripts/submit_headmix_eval.sh` submits `scripts/eval_ovu_slurm.sbatch` once per run with the baselines'
+`scripts/eval/submit_headmix_eval.sh` submits `scripts/eval/eval_ovu_slurm.sbatch` once per run with the baselines'
 environment and arguments. The default since round 5 is `SHARD_MODE=single`: each run is 4 single-GPU array tasks
 (see "Seraph procedure (single-GPU backfill)" below). This section describes the earlier `SHARD_MODE=multi`: one
 4-GPU job per run, with the waves chained. Both modes use the same 4 shards, settings and EXP_TAG.
@@ -411,7 +411,7 @@ env PYTHON_BIN=<WORKTREE>/.venv/bin/python \
     MAX_FRAMES=768 EXP_TAG=headmix_<cfg>_<videomme|mlvu2156>_6k_pool_<shortsha> \
   sbatch --parsable --export=ALL --array=0 --ntasks=4 --gpus-per-task=1 -t 30:00:00 -J ipv-6k-<tag> \
     [--dependency=afterany:<previous wave's jobs>] \
-    scripts/eval_ovu_slurm.sbatch --kv_bits mixed --head_bits <ASSIGN_DIR>/headmix_<cfg>.json --kivi_group_size 64 \
+    scripts/eval/eval_ovu_slurm.sbatch --kv_bits mixed --head_bits <ASSIGN_DIR>/headmix_<cfg>.json --kivi_group_size 64 \
     --oscar_rotation_dir <mlvu_v8_t4096> --adaptive_pooling --video_max_pixels 0 --video_total_pixels 19267584 \
     --query_ratio 0.125 --tar_ratio 0.5 [--exclude_calibration_videos 8   (MLVU only)]
 ```
@@ -445,7 +445,7 @@ submit `WAVE=entropy25` after the assignment job). `WAVE=entropy25` alone fails 
 `after|afterany|afterok|afternotok:<ids>`) is the `--dependency` of the first submitted wave, e.g. to queue
 `WAVE=entropy25` behind the jobs of the top75 wave; later waves still wait for the previous wave. `WT`, `RESULTS`
 (default `$WT/results/headmix_20261117`) and `ASSIGN_DIR` (default `$RESULTS/assign`) are overridable: the script
-`cd`s into `WT` and runs the SHA / clean-tree check, the `qwen_inference_ovu.py` checks, `--check_report` and
+`cd`s into `WT` and runs the SHA / clean-tree check, the `vkv/qwen_inference_ovu.py` checks, `--check_report` and
 `sbatch` there, so a second worktree can submit against the original worktree's assignment
 (`WT=<second worktree> RESULTS=<original results dir>`); eval results go to `$WT/results/ovu/...`, the job manifest
 to `$RESULTS/submitted_eval_jobs.tsv`. An existing `headmix_entropy25.json`
@@ -499,30 +499,30 @@ SHA=$(git rev-parse --short HEAD)                 # the commit that runs every s
 git status --porcelain -uno                       # must print nothing
 
 # Stage 1 (creates logs/, prints the job id)
-EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_sensitivity.sh
-EXPECTED_SHA=$SHA TEST_ONLY=1 bash scripts/submit_headmix_sensitivity.sh
-EXPECTED_SHA=$SHA bash scripts/submit_headmix_sensitivity.sh          # -> STAGE1_JOB=<id>
+EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/eval/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA TEST_ONLY=1 bash scripts/eval/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA bash scripts/eval/submit_headmix_sensitivity.sh          # -> STAGE1_JOB=<id>
 
 # Stages 2 + 3 chained on stage 1 (assignment job afterok stage 1, wave 1 afterok assignment, waves afterany)
-EXPECTED_SHA=$SHA STAGE1_JOB=<id> DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA STAGE1_JOB=<id> bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> DRY_RUN=1 bash scripts/eval/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> bash scripts/eval/submit_headmix_eval.sh
 # ... then, once the assignment job has written headmix_entropy25.json (optionally behind the top75 wave):
 EXPECTED_SHA=$SHA WAVE=entropy25 DEP=afterany:$(awk -F'\t' '$5=="top75"{print $1}' \
-    results/headmix_20261117/submitted_eval_jobs.tsv | paste -sd:) bash scripts/submit_headmix_eval.sh
+    results/headmix_20261117/submitted_eval_jobs.tsv | paste -sd:) bash scripts/eval/submit_headmix_eval.sh
 
 # ... or by hand after stage 1 finished
 PY=<WORKTREE>/.venv/bin/python
-$PY scripts/headmix_aggregate.py --sens_dir results/headmix_20261117/sensitivity
-$PY scripts/headmix_assign.py --table results/headmix_20261117/sensitivity/sensitivity_table.csv \
+$PY scripts/calibration/headmix_aggregate.py --sens_dir results/headmix_20261117/sensitivity
+$PY scripts/calibration/headmix_assign.py --table results/headmix_20261117/sensitivity/sensitivity_table.csv \
     --out_dir results/headmix_20261117/assign
-$PY scripts/headmix_assign.py --rule entropy --ratio 0.25 \
+$PY scripts/calibration/headmix_assign.py --rule entropy --ratio 0.25 \
     --table results/headmix_20261117/sensitivity/sensitivity_table.csv --out_dir results/headmix_20261117/assign
-EXPECTED_SHA=$SHA WAVE=all DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA WAVE=all TEST_ONLY=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA WAVE=all bash scripts/submit_headmix_eval.sh       # or WAVE=top50, then top25, top75
+EXPECTED_SHA=$SHA WAVE=all DRY_RUN=1 bash scripts/eval/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA WAVE=all TEST_ONLY=1 bash scripts/eval/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA WAVE=all bash scripts/eval/submit_headmix_eval.sh       # or WAVE=top50, then top25, top75
 
 # Same bytes as the INT4 baseline, question by question (exit 1 on any violation)
-$PY scripts/headmix_check_bytes.py results/ovu/Qwen2-VL-7B-Instruct/headmix_top50_videomme_6k_pool_$SHA \
+$PY scripts/calibration/headmix_check_bytes.py results/ovu/Qwen2-VL-7B-Instruct/headmix_top50_videomme_6k_pool_$SHA \
     --baseline <WORKTREE>/results/ovu/Qwen2-VL-7B-Instruct/vmmefull_q2_int4_kivi_g64_6k_pool_0923788_m
 ```
 
@@ -540,16 +540,16 @@ one GPU is free. The shards are the same as the baselines', and so are the scale
 How a run behaves:
 - **Sharding.** `eval_ovu_slurm.sbatch` honors a `TOTAL_SHARDS` set by the submitter: array task `i` runs shard
   `i x workers`. Without `TOTAL_SHARDS` it splits as before, into array tasks x workers.
-- **Merge.** The last shard to finish merges the run (`scripts/merge_shards.py`, guarded by `.merge.lock`). To merge
+- **Merge.** The last shard to finish merges the run (`scripts/eval/merge_shards.py`, guarded by `.merge.lock`). To merge
   by hand, for example after a resubmitted shard or a failed merge:
-  `$PYTHON_BIN scripts/merge_shards.py results/ovu/Qwen2-VL-7B-Instruct/<EXP_TAG>`.
+  `$PYTHON_BIN scripts/eval/merge_shards.py results/ovu/Qwen2-VL-7B-Instruct/<EXP_TAG>`.
 - **Failed shards.** Find the shard that has no `shards/shard_0<i>_of_04/results.json` and resubmit only that shard,
-  for example `SHARDS_SUBSET=1,3 CONFIGS=top50 BENCHES=mlvu ASSIGN_JOB=... bash scripts/submit_headmix_eval.sh`. This
+  for example `SHARDS_SUBSET=1,3 CONFIGS=top50 BENCHES=mlvu ASSIGN_JOB=... bash scripts/eval/submit_headmix_eval.sh`. This
   passes `--array=1,3` and keeps `TOTAL_SHARDS=4`. Do it after the run's other tasks have ended: while any job named
   `ipv-6k-<EXP_TAG>` is queued, the run is skipped.
 - **Dependencies.**
   - The `rand*` runs have none. Their files do not depend on stage 1: if they are missing, the submit script writes
-    them first with `scripts/headmix_assign.py --rule random --out_dir $ASSIGN_DIR --seed 0` (< 1 s of CPU on the
+    them first with `scripts/calibration/headmix_assign.py --rule random --out_dir $ASSIGN_DIR --seed 0` (< 1 s of CPU on the
     login node; DRY_RUN / TEST_ONLY only print the command). The assign job later finds identical files and leaves
     them untouched. If the files differ, the assign job fails.
   - The `top*` and `entropy25` runs wait with `--dependency=afterok:<assign job>`, so their files need not exist at
@@ -577,15 +577,15 @@ git fetch origin && git checkout --detach <sha>
 SHA=$(git rev-parse --short HEAD); git status --porcelain -uno     # must print nothing
 PY=<WORKTREE>/.venv/bin/python
 # 2) the random controls: nothing to do, step 4 writes headmix_rand{25,50,75}.json if missing (by hand:
-#    $PY scripts/headmix_assign.py --rule random --out_dir results/headmix_20261117/assign)
+#    $PY scripts/calibration/headmix_assign.py --rule random --out_dir results/headmix_20261117/assign)
 # 3) stage 1: 16 single-GPU array tasks
-EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_sensitivity.sh
-EXPECTED_SHA=$SHA bash scripts/submit_headmix_sensitivity.sh                   # -> STAGE1_JOB=<S1>
+EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/eval/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA bash scripts/eval/submit_headmix_sensitivity.sh                   # -> STAGE1_JOB=<S1>
 # 4) assign job (afterok S1) + as many eval runs as fit under 32, in priority order
-EXPECTED_SHA=$SHA STAGE1_JOB=<S1> WAVE=all DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA STAGE1_JOB=<S1> WAVE=all bash scripts/submit_headmix_eval.sh     # prints ASSIGN_JOB=<A>
+EXPECTED_SHA=$SHA STAGE1_JOB=<S1> WAVE=all DRY_RUN=1 bash scripts/eval/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA STAGE1_JOB=<S1> WAVE=all bash scripts/eval/submit_headmix_eval.sh     # prints ASSIGN_JOB=<A>
 # 5) whenever jobs have finished: the same with ASSIGN_JOB, which submits only the missing runs
-EXPECTED_SHA=$SHA ASSIGN_JOB=<A> WAVE=all bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA ASSIGN_JOB=<A> WAVE=all bash scripts/eval/submit_headmix_eval.sh
 ```
 
 Job budget at the first submit (step 4): 16 stage-1 tasks + 1 assign job = 17 leave 15 of the 32 slots. Runs are
@@ -598,7 +598,7 @@ runs can start at once, and top50 waits for the assign job. The other 11 runs ar
 - If the assign job fails, its `afterok` runs stay pending (`DependencyNeverSatisfied`) and hold slots. `scancel`
   them, fix stage 2, and repeat step 4 with `STAGE1_JOB` (or step 5 once `assign_summary.csv` exists).
 
-The assign job (`scripts/headmix_assign.sbatch`) asks for `--ntasks=1 --cpus-per-task=1 --mem-per-cpu=4G` (seraph
+The assign job (`scripts/calibration/headmix_assign.sbatch`) asks for `--ntasks=1 --cpus-per-task=1 --mem-per-cpu=4G` (seraph
 limits jobs without a GPU to 1 CPU and rejected `--cpus-per-task=2`). It sets
 `OMP_NUM_THREADS=OPENBLAS_NUM_THREADS=MKL_NUM_THREADS=1` and has a 20-minute limit.
 
@@ -623,14 +623,14 @@ below with `SHARD_MODE=multi` to get the behaviour described here, or use the si
 cd <WORKTREE>
 git fetch origin && git merge --ff-only origin/exp/headmix-kv-1117   # only while none of its jobs is queued/running
 SHA=$(git rev-parse --short HEAD); git status --porcelain -uno   # must print nothing
-EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/submit_headmix_sensitivity.sh
-EXPECTED_SHA=$SHA bash scripts/submit_headmix_sensitivity.sh                  # -> STAGE1_JOB=<id>
-EXPECTED_SHA=$SHA STAGE1_JOB=<id> DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA STAGE1_JOB=<id> bash scripts/submit_headmix_eval.sh         # assign + waves top50/top25/top75
+EXPECTED_SHA=$SHA DRY_RUN=1 bash scripts/eval/submit_headmix_sensitivity.sh
+EXPECTED_SHA=$SHA bash scripts/eval/submit_headmix_sensitivity.sh                  # -> STAGE1_JOB=<id>
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> DRY_RUN=1 bash scripts/eval/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA STAGE1_JOB=<id> bash scripts/eval/submit_headmix_eval.sh         # assign + waves top50/top25/top75
 # once results/headmix_20261117/assign/headmix_entropy25.json exists (the assignment job has run):
 DEP=afterany:$(awk -F'\t' '$5=="top75"{print $1}' results/headmix_20261117/submitted_eval_jobs.tsv | paste -sd:)
-EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP DRY_RUN=1 bash scripts/eval/submit_headmix_eval.sh
+EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/eval/submit_headmix_eval.sh
 ```
 
 Stage 1 then records `prefill_s`, `total_s` and peak memory per run, and the chained assignment job writes the
@@ -652,11 +652,11 @@ git -C $O worktree add --detach $E <new sha>   # detached: the branch is checked
 cd $E && mkdir -p logs && SHA=$(git rev-parse --short HEAD) && git status --porcelain -uno   # must print nothing
 OLD_ASSIGN=$(squeue -u $USER -h -n headmix-assign -o %i)                  # or the "(assign) ... -> job" line of the old submit
 # Entropy rule only (CPU), on the old chain's table; SENS_DIR / ASSIGN_DIR default to $RES/sensitivity, $RES/assign
-ENTROPY_ONLY=1 sbatch --parsable --export=ALL --dependency=afterok:$OLD_ASSIGN scripts/headmix_assign.sbatch
+ENTROPY_ONLY=1 sbatch --parsable --export=ALL --dependency=afterok:$OLD_ASSIGN scripts/calibration/headmix_assign.sbatch
 # once $RES/assign/headmix_entropy25.json exists and $RES/assign/entropy25_report.json says "entropy_nofilter", ok:
 DEP=afterany:$(awk -F'\t' '$5=="top75"{print $1}' $RES/submitted_eval_jobs.tsv | paste -sd:)
-WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP DRY_RUN=1 bash scripts/submit_headmix_eval.sh
-WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/submit_headmix_eval.sh
+WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP DRY_RUN=1 bash scripts/eval/submit_headmix_eval.sh
+WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/eval/submit_headmix_eval.sh
 ```
 
 - The ENTROPY_ONLY job moves the old chain's `headmix_entropy25.json` (if any) to `.stale` and overwrites
@@ -665,9 +665,9 @@ WT=$E RESULTS=$RES EXPECTED_SHA=$SHA WAVE=entropy25 DEP=$DEP bash scripts/submit
 - If the old assignment job fails, the ENTROPY_ONLY job never starts (`DependencyNeverSatisfied`): `scancel` it
   and fix stage 2 first.
 - The entropy25 runs are tagged `headmix_entropy25_<bench>_6k_pool_<new sha>` and write to `$E/results/ovu/...`;
-  their random control `rand25` ran at a517597. The evaluation code (`qwen_inference_ovu.py`, `quant_kv.py`) is
+  their random control `rand25` ran at a517597. The evaluation code (`vkv/qwen_inference_ovu.py`, `vkv/quant_kv.py`) is
   identical between a517597 and the new commit. Round 4 changed only the headmix scripts, tests and docs. Round 5
-  changed `scripts/eval_ovu_slurm.sbatch`, but only in how shards are numbered when the submitter sets
+  changed `scripts/eval/eval_ovu_slurm.sbatch`, but only in how shards are numbered when the submitter sets
   `TOTAL_SHARDS`; the shards and arguments are unchanged. So the two runs are comparable.
 - Stage-1 latency / memory (`total_s`, `peak_mem_*`) are **not recorded** in this case: the shards were produced by
   the a517597 code (only `prefill_s`). Do not retrofit them (no rerun or edit of those shards to add them); the
@@ -709,19 +709,19 @@ are the existing 91dafb6 runs and are not re-run.
 - Source: `avg_attn_dist_heads_<video>.npy` of the 11/17 attention-position figures, 4 videos (slot00 MLVU
   egocentric, slot01 MLVU needle, slot02 Video-MME short, slot03 Video-MME long), each float32
   `(28 layers, 28 query heads, 256 position bins)`: average attention distance in tokens. Reduced by
-  `scripts/headmix_dist_table.py` to `data/headmix/avg_attn_dist_qheads_20261117.csv` (mean over the bins per video,
+  `scripts/calibration/headmix_dist_table.py` to `data/headmix/avg_attn_dist_qheads_20261117.csv` (mean over the bins per video,
   then the plain mean over the 4 videos; input sha256 in the `.meta.json`).
 - Grouping: bits are per KV head (`head_bits [28][4]`), so a KV head's value is the mean of its 7 query heads
   (`q_head // 7`, the GQA order of `repeat_kv`).
 - Selection: KV heads ranked by that value, longest first (ties: flat index), the first 28 / 56 / 84 of 112
   (25 / 50 / 75 %) 4-bit KIVI, the rest 2-bit OSCAR. One ranking, so the three sets are nested.
-- `scripts/headmix_assign.py --rule longdist --dist_table <csv> --out_dir <dir>` writes
+- `scripts/calibration/headmix_assign.py --rule longdist --dist_table <csv> --out_dir <dir>` writes
   `headmix_longdist{25,50,75}.json`, `longdist_rank.csv`, `longdist_summary.json`.
 - Submission from a second worktree, only this wave (WAVE=all is unchanged and does not include it):
 
       cd <WORKTREE> && \
       WT=$PWD RESULTS=$PWD/results/headmix_longdist_20261118 EXPECTED_SHA=<sha> WAVE=longdist \
-      bash scripts/submit_headmix_eval.sh
+      bash scripts/eval/submit_headmix_eval.sh
 
   6 runs (3 ratios x Video-MME / MLVU-2156), each `--array=0-3` single-GPU shards (24 single-GPU tasks), nice 4000
   (after the original waves), no dependency on the assign job.

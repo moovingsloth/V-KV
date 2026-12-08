@@ -1,6 +1,6 @@
 """
 Tests for fixed kept-token sets (--dump_keep_steps, --force_keep_indices_from, force_keep.py,
-QuantKVLayer.compress_forced, scripts/check_fixed_keep.py)
+QuantKVLayer.compress_forced, scripts/analysis/check_fixed_keep.py)
 
     python -m pytest tests/test_force_keep.py -v
 
@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_equal_bytes import random_rotations
 from test_quant_kv import tiny_inputs, tiny_qwen25vl
 
-from force_keep import (
+from vkv.force_keep import (
     ForceKeepMismatch,
     ForceKeepReplay,
     compare_dumps,
@@ -41,7 +41,7 @@ from force_keep import (
     reference_dir,
     unpack_keep_mask,
 )
-from quant_kv import (
+from vkv.quant_kv import (
     QuantizedKVCache,
     kivi_key_codes,
     kivi_quantize_keys,
@@ -49,7 +49,7 @@ from quant_kv import (
 )
 
 REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-CHECK_SCRIPT = os.path.join(REPO, "scripts", "check_fixed_keep.py")
+CHECK_SCRIPT = os.path.join(REPO, "scripts", "analysis", "check_fixed_keep.py")
 
 
 def synthetic_reference(L=2, H=3, sys_len=4, T=5, frames=(4, 7, 10), total=12, keep=3, seed=0):
@@ -319,13 +319,13 @@ def fake_processor():
 class TestTinyModel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory()
         cls.rot_dir = os.path.join(cls.tmp.name, "oscar")
         os.makedirs(cls.rot_dir)
-        from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
+        from vkv.quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
         for name, seed in ((OSCAR_K_ROTATION, 0), (OSCAR_V_ROTATION, 1)):
             rot = random_rotations(2, 64, seed)
             torch.save({"layers": {i: {"rotation": rot[i]} for i in range(2)}}, os.path.join(cls.rot_dir, name))
@@ -470,7 +470,7 @@ class TestTinyModel(unittest.TestCase):
             self._make(force_keep_indices_from=self.ref_dir, kept_kv_bits=4)
         with self.assertRaises(FileNotFoundError):
             self._make(force_keep_indices_from=os.path.join(self.ref_dir, "nope"))
-        from qwen_inference_ovu import build_parser
+        from vkv.qwen_inference_ovu import build_parser
         args = build_parser().parse_args(["--dataset", "videomme", "--force_keep_indices_from", "x",
                                           "--dump_keep_steps"])
         self.assertEqual((args.force_keep_indices_from, args.dump_keep_steps), ("x", True))
@@ -508,11 +508,11 @@ BASELINE_FILES = ("qwen_inference_ovu.py", "kvcache_utils.py", "quant_kv.py", "d
 class TestBaselineIdentical(unittest.TestCase):
     """
     With the new options off, the block path gives exactly what BASELINE gives: response, stats, experiment config,
-    block log and every cache tensor before decoding (tests/baseline_probe.py on both trees, in subprocesses).
+    block log and every cache tensor before decoding (tests/reference/baseline_probe.py on both trees, in subprocesses).
     """
 
     def test_identical(self):
-        probe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "baseline_probe.py")
+        probe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reference", "baseline_probe.py")
         with tempfile.TemporaryDirectory() as tmp:
             base = os.path.join(tmp, "base")
             os.makedirs(base)
@@ -525,7 +525,7 @@ class TestBaselineIdentical(unittest.TestCase):
                     f.write(show.stdout)
             rot_dir = os.path.join(tmp, "oscar")
             os.makedirs(rot_dir)
-            from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
+            from vkv.quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
             for name, seed in ((OSCAR_K_ROTATION, 0), (OSCAR_V_ROTATION, 1)):
                 rot = random_rotations(2, 64, seed)
                 torch.save({"layers": {i: {"rotation": rot[i]} for i in range(2)}}, os.path.join(rot_dir, name))

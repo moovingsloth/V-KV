@@ -1,5 +1,5 @@
 """
-Tests for scripts/headmix_sensitivity.py (stage 1 of head-wise mixed precision, docs/headmix.md)
+Tests for scripts/calibration/headmix_sensitivity.py (stage 1 of head-wise mixed precision, docs/headmix.md)
 
     python -m pytest tests/test_headmix_sensitivity.py -v
 
@@ -19,13 +19,13 @@ import numpy as np
 import torch
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SCRIPTS = os.path.join(ROOT, "scripts")
+SCRIPTS = os.path.join(ROOT, "scripts", "calibration")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import headmix_sensitivity as sens  # noqa: E402
-from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION  # noqa: E402
+from vkv.quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION  # noqa: E402
 from test_headmix import TEST_TMP, write_rotation_dir  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -174,7 +174,7 @@ class TestShardProvenance(unittest.TestCase):
     def _main(self, out, *extra, item=None, rot=None):
         from unittest import mock
 
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         tokenizer = types.SimpleNamespace(encode=lambda s, add_special_tokens=False: [10 + ord(s) - ord("A")])
         dataset = types.SimpleNamespace(data=[item or self.ITEM])
 
@@ -352,7 +352,7 @@ class TestSensitivityRun(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
         rot = write_rotation_dir(os.path.join(cls.tmp.name, "rot"), 2, 64)
         cls.ev = OfflineVideoEval(
@@ -481,7 +481,7 @@ class TestTrackedDirtyFingerprint(unittest.TestCase):
         """review 2 (Codex): an untracked file must not change the fingerprint's dirty flag; a modified tracked file does"""
         import subprocess
         import tempfile
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "calibration"))
         import headmix_sensitivity as hs
         with tempfile.TemporaryDirectory() as d:
             run = lambda *a: subprocess.run(["git", "-C", d, *a], check=True, capture_output=True)

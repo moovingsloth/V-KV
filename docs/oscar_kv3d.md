@@ -28,6 +28,6 @@ Notes: SQNR is the mean over 3 videos (short, medium, long), head 0, 4000 sample
 offline only; it was not run end to end. Other layers and videos: `docs/figures/oscar_kv3d`, `results/oscar_kv3d`.
 
 ```bash
-python scripts/plot_kv_3d.py --samples results/kv_quant_analysis_oscar \
+python scripts/plotting/plot_kv_3d.py --samples results/kv_quant_analysis_oscar \
     --rotations results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096 --out docs/figures/oscar_kv3d
 ```

@@ -2,7 +2,7 @@
 
 OSCAR (arXiv 2605.17757) Figure 2 redone for this repository's setting: Qwen2-VL-7B, the 9 Video-MME videos of
 `docs/kv_quant_analysis.md` (22K–46K vision tokens), full KV after prefill, all 28 layers
-(`scripts/analyze_quant_error_stages.py`, figure by `scripts/plot_quant_error_stages.py`, job 110717, 5 min on one
+(`scripts/analysis/analyze_quant_error_stages.py`, figure by `scripts/plotting/plot_quant_error_stages.py`, job 110717, 5 min on one
 RTX 3090). Only the vision tokens are quantized; system and question tokens stay FP16.
 
 ![quantization error by stage](figures/kv_quant/quant_error_stages.png)
@@ -45,5 +45,5 @@ baseline INT2 / Hadamard only / OSCAR (no clip-only curve); one question
 per video, the prefill itself unquantized (only the question tokens see the quantized cache).
 
 ```bash
-sbatch scripts/analyze_quant_error_stages.sbatch   # ROT_DIR defaults to results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096
+sbatch scripts/analysis/analyze_quant_error_stages.sbatch   # ROT_DIR defaults to results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096
 ```

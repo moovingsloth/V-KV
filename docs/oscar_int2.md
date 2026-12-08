@@ -11,7 +11,7 @@ Same as the `cmp_*` runs of `docs/int4_vs_fp16_eviction.md`: Qwen2-VL-7B-Instruc
 (2700 questions), paper sampling, α = 0.5, r = 0.125, no pooling, budgets 46 / 34 (6K) and 23 / 17 (3K) frames,
 5 / 2 recent frames in FP16, 4 × RTX 3090 per run.
 
-- **Rotations**: `scripts/oscar_calibrate.py` records post-M-RoPE Q / K / V of 8 MLVU videos (one per task; not
+- **Rotations**: `scripts/calibration/oscar_calibrate.py` records post-M-RoPE Q / K / V of 8 MLVU videos (one per task; not
   Video-MME), about 4.4K tokens per video and layer (34.9K in total), and runs the submodule's
   `compute_kv_rotation.py --method qqt_sst --composition r_h_pbr`: keys `R_K = U_Q H P_br` (query covariance),
   values `R_V = U_S H P_br` (attention-weighted value covariance), per layer.
@@ -23,7 +23,7 @@ Same as the `cmp_*` runs of `docs/int4_vs_fp16_eviction.md`: Qwen2-VL-7B-Instruc
   later scores see the dequantized values, as in the INT path).
 
 ## OSCAR as published collapses on Qwen2-VL; centering the keys fixes it
-Attention error of the question tokens over real caches (`scripts/analyze_kv_quant.py --oscar_rotation_dir`, 9 Video-MME
+Attention error of the question tokens over real caches (`scripts/analysis/analyze_kv_quant.py --oscar_rotation_dir`, 9 Video-MME
 videos, all 28 layers, each layer measured on clean FP16 inputs):
 
 | | INT4 | INT2 (default) | OSCAR | **OSCAR + key centering** |
@@ -93,6 +93,6 @@ InfiniPot-V core, centered OSCAR INT2 for extra tokens) or OSCAR's Lloyd-Max var
 
 ## Reproduce
 ```bash
-sbatch scripts/oscar_calibrate.sbatch     # rotations -> results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096, analysis, smoke
-bash scripts/submit_oscar_videomme.sh oscar_fq2_6kf oscar_fq2_3kf oscar_int2_6kf oscar_int2_3kf
+sbatch scripts/calibration/oscar_calibrate.sbatch     # rotations -> results/oscar/Qwen2-VL-7B-Instruct/mlvu_v8_t4096, analysis, smoke
+bash scripts/eval/submit_oscar_videomme.sh oscar_fq2_6kf oscar_fq2_3kf oscar_int2_6kf oscar_int2_3kf
 ```

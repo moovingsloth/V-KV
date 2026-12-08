@@ -2,7 +2,7 @@
 Same memory = same stored bytes for head-wise mixed precision: a mixed run's KV cap is the FP16 cap of the uniform runs
 (system + block_size frames in FP16), every stored tensor (codes, scales, zeros, OSCAR key means, KIVI key group ids,
 positions, FP16 system / recent part) is counted, the results record bytes, kept tokens per head, avg_kv_bits and
-the byte-weighted effective bits, and scripts/headmix_check_bytes.py fails when a run exceeds the cap
+the byte-weighted effective bits, and scripts/calibration/headmix_check_bytes.py fails when a run exceeds the cap
 
     python -m pytest tests/test_headmix_bytes.py -v
 
@@ -24,11 +24,11 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import HeadMixKVCache, QuantKVLayer, effective_kv_bits  # noqa: E402
+from vkv.quant_kv import HeadMixKVCache, QuantKVLayer, effective_kv_bits  # noqa: E402
 from test_headmix import TEST_TMP, write_rotation_dir  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
-CHECK = os.path.join(ROOT, "scripts", "headmix_check_bytes.py")
+CHECK = os.path.join(ROOT, "scripts", "calibration", "headmix_check_bytes.py")
 # QuantKVLayer tensors that are not KV storage: the layer's OSCAR rotations (model constants, also uncounted in the
 # uniform OSCAR runs), selection bookkeeping of the last compression, and in a mixed layer the group's KV head ids
 # (constant head map, 8 B per head; bounded below)
@@ -53,7 +53,7 @@ def layer_tensor_bytes(layer: QuantKVLayer) -> tuple:
 class TestSameBytes(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
@@ -122,7 +122,7 @@ class TestSameBytes(unittest.TestCase):
         # The uncounted head maps of the mixed layers do not grow with tokens: per KV head, int64 head_ids (1) and
         # device index copies for append (KV + query ids, 1 + 1) and attention (1 + n_rep), i.e. per mixed layer
         # H x 8 B x (4 + n_rep); Qwen2-VL-7B: 28 x 4 x 8 x 11 B = 9.6 KiB at most, next to ~300 MiB of KV
-        from quant_kv import MixedKVLayer
+        from vkv.quant_kv import MixedKVLayer
         maps = 0
         for layer in cache.layers:
             if isinstance(layer, MixedKVLayer):
@@ -154,7 +154,7 @@ class TestSameBytes(unittest.TestCase):
 
     def _results(self, d, ev, name):
         """block_process -> one-row results.json (as evaluate_dataset writes) -> path"""
-        from qwen_inference_ovu import save_results, summarize_results
+        from vkv.qwen_inference_ovu import save_results, summarize_results
         ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(eos_token_id=0,
                                                                              decode=lambda ids, **kw: "A"))
         ev.MAX_GEN_TOKENS = 2

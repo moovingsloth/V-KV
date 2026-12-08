@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
 
 import attn_kv_math as math_mod  # noqa: E402
 import dump_attn_kv_maps as dump  # noqa: E402
@@ -206,7 +206,7 @@ class TestSegmentMass(unittest.TestCase):
 
 class TestManifest(unittest.TestCase):
     def test_slot0_is_ego82(self):
-        path = os.path.join(ROOT, "scripts", "attn_kv_maps_videos.json")
+        path = os.path.join(ROOT, "scripts", "analysis", "attn_kv_maps_videos.json")
         videos = dump.load_manifest(path)
         self.assertEqual(len(videos), 4)
         self.assertEqual(videos[0]["dataset"], "mlvu")

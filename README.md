@@ -66,7 +66,7 @@ Evaluated on **Qwen2-VL-7B-Instruct** across **Video-MME** (2,700 questions) and
 
 </details>
 
-> **Extended Studies:** [`docs/`](docs/) documents follow-up investigations on 6K/12K budgets, per-layer/per-head mixed precision (`--layer_bits`, `--head_bits`, `--layer_bits_adaptive`), token-matched replay (`force_keep.py`), and stage-wise quantization error analysis.
+> **Extended Studies:** [`docs/`](docs/) documents follow-up investigations on 6K/12K budgets, per-layer/per-head mixed precision (`--layer_bits`, `--head_bits`, `--layer_bits_adaptive`), token-matched replay (`vkv/force_keep.py`), ablation notes ([`docs/ablation_notes.md`](docs/ablation_notes.md)), and stage-wise quantization error analysis.
 
 ---
 
@@ -94,18 +94,19 @@ Evaluated on **Qwen2-VL-7B-Instruct** across **Video-MME** (2,700 questions) and
 ```bash
 git submodule update --init --recursive
 pip install -r requirements.txt
-bash scripts/download_models.sh Qwen/Qwen2-VL-7B-Instruct
-python scripts/prepare_data.py --datasets videomme
+pip install -e . --no-deps
+bash scripts/setup/download_models.sh Qwen/Qwen2-VL-7B-Instruct
+python scripts/setup/prepare_data.py --datasets videomme
 ```
 
 **FP16 Eviction Baseline (InfiniPot-V)** vs. **Hybrid 4-bit KIVI (Recommended):**
 
 ```bash
 # 1. FP16 Baseline (GPU_ID MODEL_SIZE BLOCK_SIZE COMPRESS_FRAMES METHOD DATASET MAX_FRAMES)
-bash scripts/run_ovu.sh 0 7 23 17 infinipot-v videomme 768
+bash scripts/eval/run_ovu.sh 0 7 23 17 infinipot-v videomme 768
 
 # 2. Hybrid Compression (4-bit KIVI, 3K budget)
-python qwen_inference_ovu.py \
+python -m vkv.qwen_inference_ovu \
   --dataset videomme \
   --model_path Qwen/Qwen2-VL-7B-Instruct \
   --use_block_processing --compression_method infinipot-v \
@@ -117,10 +118,10 @@ python qwen_inference_ovu.py \
 <details>
 <summary><strong>2-bit OSCAR & Mixed-Precision Commands</strong></summary>
 
-For **2-bit OSCAR**, calibrate offline rotation matrices with `scripts/oscar_calibrate.py`:
+For **2-bit OSCAR**, calibrate offline rotation matrices with `scripts/calibration/oscar_calibrate.py`:
 
 ```bash
-python qwen_inference_ovu.py \
+python -m vkv.qwen_inference_ovu \
   --dataset videomme \
   --model_path Qwen/Qwen2-VL-7B-Instruct \
   --use_block_processing --compression_method infinipot-v \
@@ -129,13 +130,13 @@ python qwen_inference_ovu.py \
   --output_dir results/ovu --exp_tag int2_oscar_3k
 ```
 
-For **mixed precision**, generate assignments via `scripts/headmix_assign.py` or pass `--head_bits`, `--layer_bits`, or `--layer_bits_adaptive`:
+For **mixed precision**, generate assignments via `scripts/calibration/headmix_assign.py` or pass `--head_bits`, `--layer_bits`, or `--layer_bits_adaptive`:
 
 ```bash
 --kv_bits mixed --head_bits <ASSIGNMENT.json> --oscar_rotation_dir <ROT_DIR>
 ```
 
-See [`docs/`](docs/) for reproduction notes, decode benchmarks (`scripts/bench_decode.py`), and CPU unit tests (`python -m pytest -q tests`).
+See [`docs/`](docs/) for reproduction notes, decode benchmarks (`scripts/eval/bench_decode.py`), and CPU unit tests (`python -m pytest -q tests`).
 
 </details>
 
@@ -152,16 +153,25 @@ See [`docs/`](docs/) for reproduction notes, decode benchmarks (`scripts/bench_d
 ## Repository Map
 
 ```text
-qwen_inference_ovu.py   Streaming inference & evaluation entry point
-quant_kv.py             KIVI (INT4), OSCAR (INT2), min-max quantizers & integer KV pool
-kvcache_utils.py        InfiniPot-V streaming eviction (TaR, VaN, adaptive pooling)
-adaptive_bits.py        Adaptive per-video layer bit allocation
-force_keep.py           Token-matched replay for isolating quantization effects
-scripts/                Calibration, mixed-precision assignment, Slurm & decode benchmarks
-configs/                Layer-wise and matched head-wise precision configurations
-docs/                   Reproduction notes, evidence audits, and quantization analyses
-tests/                  Unit and regression tests (python -m pytest -q tests)
-third_party/OSCAR/      OSCAR submodule
+vkv/                        Core Python package
+├── qwen_inference_ovu.py   Streaming inference & evaluation entry point (-m vkv.qwen_inference_ovu)
+├── quant_kv.py             KIVI (INT4), OSCAR (INT2), min-max quantizers & integer KV pool
+├── kvcache_utils.py        InfiniPot-V streaming eviction (TaR, VaN, adaptive pooling)
+├── adaptive_bits.py        Adaptive per-video layer bit allocation
+├── attn_sparsity.py        Per-decode-step attention sparsity recording
+├── force_keep.py           Token-matched replay for isolating quantization effects
+└── dataset_utils.py        Video-MME / MLVU dataset loading & answer extraction
+scripts/
+├── setup/                  Environment, model download & dataset preparation
+├── eval/                   Evaluation runners, Slurm launchers & decode benchmarks
+├── calibration/            OSCAR rotation calibration & mixed-precision assignment
+├── analysis/               Error, attention, coverage & significance diagnostics
+└── plotting/               Paper and analysis figure generation
+configs/                    Layer-wise & matched head-wise precision configs
+data/                       Reference attention-distance metadata tables
+docs/                       Ablation notes, reproduction guides, analysis & figures
+tests/                      Unit/regression tests & frozen reference baselines (reference/)
+third_party/OSCAR/          OSCAR submodule
 ```
 
 ## Acknowledgments

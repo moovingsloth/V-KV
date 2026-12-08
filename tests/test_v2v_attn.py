@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
 
 import dump_attn_kv_maps as dump  # noqa: E402
 import v2v_math as vm  # noqa: E402

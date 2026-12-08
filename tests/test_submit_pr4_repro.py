@@ -1,5 +1,5 @@
 """
-Tests for scripts/submit_pr4_repro.sh: sbatch is only called with BLOCK_SIZE=46 COMPRESS_FRAMES=34, without
+Tests for scripts/eval/submit_pr4_repro.sh: sbatch is only called with BLOCK_SIZE=46 COMPRESS_FRAMES=34, without
 --block_size / --compress_frame_num / --kv_budget arguments (or their argparse abbreviations among the eval args), and
 without an --export that loses or changes those variables or an --export-file, and then as
 `sbatch [sbatch opts] --export=ALL <sbatch file> [eval args]` with the arguments forwarded verbatim.
@@ -17,8 +17,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "scripts" / "submit_pr4_repro.sh"
-SBATCH_FILE = ROOT / "scripts" / "eval_ovu_slurm.sbatch"
+SCRIPT = ROOT / "scripts" / "eval" / "submit_pr4_repro.sh"
+SBATCH_FILE = ROOT / "scripts" / "eval" / "eval_ovu_slurm.sbatch"
 LOGGED_VARS = ("MODEL", "DATASET", "EXP_TAG", "BLOCK_SIZE", "COMPRESS_FRAMES", "MAX_FRAMES", "METHOD")
 FORCED_EXPORT = "--export=ALL"
 

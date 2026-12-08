@@ -26,10 +26,10 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import quant_kv  # noqa: E402
+import vkv.quant_kv as quant_kv  # noqa: E402
 import test_force_keep as tfk  # noqa: E402  (module import: unittest must not collect its tests twice)
-from attn_sparsity import AttnSparsityRecorder, mass_count, sparsity_of  # noqa: E402
-from quant_kv import HeadMixKVCache, QuantizedKVCache, dense_last_query_logits  # noqa: E402
+from vkv.attn_sparsity import AttnSparsityRecorder, mass_count, sparsity_of  # noqa: E402
+from vkv.quant_kv import HeadMixKVCache, QuantizedKVCache, dense_last_query_logits  # noqa: E402
 from test_equal_bytes import random_rotations  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -212,7 +212,7 @@ class TestRecorderAndWrapper(unittest.TestCase):
 class TestTinyModel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory()
@@ -287,7 +287,7 @@ class TestTinyModel(unittest.TestCase):
     def test_options(self):
         with self.assertRaises(ValueError):
             self._make(attn_sparsity_dir="x", attn_sparsity_mass=1.5)
-        from qwen_inference_ovu import build_parser
+        from vkv.qwen_inference_ovu import build_parser
         args = build_parser().parse_args(["--dataset", "videomme"])
         self.assertEqual((args.attn_sparsity_dir, args.attn_sparsity_mass), (None, 0.95))
         self.assertIsNone(self._make().sparsity)

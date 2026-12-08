@@ -10,7 +10,7 @@ attend farther than a linear fit predicts ("red") and 2 bits to the others ("blu
 `[layers, kv heads]` matrix of head-wise mixed precision (`quant_kv.HeadMixKVCache`, docs/headmix.md). Formats follow
 the project rule "2-bit is OSCAR" (캡스톤 연구, 2026-11-17): 4-bit layers KIVI g64 (residual 128), 2-bit layers OSCAR
 with the rotations / clip (0.96 / 0.92) / centered keys of the INT2 OSCAR baseline 117433 and of headmix. This is the
-default of `--mixed_2bit_quantizer` (`oscar`); `scripts/submit_layermix_eval.sh` does not pass that flag. The option
+default of `--mixed_2bit_quantizer` (`oscar`); `scripts/eval/submit_layermix_eval.sh` does not pass that flag. The option
 `--mixed_2bit_quantizer kivi` (2-bit layers in KIVI too) stays in the code for ablations but is not used by layermix.
 
 Since every layer has one width, each layer is the plain `QuantKVLayer` of a uniform INT4 KIVI or INT2 OSCAR cache.
@@ -43,23 +43,23 @@ rerun; `CONDS=all2` (INT2 OSCAR, 6 jobs) and `CONDS=all4` exist only to rerun th
 
 Adaptive selection (2026-11-24): instead of a fixed list, `--layer_bits_adaptive probe_topk|probe_cap|dist_topk
 --adaptive_budget_low_layers K` picks the 2-bit layers per video at its first compression (docs/adaptive_layer_bits.md;
-conditions `ada_<method>_lo<K>` of scripts/submit_layermix_eval.sh).
+conditions `ada_<method>_lo<K>` of scripts/eval/submit_layermix_eval.sh).
 
 ## Running on seraph
 
 ```
-EXPECTED_SHA=<sha> DRY_RUN=1 bash scripts/submit_layermix_eval.sh      # shard table + commands
-EXPECTED_SHA=<sha> TEST_ONLY=1 bash scripts/submit_layermix_eval.sh    # sbatch --test-only per shard
-EXPECTED_SHA=<sha> bash scripts/submit_layermix_eval.sh                # main set: 3 conds x (4 long + 2 short) = 18 1-GPU jobs
-EXPECTED_SHA=<sha> CONDS=all2 bash scripts/submit_layermix_eval.sh     # uniform INT2 OSCAR (6 jobs; not needed, = 117433)
-$PYTHON_BIN scripts/layermix_shards.py                                 # which videos / questions each shard has
-$PYTHON_BIN scripts/layermix_summary.py <OUTPUT_DIR> --baseline all4=<117397 run dir> --baseline all2=<117433 run dir>
+EXPECTED_SHA=<sha> DRY_RUN=1 bash scripts/eval/submit_layermix_eval.sh      # shard table + commands
+EXPECTED_SHA=<sha> TEST_ONLY=1 bash scripts/eval/submit_layermix_eval.sh    # sbatch --test-only per shard
+EXPECTED_SHA=<sha> bash scripts/eval/submit_layermix_eval.sh                # main set: 3 conds x (4 long + 2 short) = 18 1-GPU jobs
+EXPECTED_SHA=<sha> CONDS=all2 bash scripts/eval/submit_layermix_eval.sh     # uniform INT2 OSCAR (6 jobs; not needed, = 117433)
+$PYTHON_BIN scripts/eval/layermix_shards.py                                 # which videos / questions each shard has
+$PYTHON_BIN scripts/analysis/layermix_summary.py <OUTPUT_DIR> --baseline all4=<117397 run dir> --baseline all2=<117433 run dir>
 ```
 
 Job names are `lmix-<sha>-<cond>-<split>-<i>of<N>`: a queued job of the same name is skipped, jobs of another commit
 are not (the d7dcf11 jobs 123525-123527 were submitted with 2-bit KIVI and must be cancelled, not released).
 
-Each shard is an independent 1-GPU job (`--array=<i>` of `scripts/eval_ovu_slurm.sbatch`, `TOTAL_SHARDS=N`) writing
+Each shard is an independent 1-GPU job (`--array=<i>` of `scripts/eval/eval_ovu_slurm.sbatch`, `TOTAL_SHARDS=N`) writing
 `<OUTPUT_DIR>/Qwen2-VL-7B-Instruct/layermix_<cond>_vmme<split>_6k_pool_<sha>/shards/shard_XX_of_NN/results.json`; the
 last shard of a run merges it, and `layermix_summary.py` merges any complete run left. Metrics per (condition, split):
 accuracy, latency (mean `inference_time` = prefill + decode per question), mean prefill, peak GPU memory (max

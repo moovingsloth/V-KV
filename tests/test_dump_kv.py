@@ -1,5 +1,5 @@
 """
-Tests for scripts/dump_kv_analysis.py on a tiny random Qwen2.5-VL (CPU)
+Tests for scripts/analysis/dump_kv_analysis.py on a tiny random Qwen2.5-VL (CPU)
 
     python -m unittest discover -s tests -v
 """
@@ -16,11 +16,11 @@ import torch
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
 
 import dump_kv_analysis as dump  # noqa: E402
 import test_quant_kv  # noqa: E402
-from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION  # noqa: E402
+from vkv.quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION  # noqa: E402
 from test_oscar import TEST_TMP, random_rotations  # noqa: E402
 
 
@@ -44,7 +44,7 @@ class TestDump(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.saved_attn = {n: ALL_ATTENTION_FUNCTIONS[n] for n in ("flash_attention_2", "sdpa")}
         cls.model = test_quant_kv.tiny_qwen25vl()
         cls.ev = OfflineVideoEval("tiny", model=cls.model, processor=object(), kv_bits=16, block_size=8,

@@ -1,9 +1,9 @@
 """
-Tests for the INT KV selection ablations (--tar / --van / --uniform_select with --kv_bits 4 / 2; ABLATION_NOTES.md)
+Tests for the INT KV selection ablations (--tar / --van / --uniform_select with --kv_bits 4 / 2; docs/ablation_notes.md)
 
     python -m pytest tests/test_int4_ablation.py -q
 
-- Defaults are bit-identical to main 6668085 (tests/ref_quant_kv_main.py, the code of baseline job 112986): the
+- Defaults are bit-identical to main 6668085 (tests/reference/ref_quant_kv_main.py, the code of baseline job 112986): the
   InfiniPot-V scores and selected indices, every stored tensor after a series of compressions (minmax / kivi / oscar,
   with and without adaptive pooling) and the whole INT prefill of OfflineVideoEval.
 - tar off = the ranking of the reference with the whole past budget on VaN (tar_share 0); van off = the reference's
@@ -23,10 +23,10 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import quant_kv  # noqa: E402
-import ref_quant_kv_main as ref  # noqa: E402
-from ref_qwen_inference_ovu_main import RefPrefill  # noqa: E402
-from quant_kv import QuantizedKVCache  # noqa: E402
+import vkv.quant_kv as quant_kv  # noqa: E402
+import tests.reference.ref_quant_kv_main as ref  # noqa: E402
+from tests.reference.ref_qwen_inference_ovu_main import RefPrefill  # noqa: E402
+from vkv.quant_kv import QuantizedKVCache  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
 SYS, H, D, ROWS, COLS, R = 3, 2, 64, 4, 5, 2
@@ -329,7 +329,7 @@ REF_METHODS = ("compress", "kivi_plan", "_compress_kivi", "_kivi_fit", "_candida
 
 @pytest.fixture(scope="module")
 def tiny():
-    from qwen_inference_ovu import OfflineVideoEval
+    from vkv.qwen_inference_ovu import OfflineVideoEval
     return OfflineVideoEval, tiny_qwen25vl()
 
 
@@ -439,7 +439,7 @@ def test_invalid_combinations(tiny):
 
 
 def test_cli():
-    from qwen_inference_ovu import build_parser
+    from vkv.qwen_inference_ovu import build_parser
     args = build_parser().parse_args(["--dataset", "mlvu"])
     assert (args.tar, args.van, args.uniform_select) == ("on", "on", False)
     args = build_parser().parse_args(["--dataset", "mlvu", "--tar", "off", "--van", "on", "--uniform_select"])

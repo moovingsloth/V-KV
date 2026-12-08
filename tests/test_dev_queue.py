@@ -1,5 +1,5 @@
 """
-Tests for the dev queue additions: --kivi_group_size, --video_list and scripts/submit_dev_queue.sh
+Tests for the dev queue additions: --kivi_group_size, --video_list and scripts/eval/submit_dev_queue.sh
 
     python -m pytest tests/test_dev_queue.py -v
 
@@ -23,7 +23,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import (  # noqa: E402
+from vkv.quant_kv import (  # noqa: E402
     KIVI_GROUP, QuantizedKVCache, dequantize_groups, kivi_dequantize_keys, kivi_group_bytes, kivi_quantize_keys,
     kivi_token_bytes, quantize_groups,
 )
@@ -31,7 +31,7 @@ from test_kivi import _layer_bytes, _stream  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "scripts" / "submit_dev_queue.sh"
+SCRIPT = ROOT / "scripts" / "eval" / "submit_dev_queue.sh"
 
 
 class TestKiviGroupSize(unittest.TestCase):
@@ -115,7 +115,7 @@ class TestKiviGroupSize(unittest.TestCase):
 class TestKiviGroupSizeEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
 
@@ -151,7 +151,7 @@ class TestKiviGroupSizeEndToEnd(unittest.TestCase):
 
 class TestVideoList(unittest.TestCase):
     def test_filter(self):
-        from qwen_inference_ovu import build_parser, filter_by_video_list, read_video_list, shard_by_video
+        from vkv.qwen_inference_ovu import build_parser, filter_by_video_list, read_video_list, shard_by_video
         import tempfile
         data = [{"video": f"/v/{name}.mp4", "video_name": name, "q": i}
                 for i, name in enumerate(["a", "a", "b", "c", "c", "c", "d"])]
@@ -246,7 +246,7 @@ class TestSubmitDevQueue(unittest.TestCase):
             self.assertEqual(env, [str(block), str(compress), f"dev_{run}", "Qwen/Qwen2-VL-7B-Instruct", "videomme",
                                    "infinipot-v", "768", str(py)])
             self.assertEqual(argv, ["--parsable", "--array=0", "-J", f"ipv-dev-{run}", "--export=ALL",
-                                    "scripts/eval_ovu_slurm.sbatch", *modes[mode], *paper])
+                                    "scripts/eval/eval_ovu_slurm.sbatch", *modes[mode], *paper])
 
     def test_bad_run_submits_nothing(self):
         for runs in (["fp16_6k", "fp16_5k"], ["fp16_6k", "int4_foo_6k"], ["fp16_6k", "6k"],

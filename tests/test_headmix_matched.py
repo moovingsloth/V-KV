@@ -1,5 +1,5 @@
 """
-configs/headmix_matched (scripts/headmix_matched_assign.py): head counts, mean bits, no overlap between the long and
+configs/headmix_matched (scripts/calibration/headmix_matched_assign.py): head counts, mean bits, no overlap between the long and
 short selections, nesting of the ranking, loadable by quant_kv.load_head_bits, reproducible from the committed table,
 and consistency of the ranking source with the layermix long4 / short4 / red4_blue2 layers. CPU only.
 
@@ -15,9 +15,9 @@ import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "calibration"))
 
-from quant_kv import load_head_bits  # noqa: E402
+from vkv.quant_kv import load_head_bits  # noqa: E402
 import headmix_matched_assign as hma  # noqa: E402
 
 CFG = os.path.join(ROOT, "configs", "headmix_matched")
@@ -69,7 +69,7 @@ class TestHeadmixMatched(unittest.TestCase):
 
     def test_reproducible(self):
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "headmix_matched_assign.py"),
+            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "calibration", "headmix_matched_assign.py"),
                             "--dist_table", TABLE, "--out_dir", d], check=True, capture_output=True)
             for cond in CONDS:
                 with open(os.path.join(d, f"{cond}.json")) as a, open(os.path.join(CFG, f"{cond}.json")) as b:

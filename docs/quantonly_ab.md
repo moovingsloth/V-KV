@@ -20,12 +20,12 @@ per condition, one GPU per shard, 8 h limit.
 
 ## Important: what A changes relative to tok-all2
 
-In the existing INT caches (quant_kv.py, every condition of docs/quantonly.md) **all system tokens are already FP16**
+In the existing INT caches (vkv/quant_kv.py, every condition of docs/quantonly.md) **all system tokens are already FP16**
 (the layout is `[system tokens FP16 | stored INT past | recent frames + question FP16]`). So "all INT2 + the first
 system token FP16" is not "tok-all2 plus something": it is tok-all2 with the system tokens 1 .. sys_len-1 *also*
 quantized to INT2. A vs tok-all2 measures the cost of quantizing the rest of the system prompt while the first token
 (the attention sink, `<|im_start|>`) stays FP16. sys_len = the tokens up to and including `<|vision_start|>`
-(qwen_inference_ovu.py `system_size`; 15 here: `system_tokens` is 15 in all 900 rows of the c86fd3a tok-all2 long run). To isolate the effect of the sink
+(vkv/qwen_inference_ovu.py `system_size`; 15 here: `system_tokens` is 15 in all 900 rows of the c86fd3a tok-all2 long run). To isolate the effect of the sink
 token itself, the matching control is `--sys_fp16_tokens 0` (every system token INT2), which is supported but not
 submitted (not in the approved scope).
 
@@ -54,7 +54,7 @@ old behavior, bit for bit):
   `value_4bit_format: kivi`, `value_kivi_group_size` (only when set); per question `sys_fp16_tokens`,
   `sys_quant_tokens` or `value_bits_per_layer` next to `kv_bytes`.
 
-The metrics are those of scripts/quantonly_summary.py (accuracy, latency, peak GPU memory, questions per GPU-hour,
+The metrics are those of scripts/analysis/quantonly_summary.py (accuracy, latency, peak GPU memory, questions per GPU-hour,
 decode tok/s, `kv_mib` = mean `kv_bytes`). `kv_bytes` includes the INT system tokens of A and the INT4 values of B.
 The summary's run-name pattern now also accepts `_reasonmin<N>` (and `_smoke`), so long and short of a condition are
 pooled into a `long_short` row (before, a `_reasonmin128` folder fell back to its directory name).
@@ -63,16 +63,16 @@ pooled into a `long_short` row (before, a `_reasonmin128` folder fell back to it
 
 ```bash
 cd <WORKTREE>                 # this branch, clean tree
-EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/submit_quantonly_ab.sh      # 20 commands
-EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/submit_quantonly_ab.sh    # sbatch --test-only
-EXPECTED_SHA=$(git rev-parse --short HEAD) SMOKE=1 bash scripts/submit_quantonly_ab.sh        # smoke: 2 x 2 (cond, split), 2 questions
+EXPECTED_SHA=$(git rev-parse --short HEAD) DRY_RUN=1 bash scripts/eval/submit_quantonly_ab.sh      # 20 commands
+EXPECTED_SHA=$(git rev-parse --short HEAD) TEST_ONLY=1 bash scripts/eval/submit_quantonly_ab.sh    # sbatch --test-only
+EXPECTED_SHA=$(git rev-parse --short HEAD) SMOKE=1 bash scripts/eval/submit_quantonly_ab.sh        # smoke: 2 x 2 (cond, split), 2 questions
 EXPECTED_SHA=$(git rev-parse --short HEAD) SMOKE=1 CONDS=tok-all2-v4l14to27 SPLITS=long \
-    bash scripts/submit_quantonly_ab.sh                                                      # smoke: 1 job
-EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/submit_quantonly_ab.sh                # the 20 jobs
+    bash scripts/eval/submit_quantonly_ab.sh                                                      # smoke: 1 job
+EXPECTED_SHA=$(git rev-parse --short HEAD) bash scripts/eval/submit_quantonly_ab.sh                # the 20 jobs
 
 # tables, with the c86fd3a baselines (run dirs of the 30 c86fd3a jobs, under the quantonly worktree)
 B=<WORKTREE>/results/quantonly_20261117/Qwen2-VL-7B-Instruct
-$PYTHON_BIN scripts/quantonly_summary.py results/quantonly_ab_20261118 \
+$PYTHON_BIN scripts/analysis/quantonly_summary.py results/quantonly_ab_20261118 \
     --baseline tok-all4=$B/quantonly_tok-all4_vmmelong_6k_pool_reasonmin128_c86fd3a \
     --baseline tok-all4=$B/quantonly_tok-all4_vmmeshort_6k_pool_reasonmin128_c86fd3a \
     --baseline tok-all2=$B/quantonly_tok-all2_vmmelong_6k_pool_reasonmin128_c86fd3a \

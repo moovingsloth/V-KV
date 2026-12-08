@@ -22,9 +22,9 @@ from test_decode_tps import _Processor
 from test_equal_bytes import random_rotations
 from test_quant_kv import tiny_inputs, tiny_qwen25vl
 
-from force_keep import compare_dumps
-from quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
-from qwen_inference_ovu import GIB, OfflineVideoEval, build_parser
+from vkv.force_keep import compare_dumps
+from vkv.quant_kv import OSCAR_K_ROTATION, OSCAR_V_ROTATION
+from vkv.qwen_inference_ovu import GIB, OfflineVideoEval, build_parser
 
 PEAK_BYTES = {"peak_mem_allocated_gib": 3 * GIB, "peak_mem_reserved_gib": 4 * GIB}
 ITEM = {"question_id": "001-1", "video_name": "tiny", "video": "unused.mp4", "questions": "Which option?",

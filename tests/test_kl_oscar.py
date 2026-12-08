@@ -1,5 +1,5 @@
 """
-CPU smoke test of the int2_oscar mode of scripts/kl_accuracy_corr.py: the OSCAR INT2 round trip (QuantKVLayer.roundtrip
+CPU smoke test of the int2_oscar mode of scripts/analysis/kl_accuracy_corr.py: the OSCAR INT2 round trip (QuantKVLayer.roundtrip
 of a QuantizedKVCache with quantizer "oscar", the quantizer of --kv_quantizer oscar) of the vision tokens of a tiny
 random cache, with tiny random orthogonal rotations. No model.
 
@@ -16,10 +16,10 @@ import torch
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
 
 from kl_accuracy_corr import MODES, KeptRoundTrip, KLProbe  # noqa: E402
-from quant_kv import KeptKVQuantizer, QuantizedKVCache  # noqa: E402
+from vkv.quant_kv import KeptKVQuantizer, QuantizedKVCache  # noqa: E402
 
 LAYERS, HQ, HK, D, SYS_LEN, N_VIS, Q = 2, 4, 2, 64, 3, 48, 5
 

@@ -4,7 +4,7 @@ Tests for adaptive pooling with INT4 / INT2 KV (--kv_bits 4 / 2 --adaptive_pooli
     python -m pytest tests/test_int_kv_pool.py -v
 
 - The kv_bits 16 path (kvcache_utils.process_kv_cache, OfflineVideoEval._block_wise_prefill) is identical to main's
-  (tests/ref_kvcache_utils_main.py), with and without pooling.
+  (tests/reference/ref_kvcache_utils_main.py), with and without pooling.
 - The INT path pools the VaN of the dequantized tokens at their positions in the video, keeps the byte budget, and
   quantizes the kept FP16 candidates through the unchanged INT4 / INT2 / OSCAR quantizer.
 CPU only.
@@ -22,11 +22,11 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import kvcache_utils  # noqa: E402
-import quant_kv  # noqa: E402
-import ref_kvcache_utils_main as ref  # noqa: E402
-from kvcache_utils import layer_pooling, pool_scores, pool_scores_at_positions  # noqa: E402
-from quant_kv import (  # noqa: E402
+import vkv.kvcache_utils as kvcache_utils  # noqa: E402
+import vkv.quant_kv as quant_kv  # noqa: E402
+import tests.reference.ref_kvcache_utils_main as ref  # noqa: E402
+from vkv.kvcache_utils import layer_pooling, pool_scores, pool_scores_at_positions  # noqa: E402
+from vkv.quant_kv import (  # noqa: E402
     OSCAR_K_ROTATION, OSCAR_V_ROTATION, KeptKVQuantizer, QuantizedKVCache, oscar_dequantize, oscar_quantize,
 )
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
@@ -123,7 +123,7 @@ class TestFP16PathUnchanged(unittest.TestCase):
 class TestFP16PrefillUnchanged(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        import qwen_inference_ovu
+        import vkv.qwen_inference_ovu as qwen_inference_ovu
         cls.module = qwen_inference_ovu
         cls.model = tiny_qwen25vl()
 
@@ -471,7 +471,7 @@ class TestQuantCachePool(unittest.TestCase):
 class TestEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory()

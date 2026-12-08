@@ -1,5 +1,5 @@
 """
-Tests for scripts/headmix_aggregate.py and scripts/headmix_assign.py (docs/headmix.md)
+Tests for scripts/calibration/headmix_aggregate.py and scripts/calibration/headmix_assign.py (docs/headmix.md)
 
     python -m pytest tests/test_headmix_assign.py -v
 
@@ -20,7 +20,7 @@ import unittest
 import numpy as np
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SCRIPTS = os.path.join(ROOT, "scripts")
+SCRIPTS = os.path.join(ROOT, "scripts", "calibration")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, SCRIPTS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import headmix_aggregate  # noqa: E402
 import headmix_assign  # noqa: E402
 import headmix_sensitivity as sens  # noqa: E402
-from quant_kv import load_head_bits  # noqa: E402
+from vkv.quant_kv import load_head_bits  # noqa: E402
 from test_headmix import TEST_TMP  # noqa: E402
 
 
@@ -435,7 +435,7 @@ class TestAggregateAndAssign(unittest.TestCase):
             self.assertEqual(headmix_assign.main(common + ["--selected_bits", "2"]), 0)
             self.assertEqual(headmix_assign.check_report(os.path.join(out, "entropy25_sel2bit_report.json"),
                                                          os.path.join(out, "headmix_entropy25_sel2bit.json")), "")
-            # Command-line form used by scripts/submit_headmix_eval.sh
+            # Command-line form used by scripts/eval/submit_headmix_eval.sh
             res = subprocess.run([sys.executable, os.path.join(SCRIPTS, "headmix_assign.py"), "--check_report",
                                   report, "--assignment", path], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)

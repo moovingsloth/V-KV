@@ -24,7 +24,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from quant_kv import (POS_DTYPE, QuantizedKVCache, dequantize_groups, parse_layer_ranges,  # noqa: E402
+from vkv.quant_kv import (POS_DTYPE, QuantizedKVCache, dequantize_groups, parse_layer_ranges,  # noqa: E402
                       quant_token_bytes, quantize_groups, validate_quantonly_ab, value_bits_from_layers,
                       OSCAR_STAT_DTYPE)
 from test_equal_bytes import random_rotations  # noqa: E402
@@ -193,7 +193,7 @@ class TestValidation(unittest.TestCase):
     def test_cli(self):
         import contextlib
         import io
-        from qwen_inference_ovu import build_parser, resolve_kv_args
+        from vkv.qwen_inference_ovu import build_parser, resolve_kv_args
         parser = build_parser()
 
         def parse(*extra):
@@ -256,11 +256,11 @@ class TestTinyModelReplay(unittest.TestCase):
 
 
 class TestSbatchFailureLog(unittest.TestCase):
-    """scripts/eval_ovu_slurm.sbatch: a failing srun copies the worker stderr tail into the slurm log (job 124058_0
+    """scripts/eval/eval_ovu_slurm.sbatch: a failing srun copies the worker stderr tail into the slurm log (job 124058_0
     failed with only 'srun: error ... exit code 1' there; the traceback was in $RUN_DIR/logs/job-*-worker-0.err)"""
 
     def _block(self):
-        text = open(os.path.join(ROOT, "scripts", "eval_ovu_slurm.sbatch")).read()
+        text = open(os.path.join(ROOT, "scripts", "eval", "eval_ovu_slurm.sbatch")).read()
         start = text.index("srun_rc=0")
         end = text.index('    exit "$srun_rc"\nfi\n', start) + len('    exit "$srun_rc"\nfi\n')
         return text[start:end]
@@ -290,7 +290,7 @@ class TestSbatchFailureLog(unittest.TestCase):
 
 
 class TestSubmitAB(unittest.TestCase):
-    """The two new conditions in scripts/submit_quantonly_eval.sh and the submit_quantonly_ab.sh wrapper (DRY_RUN)"""
+    """The two new conditions in scripts/eval/submit_quantonly_eval.sh and the submit_quantonly_ab.sh wrapper (DRY_RUN)"""
 
     def setUp(self):
         import test_quantonly_submit as tqs
@@ -298,7 +298,8 @@ class TestSubmitAB(unittest.TestCase):
         self.case = tqs.TestSubmitQuantonly("test_syntax")
         self.case.setUp()
         # The scratch checkout needs the new flags and the wrapper next to the rewritten script
-        with open(os.path.join(self.case.wt, "qwen_inference_ovu.py"), "a") as f:
+        os.makedirs(os.path.join(self.case.wt, "vkv"), exist_ok=True)
+        with open(os.path.join(self.case.wt, "vkv", "qwen_inference_ovu.py"), "a") as f:
             f.write('parser.add_argument("--sys_fp16_tokens")\nparser.add_argument("--value_4bit_layers")\n')
         git = ["git", "-C", self.case.wt, "-c", "user.name=t", "-c", "user.email=t@t"]
         subprocess.run(git + ["commit", "-qam", "flags"], check=True)
@@ -327,7 +328,7 @@ class TestSubmitAB(unittest.TestCase):
             mine = [x for x in cmds if f"-{cond}-reasonmin128-" in x]
             self.assertEqual(len(mine), 10)
             for x in mine:
-                self.assertIn("scripts/eval_ovu_slurm.sbatch " + args, x)
+                self.assertIn("scripts/eval/eval_ovu_slurm.sbatch " + args, x)
                 self.assertIn("--answer_mode reason --max_new_tokens 512 --min_new_tokens 128", x)
                 self.assertIn("--gpus-per-task=1 -t 08:00:00", x)
                 self.assertIn(f"_reasonmin128_{c.sha}", x)
@@ -337,9 +338,9 @@ class TestSubmitAB(unittest.TestCase):
 
     def test_wrapper(self):
         c = self.case
-        subprocess.run(["bash", "-n", os.path.join(ROOT, "scripts", "submit_quantonly_ab.sh")], check=True)
+        subprocess.run(["bash", "-n", os.path.join(ROOT, "scripts", "eval", "submit_quantonly_ab.sh")], check=True)
         # Wrapper copy next to the rewritten script, WT default moved under the scratch /data
-        with open(os.path.join(ROOT, "scripts", "submit_quantonly_ab.sh")) as f:
+        with open(os.path.join(ROOT, "scripts", "eval", "submit_quantonly_ab.sh")) as f:
             text = f.read().replace(self.tqs.DATA, c.data)
         wt_ab = os.path.join(c.data, "projects/InfiniPot-V-wt/quantonly-ab")
         shutil.copytree(c.wt, wt_ab, symlinks=True)
@@ -362,10 +363,10 @@ class TestSubmitAB(unittest.TestCase):
 
 
 class TestSummaryTag(unittest.TestCase):
-    """scripts/quantonly_summary.py names the runs of these tags by condition + mode (long and short pooled)"""
+    """scripts/analysis/quantonly_summary.py names the runs of these tags by condition + mode (long and short pooled)"""
 
     def test_tag_re(self):
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
         from quantonly_summary import TAG_RE
         for name, cond, mode, smoke in (
                 ("quantonly_tok-all2_vmmelong_6k_pool_reasonmin128_c86fd3a", "tok-all2", "_reasonmin128", None),

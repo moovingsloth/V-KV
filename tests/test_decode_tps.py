@@ -12,9 +12,9 @@ Tests for the decode speed fields (gen_tokens, decode_time_s, decode_tok_per_s p
 - FirstTokenTimer timestamps only the first new token of model.generate.
 - Tiny Qwen2.5-VL on CPU: the block path and model.generate path give the same tokens as before, and the fields count
   them (EOS included; model.generate times gen_tokens - 1 of them, a one-token answer has a null rate); --max_samples.
-- scripts/compare_preds.py: matching by question_id / (video_name, question), --n, exit code (non-zero for differing
+- scripts/analysis/compare_preds.py: matching by question_id / (video_name, question), --n, exit code (non-zero for differing
   answers, missing ids, nothing compared, fewer than --n compared).
-- scripts/smoke_decode_tps.sh rejects unsupported checkouts before environment setup, and validates the reference
+- scripts/eval/smoke_decode_tps.sh rejects unsupported checkouts before environment setup, and validates the reference
   on the cluster (the checkout path survives source env.sh).
 CPU only.
 """
@@ -33,7 +33,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from qwen_inference_ovu import (  # noqa: E402
+from vkv.qwen_inference_ovu import (  # noqa: E402
     EFFICIENCY_KEYS, FirstTokenTimer, OfflineVideoEval, build_parser, count_generated_tokens, decode_summary,
     save_results, summarize_results, tokens_per_second,
 )
@@ -214,7 +214,7 @@ class _Processor:
 class TestTinyModel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         from test_quant_kv import tiny_inputs, tiny_qwen25vl
         cls.Eval = OfflineVideoEval
         cls.model = tiny_qwen25vl()
@@ -308,7 +308,7 @@ class TestTinyModel(unittest.TestCase):
 
 
 class TestComparePreds(unittest.TestCase):
-    SCRIPT = os.path.join(ROOT, "scripts", "compare_preds.py")
+    SCRIPT = os.path.join(ROOT, "scripts", "analysis", "compare_preds.py")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(dir=TEST_TMP)
@@ -397,7 +397,7 @@ class TestSmokeScript(unittest.TestCase):
         tmp = tempfile.mkdtemp(dir=TEST_TMP)
         try:
             env = dict(os.environ, PYTHON_BIN=sys.executable, REF_DIR=tmp, EXP_TAG="test_smoke_path_check")
-            res = subprocess.run(["bash", os.path.join(ROOT, "scripts", "smoke_decode_tps.sh")], env=env,
+            res = subprocess.run(["bash", os.path.join(ROOT, "scripts", "eval", "smoke_decode_tps.sh")], env=env,
                                  capture_output=True, text=True)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

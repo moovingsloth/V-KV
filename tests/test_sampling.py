@@ -1,5 +1,5 @@
 import torch
-from qwen_inference_ovu import sample_next_token, question_seed, build_parser
+from vkv.qwen_inference_ovu import sample_next_token, question_seed, build_parser
 
 
 def test_greedy_default_is_argmax():

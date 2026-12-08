@@ -1,5 +1,5 @@
 """
-scripts/quantonly_summary.py on synthetic runs (docs/quantonly.md)
+scripts/analysis/quantonly_summary.py on synthetic runs (docs/quantonly.md)
 
     python -m pytest tests/test_quantonly_summary.py -v
 
@@ -18,7 +18,7 @@ import unittest
 import numpy as np
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from quantonly_summary import main as summary_main  # noqa: E402

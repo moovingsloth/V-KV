@@ -6,7 +6,7 @@ extras 63.0 vs score-ranked 63.2 at 6K. Hypothesis: what the extra bytes buy is 
 extras placed in spatiotemporal cells the InfiniPot-V core leaves empty should beat random extras, which
 cover cells only by chance.
 
-## Method (`--compression_method infinipot-v-coverage`, `quant_kv.py`)
+## Method (`--compression_method infinipot-v-coverage`, `vkv/quant_kv.py`)
 - Core: the InfiniPot-V selection (TaR + VaN) of `core_keep` tokens, the number FP16 eviction keeps in the same
   bytes. This is the same core `infinipot-v-randextra` uses.
 - Cells: time bins of `--coverage_time_bin` frames x squares of `--coverage_space_block`^2 tokens of the frame
@@ -22,10 +22,10 @@ cover cells only by chance.
 Synthetic check (4 heads, 50K candidates, keep 13K, core 3.8K, 1 x 2 cells: 13.5K cells): the core covers 3.4K
 cells, core + random extras 9.0K, coverage 12.6K. The selection takes 12 ms per layer on CPU.
 
-## Coverage measurement (`--dump_positions N`, `scripts/kv_coverage.py`)
+## Coverage measurement (`--dump_positions N`, `scripts/analysis/kv_coverage.py`)
 `--dump_positions N` saves the kept token positions after prefill (and which ones belong to the core) for the
 first N videos of each shard to `<run>/shards/*/positions/<video>.pt`. One video at 3K is about 1.5 MB.
-`scripts/kv_coverage.py RUN_DIR ...` reports, per run and duration: past frames, kept tokens per head, the share
+`scripts/analysis/kv_coverage.py RUN_DIR ...` reports, per run and duration: past frames, kept tokens per head, the share
 of past frames with any kept token, the longest gap without one, and cell coverage of all kept tokens, of the core
 alone, and of the union over a layer's heads, at several cell sizes. The core numbers are an approximation of
 FP16 eviction: FP16 eviction picks from fewer stored candidates.
@@ -48,10 +48,10 @@ dep=()
 for run in randextra:infinipot-v-randextra covrand:infinipot-v-coverage-rand coverage:infinipot-v-coverage; do
     id=$(MODEL=Qwen/Qwen2-VL-7B-Instruct METHOD=${run#*:} BLOCK_SIZE=23 COMPRESS_FRAMES=17 \
          EXP_TAG=cmp_int4_${run%%:*}_3kf sbatch --parsable -J ipv-cov-${run%%:*}-3k --array=0-3 \
-         -t 02:30:00 --mem-per-cpu=3G "${dep[@]}" scripts/eval_ovu_slurm.sbatch $PAPER $COMMON)
+         -t 02:30:00 --mem-per-cpu=3G "${dep[@]}" scripts/eval/eval_ovu_slurm.sbatch $PAPER $COMMON)
     dep=(--dependency=afterany:${id%%_*})
 done
-$PYTHON_BIN scripts/kv_coverage.py results/ovu/Qwen2-VL-7B-Instruct/cmp_int4_{randextra,covrand,coverage}_3kf
+$PYTHON_BIN scripts/analysis/kv_coverage.py results/ovu/Qwen2-VL-7B-Instruct/cmp_int4_{randextra,covrand,coverage}_3kf
 ```
 
 Reading the results: coverage should be compared with McNemar on the paired questions, as in the INT4 doc. If

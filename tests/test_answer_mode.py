@@ -26,7 +26,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from dataset_utils import (VIDEOMME_REASON_INSTRUCTION, extract_answer, extract_reason_answer,  # noqa: E402
+from vkv.dataset_utils import (VIDEOMME_REASON_INSTRUCTION, extract_answer, extract_reason_answer,  # noqa: E402
                            format_question)
 
 ITEM = {"questions": "What color is the car?", "choices": ["A. Red", "B. Blue", "C. Green", "D. White"]}
@@ -90,7 +90,7 @@ class TestExtract(unittest.TestCase):
 class TestEvaluator(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         from test_quant_kv import tiny_qwen25vl
         import test_force_keep as tfk
         cls.Eval, cls.model, cls.processor = OfflineVideoEval, tiny_qwen25vl(), tfk.fake_processor()
@@ -160,7 +160,7 @@ class TestEvaluator(unittest.TestCase):
 
     def test_min_new_tokens_sparsity_steps(self):
         # The sparsity array holds one decode step per generated token
-        import quant_kv
+        import vkv.quant_kv as quant_kv
         _, ids, _ = self._ids(max_new_tokens=6)
         with tempfile.TemporaryDirectory() as d:
             try:
@@ -172,7 +172,7 @@ class TestEvaluator(unittest.TestCase):
         self.assertEqual(stats["attn_sparsity_steps"], stats["gen_tokens"])
 
     def test_stop_token_ids_and_mask(self):
-        from qwen_inference_ovu import StopTokenMask, mask_tokens
+        from vkv.qwen_inference_ovu import StopTokenMask, mask_tokens
         vocab = {"<|im_end|>": 151645, "<|endoftext|>": 151643, "<|im_start|>": 151644}
         tok = types.SimpleNamespace(eos_token_id=151645, unk_token_id=None,
                                     convert_tokens_to_ids=lambda t: vocab.get(t))
@@ -188,7 +188,7 @@ class TestEvaluator(unittest.TestCase):
         self.assertTrue((proc(torch.zeros(1, 6, dtype=torch.long), logits) == 0).all())  # 2 new: no mask
 
     def test_cli(self):
-        from qwen_inference_ovu import build_parser
+        from vkv.qwen_inference_ovu import build_parser
         args = build_parser().parse_args(["--dataset", "videomme"])
         self.assertEqual((args.answer_mode, args.max_new_tokens, args.min_new_tokens), ("letter", 300, 0))
         args = build_parser().parse_args(["--dataset", "videomme", "--answer_mode", "reason",

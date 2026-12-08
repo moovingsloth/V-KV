@@ -1,5 +1,5 @@
 """
-scripts/submit_quantonly_eval.sh and scripts/check_ref_coverage.py (docs/quantonly.md)
+scripts/eval/submit_quantonly_eval.sh and scripts/analysis/check_ref_coverage.py (docs/quantonly.md)
 
     python -m pytest tests/test_quantonly_submit.py -v
 
@@ -20,14 +20,15 @@ import tempfile
 import unittest
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-SCRIPTS = os.path.join(ROOT, "scripts")
-sys.path.insert(0, SCRIPTS)
+SCRIPTS_EVAL = os.path.join(ROOT, "scripts", "eval")
+SCRIPTS_ANALYSIS = os.path.join(ROOT, "scripts", "analysis")
+sys.path.insert(0, SCRIPTS_ANALYSIS)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from check_ref_coverage import coverage, main as coverage_main  # noqa: E402
 from test_headmix import TEST_TMP  # noqa: E402
 
-SCRIPT = os.path.join(SCRIPTS, "submit_quantonly_eval.sh")
+SCRIPT = os.path.join(SCRIPTS_EVAL, "submit_quantonly_eval.sh")
 DATA = "/data/dlehddnjs245"
 REF_REL = ("projects/InfiniPot-V-wt/eqtok-shardmerge/results/ovu/Qwen2-VL-7B-Instruct/"
            "eqtok1111b_vmme_6k_pool_fp16ref_46ffb8a")
@@ -81,15 +82,18 @@ class TestSubmitQuantonly(unittest.TestCase):
         d = self.tmp.name
         self.data = os.path.join(d, DATA.lstrip("/"))
         self.wt = os.path.join(self.data, "projects/InfiniPot-V-wt/quantonly")
-        os.makedirs(os.path.join(self.wt, "scripts"))
+        os.makedirs(os.path.join(self.wt, "vkv"))
+        os.makedirs(os.path.join(self.wt, "scripts", "eval"))
+        os.makedirs(os.path.join(self.wt, "scripts", "analysis"))
         os.makedirs(os.path.join(self.wt, "configs", "layermix"))
-        with open(os.path.join(self.wt, "qwen_inference_ovu.py"), "w") as f:
+        with open(os.path.join(self.wt, "vkv", "qwen_inference_ovu.py"), "w") as f:
             f.write("".join(f'parser.add_argument("{flag}")\n' for flag in (
                 "--layer_bits", "--durations", "--force_keep_indices_from", "--attn_sparsity_dir", "--answer_mode",
                 "--min_new_tokens")))
-        open(os.path.join(self.wt, "scripts", "eval_ovu_slurm.sbatch"), "w").close()
+        open(os.path.join(self.wt, "scripts", "eval", "eval_ovu_slurm.sbatch"), "w").close()
         open(os.path.join(self.wt, "configs", "layermix", "red4_blue2.json"), "w").close()
-        shutil.copy(os.path.join(SCRIPTS, "check_ref_coverage.py"), os.path.join(self.wt, "scripts"))
+        shutil.copy(os.path.join(SCRIPTS_ANALYSIS, "check_ref_coverage.py"),
+                    os.path.join(self.wt, "scripts", "analysis"))
         with open(os.path.join(self.wt, ".gitignore"), "w") as f:
             f.write("results/\nlogs/\n")
         git = ["git", "-C", self.wt, "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -183,8 +187,8 @@ class TestSubmitQuantonly(unittest.TestCase):
                          f"PYTHON_BIN={self.data}/projects/InfiniPot-V-wt/dev-queue/.venv/bin/python",
                          f"VIRTUAL_ENV={self.data}/projects/InfiniPot-V-wt/dev-queue/.venv",
                          f"sbatch --parsable --export=ALL --array={i} --ntasks=1 --gpus-per-task=1 -t 08:00:00",
-                         f"-J qo-{self.sha}-{cond}-{split}-{i}of{n} --nice=0 scripts/eval_ovu_slurm.sbatch",
-                         "scripts/eval_ovu_slurm.sbatch " + expected[cond],
+                         f"-J qo-{self.sha}-{cond}-{split}-{i}of{n} --nice=0 scripts/eval/eval_ovu_slurm.sbatch",
+                         "scripts/eval/eval_ovu_slurm.sbatch " + expected[cond],
                          "--adaptive_pooling --video_max_pixels 0 --video_total_pixels 19267584 --query_ratio 0.125 "
                          f"--tar_ratio 0.5 --durations {split} --attn_sparsity_dir "
                          f"{run_dir}/attn_sparsity/shard_{int(i):02d}"):
@@ -274,7 +278,7 @@ class TestSubmitQuantonly(unittest.TestCase):
         cmds = self._cmds(res.stdout)
         self.assertEqual(len(cmds), 2, res.stderr)
         for c in cmds:
-            self.assertIn("scripts/eval_ovu_slurm.sbatch --kv_bits 16 --adaptive_pooling ", c)
+            self.assertIn("scripts/eval/eval_ovu_slurm.sbatch --kv_bits 16 --adaptive_pooling ", c)
             self.assertNotIn("--force_keep_indices_from", c)
         self.assertNotIn("coverage", res.stdout)
         # A replay condition without the reference: DRY_RUN notes it, a submission refuses
@@ -305,7 +309,7 @@ class TestSubmitQuantonly(unittest.TestCase):
                 res = self._run(DRY_RUN="1", SPLITS="long", **env)
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(msg, res.stderr)
-        with open(os.path.join(self.wt, "qwen_inference_ovu.py"), "a") as f:
+        with open(os.path.join(self.wt, "vkv", "qwen_inference_ovu.py"), "a") as f:
             f.write("# modified\n")
         res = self._run(DRY_RUN="1", SPLITS="long")
         self.assertIn("refusing", res.stderr)

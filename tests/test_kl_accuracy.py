@@ -1,6 +1,6 @@
 """
-Tests for the error -> accuracy hook: attention KL (scripts/kl_accuracy_corr.py) and the correlation statistics
-(scripts/analyze_kl_accuracy.py). CPU only, no model.
+Tests for the error -> accuracy hook: attention KL (scripts/analysis/kl_accuracy_corr.py) and the correlation statistics
+(scripts/analysis/analyze_kl_accuracy.py). CPU only, no model.
 
     python -m unittest discover -s tests -v
 """
@@ -18,13 +18,13 @@ import torch
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
-sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from analyze_kl_accuracy import analyze, correlate, correlation_pvalue, pearson, rankdata  # noqa: E402
 from kl_accuracy_corr import (MODES, KLProbe, attention_divergence, build_parser, check_config,  # noqa: E402
                               check_oscar_args, load_finished, question_ids, run_config, topk_retention)
-from quant_kv import KeptKVQuantizer  # noqa: E402
+from vkv.quant_kv import KeptKVQuantizer  # noqa: E402
 from test_kl_oscar import oscar_codec_factory  # noqa: E402
 
 

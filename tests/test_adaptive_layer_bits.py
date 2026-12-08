@@ -27,10 +27,10 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import adaptive_bits  # noqa: E402
-from adaptive_bits import (QueryTap, expected_keep_fraction, select_low_layers, sink_removed_distance,  # noqa: E402
+import vkv.adaptive_bits as adaptive_bits  # noqa: E402
+from vkv.adaptive_bits import (QueryTap, expected_keep_fraction, select_low_layers, sink_removed_distance,  # noqa: E402
                            transplant_fp16, trial_target_bytes)
-from quant_kv import HeadMixKVCache, QuantizedKVCache  # noqa: E402
+from vkv.quant_kv import HeadMixKVCache, QuantizedKVCache  # noqa: E402
 from test_headmix import TEST_TMP, _assert_same_layer, random_rotations, write_rotation_dir  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
@@ -192,7 +192,7 @@ class TestProbePieces(unittest.TestCase):
 class TestAdaptiveEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory(dir=TEST_TMP)
@@ -274,7 +274,7 @@ class TestAdaptiveEndToEnd(unittest.TestCase):
                                for (k, v), l in zip(before, cache.layers))
             return out
 
-        import qwen_inference_ovu
+        import vkv.qwen_inference_ovu as qwen_inference_ovu
         qwen_inference_ovu.probe_scores = spy
         try:
             self._prefill_and_logits(ev, inputs, sys_len, T, frames)
@@ -284,7 +284,7 @@ class TestAdaptiveEndToEnd(unittest.TestCase):
 
     def test_bits_per_video(self):
         """One evaluator, two videos with different decisions: each prefill builds its cache with its own bits"""
-        import qwen_inference_ovu
+        import vkv.qwen_inference_ovu as qwen_inference_ovu
         inputs, sys_len, T, frames = tiny_inputs(frames=40, grid_h=8, grid_w=12)
         ev = self._evaluator(layer_bits_adaptive="probe_topk", adaptive_budget_low_layers=1)
         real = qwen_inference_ovu.select_low_layers
@@ -311,7 +311,7 @@ class TestAdaptiveEndToEnd(unittest.TestCase):
         self.assertTrue(all(layer.query_tap is None and layer.num_quant() == 0 for layer in cache.layers))
 
     def test_question_stats_config_and_summaries(self):
-        from qwen_inference_ovu import save_results, summarize_results
+        from vkv.qwen_inference_ovu import save_results, summarize_results
         inputs, _, _, _ = tiny_inputs(frames=40, grid_h=8, grid_w=12)
         ev = self._evaluator(layer_bits_adaptive="probe_cap", adaptive_budget_low_layers=1)
         ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
@@ -357,7 +357,7 @@ class TestAdaptiveEndToEnd(unittest.TestCase):
 
     def test_static_runs_record_nothing_new(self):
         """Without the flag: no adaptive keys in the config, the rows or the efficiency summary"""
-        from qwen_inference_ovu import summarize_results
+        from vkv.qwen_inference_ovu import summarize_results
         inputs, _, _, _ = tiny_inputs(frames=40, grid_h=8, grid_w=12)
         ev = self._evaluator(layer_bits=[4, 2])
         ev.processor = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
@@ -396,7 +396,7 @@ class TestAdaptiveEndToEnd(unittest.TestCase):
         self.assertEqual(ev.experiment_config("mlvu")["kv_quantizer"], "kivi-mixed")
 
     def test_cli(self):
-        from qwen_inference_ovu import build_parser, resolve_kv_args
+        from vkv.qwen_inference_ovu import build_parser, resolve_kv_args
         parser = build_parser()
 
         def parse(*extra):
@@ -421,11 +421,26 @@ class TestAdaptiveEndToEnd(unittest.TestCase):
 
 # Static layermix prefill (cache tensors, logits, block log, config) of the code in `code_dir`, printed as a .pt path
 REGRESSION_SCRIPT = r"""
-import json, sys, torch, contextlib, io
+import json, os, sys, types, torch, contextlib, io
 code_dir, tests_dir, rot, out, lb_file = sys.argv[1:6]
 torch.set_num_threads(1)  # deterministic CPU reductions: both processes must compute bit-identical tensors
 sys.path.insert(0, code_dir)
-from qwen_inference_ovu import OfflineVideoEval  # imports quant_kv etc. from code_dir first
+if os.path.isdir(os.path.join(code_dir, "vkv")):
+    from vkv.qwen_inference_ovu import OfflineVideoEval
+else:
+    import dataset_utils, kvcache_utils, quant_kv, qwen_inference_ovu
+    vkv_pkg = types.ModuleType("vkv")
+    vkv_pkg.__path__ = []
+    vkv_pkg.dataset_utils = dataset_utils
+    vkv_pkg.kvcache_utils = kvcache_utils
+    vkv_pkg.quant_kv = quant_kv
+    vkv_pkg.qwen_inference_ovu = qwen_inference_ovu
+    sys.modules["vkv"] = vkv_pkg
+    sys.modules["vkv.dataset_utils"] = dataset_utils
+    sys.modules["vkv.kvcache_utils"] = kvcache_utils
+    sys.modules["vkv.quant_kv"] = quant_kv
+    sys.modules["vkv.qwen_inference_ovu"] = qwen_inference_ovu
+    OfflineVideoEval = qwen_inference_ovu.OfflineVideoEval
 sys.path.insert(1, tests_dir)
 from test_quant_kv import tiny_inputs, tiny_qwen25vl
 model = tiny_qwen25vl()
@@ -521,12 +536,12 @@ class TestStaticRegression(unittest.TestCase):
 
 class TestScripts(unittest.TestCase):
     def test_submit_script_conditions(self):
-        with open(os.path.join(ROOT, "scripts", "submit_layermix_eval.sh")) as f:
+        with open(os.path.join(ROOT, "scripts", "eval", "submit_layermix_eval.sh")) as f:
             body = f.read().split("set -euo pipefail", 1)[1]
         self.assertIn('[[ "$1" =~ ^ada_(probe_topk|probe_cap|dist_topk)_lo([0-9]+)$ ]]', body)
         self.assertIn("--kv_bits mixed --layer_bits_adaptive ${BASH_REMATCH[1]} --adaptive_budget_low_layers "
                       "${BASH_REMATCH[2]} --kivi_group_size 64 --oscar_rotation_dir $ROT_DIR", body)
-        self.assertIn("""grep -q -- '"--layer_bits_adaptive"' qwen_inference_ovu.py""", body)
+        self.assertIn("""grep -q -- '"--layer_bits_adaptive"' vkv/qwen_inference_ovu.py""", body)
         self.assertNotIn("--mixed_2bit_quantizer", body)
 
     @unittest.skipUnless(os.path.isdir("/data/dlehddnjs245"), "seraph only (OSCAR rotations, git worktree)")
@@ -544,7 +559,7 @@ class TestScripts(unittest.TestCase):
             with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as out:
                 e = {**os.environ, "WT": os.path.abspath(ROOT), "EXPECTED_SHA": sha, "DRY_RUN": "1", "CONDS": conds,
                      "OUTPUT_DIR": out, **env}
-                r = subprocess.run(["bash", "scripts/submit_layermix_eval.sh"], cwd=ROOT, env=e, capture_output=True,
+                r = subprocess.run(["bash", "scripts/eval/submit_layermix_eval.sh"], cwd=ROOT, env=e, capture_output=True,
                                    text=True)
             return r, [line for line in r.stdout.splitlines() if line.startswith("(lmix-")]
 
@@ -576,7 +591,7 @@ class TestScripts(unittest.TestCase):
         self.assertIn("adaptive condition must be", r.stderr)
 
     def test_summary_rows(self):
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "analysis"))
         from layermix_summary import RUN_RE, rows_of
         with tempfile.TemporaryDirectory(dir=TEST_TMP) as d:
             path = os.path.join(d, "results.json")

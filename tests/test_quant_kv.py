@@ -16,8 +16,8 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from kvcache_utils import process_kv_cache  # noqa: E402
-from quant_kv import (  # noqa: E402
+from vkv.kvcache_utils import process_kv_cache  # noqa: E402
+from vkv.quant_kv import (  # noqa: E402
     QuantizedKVCache, QuantKVLayer, _attention_math, attention_with_lse, dequantize_groups, flash_attn_func,
     install_quant_attention, pack_codes, quant_token_bytes, quantize_groups, tar_share_of_past, unpack_codes,
 )
@@ -471,7 +471,7 @@ def tiny_inputs(frames=20, grid_h=4, grid_w=6, sys_len=5, inst_len=4):
 class TestEndToEnd(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
 
@@ -574,7 +574,7 @@ class TestEndToEnd(unittest.TestCase):
 
     def test_coverage_prefill_dump_and_analysis(self):
         import tempfile
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "analysis"))
         import kv_coverage
         inputs, sys_len, T, frames = tiny_inputs(frames=64)
         with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as out:

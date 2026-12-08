@@ -33,8 +33,8 @@ from test_equal_bytes import random_rotations  # noqa: E402
 from test_headmix import _assert_same_layer  # noqa: E402
 from test_quant_kv import tiny_inputs, tiny_qwen25vl  # noqa: E402
 
-from force_keep import ForceKeepMismatch, ForceKeepReplay  # noqa: E402
-from quant_kv import (  # noqa: E402
+from vkv.force_keep import ForceKeepMismatch, ForceKeepReplay  # noqa: E402
+from vkv.quant_kv import (  # noqa: E402
     HeadMixKVCache, MixedKVLayer, QuantizedKVCache, QuantKVLayer, layer_bits_to_head_bits, load_layer_bits,
 )
 
@@ -237,7 +237,7 @@ def _mixed_snapshot(cache):
 class TestTinyModelMixed(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        from qwen_inference_ovu import OfflineVideoEval
+        from vkv.qwen_inference_ovu import OfflineVideoEval
         cls.model = tiny_qwen25vl()
         cls.Eval = OfflineVideoEval
         cls.tmp = tempfile.TemporaryDirectory()

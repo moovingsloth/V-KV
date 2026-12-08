@@ -119,7 +119,7 @@ shrinks with the budget (3K +2.0, 6K +1.0, 12K +0.3): at 12K FP16 already keeps 
 below Full KV (63.4).
 
 ## Figures
-`scripts/plot_fp16_vs_int4.py` (PNG and PDF). Memory is the KV cache. FP16 and INT4 use the paper setting with
+`scripts/plotting/plot_fp16_vs_int4.py` (PNG and PDF). Memory is the KV cache. FP16 and INT4 use the paper setting with
 adaptive pooling, the better of the two settings. INT4 (FP16 budget) gets the same KV memory budget as FP16 and
 therefore keeps more tokens; it runs without pooling, which the INT path does not support. INT4 memory is computed
 from its INT4 storage size. Table deltas are paired against FP16 with pooling (INT4 (FP16 budget): 3K +1.6,

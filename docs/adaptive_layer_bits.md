@@ -1,6 +1,6 @@
 # Adaptive layer-wise 2-bit / 4-bit KV (layermix, `--layer_bits_adaptive`)
 
-Code: `adaptive_bits.py`.
+Code: `vkv/adaptive_bits.py`.
 
 ## Idea in plain words
 
@@ -61,15 +61,15 @@ decision; they should agree (GPU nondeterminism could flip near-ties).
 WT=/path/to/V-KV
 CONDS="ada_probe_topk_lo4 ada_probe_topk_lo14 ada_probe_cap_lo14 ada_dist_topk_lo14"
 # check
-WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" SPLITS="short medium long" DRY_RUN=1 bash scripts/submit_layermix_eval.sh
-WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" DATASET=mlvu DRY_RUN=1 bash scripts/submit_layermix_eval.sh
+WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" SPLITS="short medium long" DRY_RUN=1 bash scripts/eval/submit_layermix_eval.sh
+WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" DATASET=mlvu DRY_RUN=1 bash scripts/eval/submit_layermix_eval.sh
 # smoke (2 questions of long shard 0 per condition)
-WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" SMOKE=1 bash scripts/submit_layermix_eval.sh
+WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" SMOKE=1 bash scripts/eval/submit_layermix_eval.sh
 # full: Video-MME 3 splits (short 2 + medium 2 + long 4 shards) and MLVU (8 shards) per condition
-WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" SPLITS="short medium long" bash scripts/submit_layermix_eval.sh
-WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" DATASET=mlvu bash scripts/submit_layermix_eval.sh
+WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" SPLITS="short medium long" bash scripts/eval/submit_layermix_eval.sh
+WT=$WT EXPECTED_SHA=<sha> CONDS="$CONDS" DATASET=mlvu bash scripts/eval/submit_layermix_eval.sh
 # summary (mean / min / max 2-bit layers, retained vision tokens per condition and split)
-$PYTHON_BIN scripts/layermix_summary.py $WT/results/layermix_20261117
+$PYTHON_BIN scripts/analysis/layermix_summary.py $WT/results/layermix_20261117
 ```
 
 Direct: `--kv_bits mixed --layer_bits_adaptive probe_topk --adaptive_budget_low_layers 4 --kivi_group_size 64
